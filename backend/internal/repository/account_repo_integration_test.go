@@ -83,7 +83,7 @@ type failAtomicSchedulerOutboxSQLExecutor struct {
 }
 
 func (e *failAtomicSchedulerOutboxSQLExecutor) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	if strings.Contains(query, "WITH updated AS") && strings.Contains(query, "INSERT INTO scheduler_outbox") && len(args) > 0 {
+	if strings.Contains(query, "updated AS (") && strings.Contains(query, "INSERT INTO scheduler_outbox") && len(args) > 0 {
 		args = append([]any(nil), args...)
 		args[len(args)-1] = nil // event_type is NOT NULL; the whole statement must roll back.
 	}
@@ -1764,10 +1764,36 @@ func TestOpenAIQuotaOutboxFailureRollsBack(t *testing.T) {
 	t.Cleanup(func() { _ = client.Account.DeleteOneID(a.ID).Exec(context.Background()) })
 	repo := newAccountRepositoryWithSQL(client, &failAtomicSchedulerOutboxSQLExecutor{sqlExecutor: integrationDB}, nil)
 	changed, err := repo.SetOpenAIQuotaCooldown(context.Background(), a.ID, time.Now().Add(time.Hour), false, nil)
-	require.Error(t, err)
+	require.ErrorContains(t, err, "event_type")
 	require.False(t, changed)
 	got, err := repo.GetByID(context.Background(), a.ID)
 	require.NoError(t, err)
 	require.Nil(t, got.RateLimitResetAt)
 	require.NotContains(t, got.Extra, service.OpenAIQuotaCooldownExtraKey)
+}
+
+func TestOpenAIQuotaRecoveryOutboxFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	a := mustCreateAccount(t, client, &service.Account{Name: "quota-recovery-outbox-rollback", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth})
+	t.Cleanup(func() { _ = client.Account.DeleteOneID(a.ID).Exec(ctx) })
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	changed, err := repo.SetOpenAIQuotaCooldown(ctx, a.ID, time.Now().Add(time.Hour), false, nil)
+	require.NoError(t, err)
+	require.True(t, changed)
+	before, err := repo.GetByID(ctx, a.ID)
+	require.NoError(t, err)
+	require.NotNil(t, before.RateLimitedAt)
+	startedAt := time.Now().Truncate(time.Microsecond)
+	require.NoError(t, repo.UpdateExtra(ctx, a.ID, map[string]any{
+		codexUsageObservedAtKey: startedAt.UnixMicro(), "codex_7d_used_percent": 0,
+	}))
+
+	failingRepo := newAccountRepositoryWithSQL(client, &failAtomicSchedulerOutboxSQLExecutor{sqlExecutor: integrationDB}, nil)
+	require.ErrorContains(t, failingRepo.RecoverOpenAIQuotaCooldown(ctx, a.ID, startedAt, *before.RateLimitedAt, true, false), "event_type")
+	got, err := repo.GetByID(ctx, a.ID)
+	require.NoError(t, err)
+	require.Equal(t, before.RateLimitResetAt, got.RateLimitResetAt)
+	require.Contains(t, got.Extra, service.OpenAIQuotaCooldownExtraKey)
+	require.NotContains(t, got.Extra, service.OpenAIQuotaRecoveredAtExtraKey)
 }

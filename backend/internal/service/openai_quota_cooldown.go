@@ -14,13 +14,36 @@ import (
 // The regular rate-limit fields remain the durable scheduling gates.
 const OpenAIQuotaCooldownExtraKey = "openai_usage_limit_until"
 const OpenAIQuotaProvisionalExtraKey = "openai_usage_limit_provisional"
+const OpenAIQuotaRecoveredAtExtraKey = "openai_usage_limit_recovered_at_us"
 const OpenAIQuotaExhaustedReason GatewayFailureReason = "usage_limit_reached"
 const openAIQuotaRefreshInterval = time.Minute
+
+type openAIQuotaRecoveryRepository interface {
+	RecoverOpenAIQuotaCooldown(ctx context.Context, id int64, queryStartedAt, limitedAt time.Time, missing5h, missing7d bool) error
+}
 
 type openAIQuotaCooldownRepository interface {
 	ClearOpenAIRateLimitIfObserved(ctx context.Context, account *Account, clearOverload bool) (bool, error)
 	// expected, when set, is the rate_limited_at generation seen before a quota lookup.
 	SetOpenAIQuotaCooldown(ctx context.Context, id int64, until time.Time, provisional bool, expected *time.Time) (bool, error)
+}
+
+type openAIQuotaLocalCooldown struct {
+	until      time.Time
+	observedAt time.Time
+}
+
+func openAIQuotaAvailable(limit *OpenAIRateLimit) bool {
+	if limit == nil || !limit.Allowed || limit.LimitReached || limit.missingLimitReached ||
+		(limit.PrimaryWindow == nil && limit.SecondaryWindow == nil) {
+		return false
+	}
+	for _, window := range []*OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
+		if window != nil && (window.missingUsedPercent || !(window.UsedPercent >= 0 && window.UsedPercent < 100)) {
+			return false
+		}
+	}
+	return true
 }
 
 func openAIQuotaSignal(account *Account, status int, body []byte) (openAIUpstreamError, bool) {
@@ -72,23 +95,45 @@ func (s *RateLimitService) openAIQuotaDeadlineForAccount(a *Account) time.Time {
 	}
 	now := time.Now()
 	until := persistedOpenAIQuotaDeadline(a, now)
-	if s != nil {
-		if value, ok := s.openAIQuotaUntil.Load(a.ID); ok {
-			local := value.(time.Time)
-			if !local.After(now) {
-				s.openAIQuotaUntil.CompareAndDelete(a.ID, local)
-			} else if local.After(until) {
-				until = local
-			}
-		}
+	if s == nil {
+		return until
 	}
-	return until
+	recoveredAt, _ := resolveAccountExtraNumber(a.Extra, OpenAIQuotaRecoveredAtExtraKey)
+	for {
+		value, ok := s.openAIQuotaUntil.Load(a.ID)
+		if !ok {
+			return until
+		}
+		local := value.(openAIQuotaLocalCooldown)
+		if !local.until.After(now) || int64(recoveredAt) > local.observedAt.UnixMicro() {
+			if s.openAIQuotaUntil.CompareAndDelete(a.ID, local) {
+				return until
+			}
+			continue
+		}
+		if local.until.After(until) {
+			return local.until
+		}
+		return until
+	}
 }
 
-func (s *RateLimitService) extendLocalOpenAIQuota(id int64, until time.Time) {
+func (s *RateLimitService) extendLocalOpenAIQuota(id int64, until, observedAt time.Time) {
+	rejection := openAIQuotaLocalCooldown{until: until, observedAt: observedAt}
 	for {
-		old, loaded := s.openAIQuotaUntil.LoadOrStore(id, until)
-		if !loaded || !old.(time.Time).Before(until) || s.openAIQuotaUntil.CompareAndSwap(id, old, until) {
+		old, loaded := s.openAIQuotaUntil.LoadOrStore(id, rejection)
+		if !loaded {
+			return
+		}
+		current := old.(openAIQuotaLocalCooldown)
+		next := rejection
+		if current.until.After(next.until) {
+			next.until = current.until
+		}
+		if current.observedAt.After(next.observedAt) {
+			next.observedAt = current.observedAt
+		}
+		if s.openAIQuotaUntil.CompareAndSwap(id, current, next) {
 			return
 		}
 	}
@@ -97,11 +142,10 @@ func (s *RateLimitService) extendLocalOpenAIQuota(id int64, until time.Time) {
 func (s *RateLimitService) handleOpenAIQuotaExhausted(ctx context.Context, a *Account, e openAIUpstreamError, headers http.Header) {
 	ctx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
-	until, known := openAIQuotaDeadline(e, headers, time.Now())
-	if current := s.openAIQuotaDeadlineForAccount(a); !current.IsZero() && (!known || current.After(until)) {
-		until = current
-	}
-	s.extendLocalOpenAIQuota(a.ID, until)
+	observedAt := time.Now()
+	until, known := openAIQuotaDeadline(e, headers, observedAt)
+	current := s.openAIQuotaDeadlineForAccount(a)
+	s.extendLocalOpenAIQuota(a.ID, until, observedAt)
 	s.cancelOpenAI429RecoveryProbe(a.ID)
 	if s.accountRepo == nil {
 		return
@@ -111,6 +155,9 @@ func (s *RateLimitService) handleOpenAIQuotaExhausted(ctx context.Context, a *Ac
 	if repo, ok := s.accountRepo.(openAIQuotaCooldownRepository); ok {
 		updated, err = repo.SetOpenAIQuotaCooldown(ctx, a.ID, until, !known, nil)
 	} else {
+		if current.After(until) {
+			until = current
+		}
 		err = s.accountRepo.SetRateLimited(ctx, a.ID, until)
 	}
 	if err != nil {
@@ -135,8 +182,8 @@ func (s *RateLimitService) refreshOpenAIQuotaDeadline(id int64, provisional time
 		return
 	}
 	account, err := s.accountRepo.GetByID(ctx, id)
-	if err != nil || account == nil || account.RateLimitedAt == nil || account.RateLimitResetAt == nil ||
-		account.Extra[OpenAIQuotaProvisionalExtraKey] != true || !account.RateLimitResetAt.Equal(provisional) || !persistedOpenAIQuotaDeadline(account, time.Now()).Equal(provisional) {
+	if err != nil || account == nil || account.RateLimitedAt == nil ||
+		account.Extra[OpenAIQuotaProvisionalExtraKey] != true || !persistedOpenAIQuotaDeadline(account, time.Now()).Equal(provisional) {
 		return
 	}
 	usage, err := s.openAIQuotaUsage(ctx, id)
@@ -151,17 +198,36 @@ func (s *RateLimitService) refreshOpenAIQuotaDeadline(id int64, provisional time
 			if err != nil {
 				slog.Error("openai_quota_refresh_write_failed", "account_id", id, "error", err)
 			} else if updated {
-				s.extendLocalOpenAIQuota(id, until)
+				observedAt := *account.RateLimitedAt
+				if usage.QueryStartedAt > 0 {
+					observedAt = time.UnixMicro(usage.QueryStartedAt)
+				}
+				s.extendLocalOpenAIQuota(id, until, observedAt)
 			}
 		}
 		return
 	}
-	limits := usage.RateLimit
-	if limits.Allowed && !limits.LimitReached && snapshot != nil && snapshot.PrimaryUsedPercent != nil && *snapshot.PrimaryUsedPercent < 100 &&
-		(limits.SecondaryWindow == nil || (snapshot.SecondaryUsedPercent != nil && *snapshot.SecondaryUsedPercent < 100)) {
+	if openAIQuotaAvailable(usage.RateLimit) {
+		if _, ok := s.accountRepo.(openAIQuotaRecoveryRepository); ok {
+			// Keep the same observation ordering and replica invalidation as a
+			// regular quota refresh when the short provisional lookup succeeds.
+			quota := &OpenAIQuotaService{accountRepo: s.accountRepo}
+			if err := quota.saveQuotaSnapshot(ctx, id, usage.usageSnapshotUpdates(), usage); err != nil {
+				slog.Warn("openai_quota_recovery_write_failed", "account_id", id, "error", err)
+			}
+			return
+		}
+		if !account.RateLimitResetAt.Equal(provisional) {
+			return
+		}
 		cleared, err := repo.ClearOpenAIRateLimitIfObserved(ctx, account, false)
 		if err == nil && cleared {
-			s.openAIQuotaUntil.CompareAndDelete(id, provisional)
+			if value, ok := s.openAIQuotaUntil.Load(id); ok {
+				local := value.(openAIQuotaLocalCooldown)
+				if local.until.Equal(provisional) && (usage.QueryStartedAt == 0 || local.observedAt.UnixMicro() <= usage.QueryStartedAt) {
+					s.openAIQuotaUntil.CompareAndDelete(id, local)
+				}
+			}
 		}
 	}
 }
@@ -183,12 +249,17 @@ func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Acc
 	if a == nil || !a.IsOpenAIOAuth() {
 		return nil
 	}
-	failure := s.quotaCooldownFailure(a)
-	if failure == nil && s.schedulerSnapshot != nil {
+	if s.schedulerSnapshot != nil {
 		if latest, err := s.schedulerSnapshot.GetAccount(ctx, a.ID); err == nil && latest != nil {
-			failure = s.quotaCooldownFailure(latest)
+			recoveredAt, _ := resolveAccountExtraNumber(latest.Extra, OpenAIQuotaRecoveredAtExtraKey)
+			if persistedOpenAIQuotaDeadline(a, time.Now()).IsZero() ||
+				!persistedOpenAIQuotaDeadline(latest, time.Now()).IsZero() ||
+				(a.RateLimitedAt != nil && int64(recoveredAt) > a.RateLimitedAt.UnixMicro()) {
+				a = latest
+			}
 		}
 	}
+	failure := s.quotaCooldownFailure(a)
 	if failure == nil {
 		return nil
 	}

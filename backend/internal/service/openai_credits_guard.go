@@ -72,11 +72,15 @@ func (s *OpenAIGatewayService) applyOpenAICreditsGuard(ctx context.Context, acco
 	if !openAICreditsGuardCheckThrottle.Allow(accountID, now) {
 		return false
 	}
-	go s.persistOpenAICreditsGuardRateLimit(ctx, accountID, resetAt, window)
+	observedAt := snapshot.queryStartedAt
+	if observedAt <= 0 {
+		observedAt = codexSnapshotBaseTime(snapshot, now).UnixMicro()
+	}
+	go s.persistOpenAICreditsGuardRateLimit(ctx, accountID, resetAt, observedAt, window)
 	return true
 }
 
-func (s *OpenAIGatewayService) persistOpenAICreditsGuardRateLimit(ctx context.Context, accountID int64, resetAt time.Time, window string) {
+func (s *OpenAIGatewayService) persistOpenAICreditsGuardRateLimit(ctx context.Context, accountID int64, resetAt time.Time, observedAt int64, window string) {
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 
@@ -91,12 +95,20 @@ func (s *OpenAIGatewayService) persistOpenAICreditsGuardRateLimit(ctx context.Co
 		return
 	}
 
-	s.BlockAccountScheduling(account, resetAt, openAICreditsGuardRateLimitReason)
-	if extendingRepo, ok := s.accountRepo.(grokRateLimitExtendingRepository); ok {
+	if repo, ok := s.accountRepo.(interface {
+		SetOpenAICreditsGuardRateLimited(context.Context, int64, time.Time, int64) (bool, error)
+	}); ok {
+		var updated bool
+		updated, err = repo.SetOpenAICreditsGuardRateLimited(stateCtx, account.ID, resetAt, observedAt)
+		if err == nil && !updated {
+			return
+		}
+	} else if extendingRepo, ok := s.accountRepo.(grokRateLimitExtendingRepository); ok {
 		err = extendingRepo.SetRateLimitedIfLater(stateCtx, account.ID, resetAt)
 	} else {
 		err = s.accountRepo.SetRateLimited(stateCtx, account.ID, resetAt)
 	}
+	s.BlockAccountScheduling(account, resetAt, openAICreditsGuardRateLimitReason)
 	if err != nil {
 		slog.Warn("openai_credits_guard_rate_limit_failed",
 			"account_id", account.ID,

@@ -35,8 +35,8 @@ type openAIQuotaRefreshLock interface {
 	RenewLeaderLock(ctx context.Context, key, owner string, ttl time.Duration) (bool, error)
 }
 
-// OpenAIQuotaRefreshWorker refreshes display snapshots independently of the
-// assignment of gateway traffic and of permission to spend reset cards or points.
+// OpenAIQuotaRefreshWorker refreshes snapshots and reconciles quota cooldowns
+// independently of gateway traffic or permission to spend reset cards or points.
 type OpenAIQuotaRefreshWorker struct {
 	pager  OAuthRefreshCandidatePager
 	quota  openAIQuotaSnapshotRefresher
