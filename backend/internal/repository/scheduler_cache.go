@@ -1588,6 +1588,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"codex_usage_updated_at",
 		codexUsageObservedAtKey,
 		service.OpenAIQuotaCooldownExtraKey,
+		service.OpenAIQuotaRecoveredAtExtraKey,
 		"auto_pause_5h_threshold",
 		"auto_pause_7d_threshold",
 		"auto_pause_5h_disabled",

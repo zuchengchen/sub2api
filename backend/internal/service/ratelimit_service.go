@@ -41,7 +41,7 @@ type RateLimitService struct {
 	openaiTeamLinkedMu     sync.Mutex
 	openaiTeamLinkedRecent map[string]time.Time
 
-	openAIQuotaUntil sync.Map // account ID -> confirmed deadline
+	openAIQuotaUntil sync.Map // account ID -> openAIQuotaLocalCooldown
 	openAIQuotaUsage func(context.Context, int64) (*OpenAIQuotaUsage, error)
 
 	openai429RecoveryMu     sync.Mutex
