@@ -149,8 +149,16 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	request.Headers = headers
 	retry.Headers = headers
 	lease, err = pool.Acquire(ctx, retry)
-	if err != nil && errors.As(err, &dialErr) && dialErr.StatusCode == http.StatusUnauthorized {
-		s.openAITokenProvider.RecordUnauthorizedAfterRefresh(ctx, owner, strings.TrimPrefix(headers.Get("Authorization"), "Bearer "))
+	if err != nil && errors.As(err, &dialErr) && dialErr.StatusCode == http.StatusUnauthorized && openAIWSDialAuthAttemptUnchanged(dialErr) {
+		rejected := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
+		if capture := retry.captureUnauthorizedAttempt; capture != nil {
+			if capture.rejected != nil {
+				rejected = capture.rejected.GetOpenAIAccessToken()
+			}
+			s.recordOpenAIInferenceUnauthorizedAfterRefresh(ctx, owner, rejected, capture.rejected)
+		} else {
+			s.openAITokenProvider.RecordUnauthorizedAfterRefresh(ctx, owner, rejected)
+		}
 	}
 	return lease, err
 }

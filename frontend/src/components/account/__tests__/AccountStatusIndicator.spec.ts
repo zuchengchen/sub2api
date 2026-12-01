@@ -51,6 +51,27 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it.each([
+    { cooldown: { rate_limit_reset_at: '2099-07-11T13:00:00Z' }, cooldownStatus: 'rateLimited' },
+    { cooldown: { overload_until: '2099-07-11T13:00:00Z' }, cooldownStatus: 'overloaded' }
+  ])('prioritizes persisted OpenAI errors over $cooldownStatus', async ({ cooldown, cooldownStatus }) => {
+    const account = makeAccount({
+      platform: 'openai',
+      type: 'oauth',
+      status: 'error',
+      schedulable: false,
+      error_message: 'OpenAI authentication failed (401)',
+      ...cooldown
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+
+    expect(wrapper.get('.badge-danger').text()).toBe('admin.accounts.status.error')
+    expect(wrapper.text()).toContain(account.error_message)
+    await wrapper.setProps({ account: { ...account, platform: 'anthropic' } })
+    expect(wrapper.get('.badge').text()).toBe(`admin.accounts.status.${cooldownStatus}`)
+    wrapper.unmount()
+  })
+
   it('keeps the paused badge after a healthy Tibo result arrives', async () => {
     const account = makeAccount({ platform: 'openai', type: 'oauth', schedulable: false })
     const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })

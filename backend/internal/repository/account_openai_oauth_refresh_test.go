@@ -46,6 +46,33 @@ func TestAccountRepository_SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(t *t
 	require.Equal(t, service.StatusActive, exec.execArgs[0][8])
 }
 
+func TestAccountRepository_SetOpenAIInferenceAuthErrorIfUnchanged(t *testing.T) {
+	for _, accountType := range []string{service.AccountTypeOAuth, service.AccountTypeAPIKey} {
+		t.Run(accountType, func(t *testing.T) {
+			exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+			repo := newAccountRepositoryWithSQL(nil, exec, nil)
+			proxy := int64(23)
+			attempted := &service.Account{ID: 42, Platform: service.PlatformOpenAI, Type: accountType,
+				Credentials: map[string]any{"_token_version": int64(10)}, ProxyID: &proxy}
+			applied, err := repo.SetOpenAIInferenceAuthErrorIfUnchanged(context.Background(), attempted, "upstream authentication failed (401)")
+			require.NoError(t, err)
+			require.True(t, applied)
+			require.Len(t, exec.execQueries, 1)
+			query := normalizeSQLWhitespace(exec.execQueries[0])
+			for _, part := range []string{"status = $8, schedulable = FALSE", "a.deleted_at IS NULL", "a.platform = $3", "a.type = $4", "a.credentials = $5::jsonb", "a.proxy_id IS NOT DISTINCT FROM $6", "a.status = $9", "INSERT INTO scheduler_outbox"} {
+				require.Contains(t, query, part)
+			}
+			require.Equal(t, []any{"upstream authentication failed (401)", int64(42), service.PlatformOpenAI, accountType,
+				`{"_token_version":10}`, &proxy, service.SchedulerOutboxEventAccountChanged, service.StatusError, service.StatusActive}, exec.execArgs[0])
+			// A credential/route change bypasses both account mutation and outbox.
+			exec.result = rowsAffectedResult(0)
+			applied, err = repo.SetOpenAIInferenceAuthErrorIfUnchanged(context.Background(), attempted, "upstream authentication failed (401)")
+			require.NoError(t, err)
+			require.False(t, applied)
+		})
+	}
+}
+
 func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_MissAndWriteError(t *testing.T) {
 	for _, mode := range []string{"miss", "error"} {
 		t.Run(mode, func(t *testing.T) {

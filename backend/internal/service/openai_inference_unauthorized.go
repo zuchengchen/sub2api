@@ -1,0 +1,166 @@
+package service
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// OpenAIInferenceAuthErrorRepository stops a credential only if the account
+// still has the identity used for the rejected inference attempt.
+type OpenAIInferenceAuthErrorRepository interface {
+	GetByID(ctx context.Context, id int64) (*Account, error)
+	SetOpenAIInferenceAuthErrorIfUnchanged(ctx context.Context, attempted *Account, message string) (bool, error)
+}
+
+type openAIInferenceUnauthorizedAttemptKey struct{}
+
+type openAIInferenceUnauthorizedAttempt struct {
+	account *Account
+}
+
+// Associate the final HTTP response with its sent credential, after any
+// recovery. Keep redirected 401s on the inference error path, but they and
+// re-authenticated responses are not evidence against the original credential.
+func markOpenAIInferenceAuthAttempt(response *http.Response, attempt *http.Request, account *Account) {
+	if response == nil || response.StatusCode != http.StatusUnauthorized || response.Request == nil {
+		return
+	}
+	if account != nil && (attempt == nil || !sameOpenAIResponsesAuthAttempt(attempt, response.Request, attempt.Header.Get("Authorization"))) {
+		account = nil
+	}
+	response.Request = response.Request.WithContext(context.WithValue(response.Request.Context(),
+		openAIInferenceUnauthorizedAttemptKey{}, openAIInferenceUnauthorizedAttempt{account: account}))
+}
+
+func openAIInferenceUnauthorizedHTTPAttempt(response *http.Response) (openAIInferenceUnauthorizedAttempt, bool) {
+	if response == nil || response.StatusCode != http.StatusUnauthorized || response.Request == nil {
+		return openAIInferenceUnauthorizedAttempt{}, false
+	}
+	attempt, tracked := response.Request.Context().Value(openAIInferenceUnauthorizedAttemptKey{}).(openAIInferenceUnauthorizedAttempt)
+	return attempt, tracked
+}
+
+// The result says whether this was an inference 401, not whether its account
+// could be changed. The request can still fail over after a concurrent reauth.
+func (s *OpenAIGatewayService) recordOpenAIInferenceHTTPUnauthorized(ctx context.Context, response *http.Response, body []byte) bool {
+	attempt, tracked := openAIInferenceUnauthorizedHTTPAttempt(response)
+	if tracked {
+		s.recordOpenAIInferenceUnauthorized(ctx, attempt.account, body)
+	}
+	return tracked
+}
+
+// Call from conversation forwarding, after any request-level recovery. Tools,
+// quota, catalog and diagnostics keep their existing error policies.
+func (s *OpenAIGatewayService) handleOpenAIInferenceHTTPError(ctx context.Context, account *Account, response *http.Response, body []byte, canonicalModel ...string) bool {
+	if s.recordOpenAIInferenceHTTPUnauthorized(ctx, response, body) {
+		return true
+	}
+	return s.handleOpenAIAccountUpstreamError(ctx, account, response.StatusCode, response.Header, body, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) openAIInferenceAccountRepository() OpenAIInferenceAuthErrorRepository {
+	if s == nil {
+		return nil
+	}
+	repo := s.accountRepo
+	if repo == nil && s.rateLimitService != nil {
+		repo = s.rateLimitService.accountRepo
+	}
+	store, _ := repo.(OpenAIInferenceAuthErrorRepository)
+	return store
+}
+
+func openAIInferenceBearerMatches(account *Account, headers http.Header) bool {
+	authorization := headers.Get("Authorization")
+	switch {
+	case account.IsOpenAIAgentIdentity():
+		// This bearer is minted from the stored task and key instead of
+		// being persisted directly in the credential document.
+		return authorization != ""
+	case account.IsOpenAIOAuthLike():
+		if workspace := account.GetChatGPTAccountID(); workspace != "" &&
+			headers.Get("chatgpt-account-id") != "" && headers.Get("chatgpt-account-id") != workspace {
+			return false
+		}
+		return sentOpenAIAccessTokenMatches(account, authorization)
+	case account.IsOpenAIApiKey():
+		key := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
+		return key != "" && authorization == "Bearer "+key
+	default:
+		return false
+	}
+}
+
+// Capture the attempted credential document before sending. Reload only if the
+// transmitted bearer has already changed (e.g. a proactive OAuth refresh).
+func (s *OpenAIGatewayService) openAIInferenceAuthAttemptAccount(ctx context.Context, account *Account, sentHeaders http.Header) *Account {
+	if account == nil || !account.IsOpenAI() {
+		return nil
+	}
+	repo := s.openAIInferenceAccountRepository()
+	if repo == nil {
+		return nil
+	}
+	if openAIInferenceBearerMatches(account, sentHeaders) {
+		return snapshotOAuthRefreshAccount(account)
+	}
+	if !account.IsOpenAIOAuthLike() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, openAIAccountStateUpdateTimeout)
+	defer cancel()
+	latest, err := repo.GetByID(ctx, account.ID)
+	if err != nil || latest == nil || latest.ID != account.ID || latest.Platform != account.Platform || latest.Type != account.Type ||
+		valueOrZero(latest.ProxyID) != valueOrZero(account.ProxyID) || !openAIInferenceBearerMatches(latest, sentHeaders) {
+		return nil
+	}
+	return snapshotOAuthRefreshAccount(latest)
+}
+
+func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorized(ctx context.Context, attempted *Account, body []byte) {
+	if attempted == nil || !attempted.IsOpenAI() {
+		return
+	}
+	writer := s.openAIInferenceAccountRepository()
+	if writer == nil {
+		return
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+
+	// Do not store a provider's arbitrary error body or a message that may
+	// echo an Authorization header. Known machine codes remain useful in UI.
+	message := "OpenAI upstream authentication failed (401)"
+	if code := strings.ToLower(strings.TrimSpace(extractUpstreamErrorCode(body))); code == "token_revoked" ||
+		code == "token_invalidated" || code == "invalid_api_key" || code == "invalid_token" || code == "token_expired" {
+		message += ": " + code
+	}
+	applied, err := writer.SetOpenAIInferenceAuthErrorIfUnchanged(stateCtx, attempted, message)
+	if err != nil {
+		slog.Error("openai_inference_401_set_error_failed", "account_id", attempted.ID, "error", err)
+		return
+	}
+	if !applied {
+		return
+	}
+	s.BlockAccountScheduling(attempted, time.Time{}, "openai_inference_401")
+	if s.rateLimitService != nil && s.rateLimitService.tokenCacheInvalidator != nil && attempted.IsOpenAIOAuthLike() {
+		if err := s.rateLimitService.tokenCacheInvalidator.InvalidateToken(stateCtx, attempted); err != nil {
+			slog.Warn("oauth_401_invalidate_cache_failed", "account_id", attempted.ID, "error", err)
+		}
+	}
+}
+
+func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorizedAfterRefresh(ctx context.Context, owner *Account, bearer string, attempted *Account) {
+	if s.openAIInferenceAccountRepository() == nil {
+		// With no durable inference tracker, keep the existing OAuth
+		// recovery behavior. Production supplies the guarded tracker.
+		s.openAITokenProvider.RecordUnauthorizedAfterRefresh(ctx, owner, bearer)
+		return
+	}
+	s.openAITokenProvider.RecordUnauthorizedAfterRefresh(ctx, owner, bearer, attempted)
+}

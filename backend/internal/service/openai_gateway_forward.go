@@ -1271,9 +1271,11 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		retryBudget := s.openAIWSRetryTotalBudget()
 		retryStartedAt := time.Now()
 		wsRejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+		wsAuthAttempt := &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount}
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			wsAttempts = attempt
+			wsAuthAttempt.rejected = nil
 			wsResult, wsErr = withOpenAIRejectedFieldRetryAttempt(c, body, wsRejectedFieldRetryState, func() (*OpenAIForwardResult, error) {
 				return s.forwardOpenAIWSV2(
 					ctx,
@@ -1293,6 +1295,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 					attempt,
 					wsLastFailureReason,
 					&agentTaskRecoveryTried,
+					wsAuthAttempt,
 				)
 			})
 			if signal, ok := asOpenAIRejectedFieldStreamRetrySignal(wsErr); ok {
@@ -1506,15 +1509,19 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			// Local OAuth reload/refresh recovery has already finished. A rejected
 			// handshake has sent no model request, so the ordinary bounded handler
 			// loop may try another account without replaying on this credential.
-			if ctx.Err() == nil && !openAIStreamClientOutputStarted(c, false) {
-				var dialErr *openAIWSDialError
-				if errors.As(wsErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUnauthorized {
+			var dialErr *openAIWSDialError
+			if errors.As(wsErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUnauthorized {
+				s.recordOpenAIInferenceUnauthorized(ctx, wsAuthAttempt.rejected, dialErr.ResponseBody)
+				if ctx.Err() == nil && !openAIStreamClientOutputStarted(c, false) {
 					message := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(dialErr.ResponseBody)))
 					if message == "" {
 						message = "upstream websocket authentication failed"
 					}
 					if s.shouldFailoverOpenAIUpstreamResponse(account, dialErr.StatusCode, message, dialErr.ResponseBody) {
-						shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+						shouldDisable := account.IsOpenAI()
+						if !shouldDisable {
+							shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+						}
 						return nil, s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, message, shouldDisable, false)
 					}
 				}
@@ -1643,6 +1650,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				agentTaskRecoveryTried = true
 				expectedTaskID := account.GetCredential("task_id")
 				if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+					s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 					return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 				}
 				continue
@@ -1731,7 +1739,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 					Detail:             upstreamDetail,
 				})
 
-				shouldDisable := s.handleFailoverSideEffects(ctx, resp, account, respBody, upstreamModel)
+				shouldDisable := s.handleOpenAIInferenceHTTPError(ctx, account, resp, respBody, upstreamModel)
 				return nil, s.newOpenAIAccountFailoverError(
 					account,
 					resp.StatusCode,

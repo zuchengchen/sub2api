@@ -850,7 +850,7 @@ retryHTTPBridge:
 			return nil, buildErr
 		}
 		httpAttempt++
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
 			if turn == 1 {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -908,6 +908,7 @@ retryHTTPBridge:
 		} else if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
 			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody)
 		}
+		inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 		if account.Platform == PlatformOpenAI && isOpenAIModelUnavailableError(resp.StatusCode, respBody) {
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
 			clientError := buildOpenAIResponseFailedEvent("", originalModel, 0, OpenAIModelUnavailableClientErrorBody(), OpenAIModelUnavailableClientMessage)
@@ -921,7 +922,7 @@ retryHTTPBridge:
 			}
 			return partial, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)
 		}
-		if account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
+		if !inference401 && account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
 		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)

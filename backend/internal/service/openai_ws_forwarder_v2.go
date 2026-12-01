@@ -45,6 +45,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	attempt int,
 	lastFailureReason string,
 	agentTaskRecoveryTried *bool,
+	unauthorizedAttempt ...*openAIWSUnauthorizedAttemptCapture,
 ) (*OpenAIForwardResult, error) {
 	if s == nil || account == nil {
 		return nil, wrapOpenAIWSFallback("invalid_state", errors.New("service or account is nil"))
@@ -434,6 +435,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		ForcePreferredConn: cookieWS && previousResponseID != "" && preferredConnID != "",
 		ForceNewConn:       forceNewConn,
 		ProxyURL:           proxyURL,
+	}
+	if !cookieWS && len(unauthorizedAttempt) != 0 {
+		acquireRequest.captureUnauthorizedAttempt = unauthorizedAttempt[0]
 	}
 	// This entry is HTTP ingress before any frame has been sent. Prior
 	// attempts can only reach this fresh acquire after their replay guards

@@ -4,6 +4,7 @@ import { defineComponent } from 'vue'
 
 import AccountsView from '../AccountsView.vue'
 import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import UsageProgressBar from '@/components/account/UsageProgressBar.vue'
 import { i18n } from '@/i18n'
 
@@ -363,6 +364,45 @@ describe('admin AccountsView lite account list', () => {
     expect(getBatchUsage).toHaveBeenCalledTimes(1)
     expect(listWithEtag).toHaveBeenLastCalledWith(1, 50, expect.objectContaining({ lite: '1' }), expect.objectContaining({ etag: 'quota-1' }))
     expect(getBatchTodayStatsWithEtag).not.toHaveBeenCalled()
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('updates persisted GPT errors and recovery without replacing the row on the five-minute poll', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const account = { ...listRow, error_message: null, updated_at: '2026-11-20T00:00:00Z' }
+    const other = { ...account, id: 43, name: 'other upstream', platform: 'anthropic' }
+    const page = { total: 2, pages: 1 }
+    listAccounts.mockResolvedValueOnce({ ...page, items: [{ ...account }, { ...other }] })
+    const error = { status: 'error', error_message: 'OpenAI authentication failed (401)', schedulable: false }
+    listWithEtag.mockResolvedValueOnce({
+      notModified: false, etag: 'error',
+      data: { ...page, items: [
+        { ...account, ...error, name: 'renamed upstream', updated_at: '2026-11-20T00:01:00Z' },
+        { ...other, ...error }
+      ] }
+    })
+    const wrapper = mountView(true, true)
+    await flushPromises()
+    const rowStatus = () => wrapper.getComponent(AccountStatusIndicator)
+    expect(rowStatus().get('.badge').text()).toBe('admin.accounts.status.active')
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(rowStatus().get('.badge').text()).toBe('admin.accounts.status.error')
+    expect(rowStatus().text()).toContain(error.error_message)
+    expect(wrapper.getComponent(DataTableStub).props('data')).toEqual([{ ...account, ...error }, other])
+
+    listWithEtag.mockResolvedValueOnce({
+      notModified: false, etag: 'recovered',
+      data: { ...page, items: [{ ...account, updated_at: '2026-11-20T00:06:00Z' }, other] }
+    })
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(rowStatus().get('.badge').text()).toBe('admin.accounts.status.active')
+    expect(rowStatus().text()).not.toContain(error.error_message)
+    expect(wrapper.getComponent(DataTableStub).props('data')).toEqual([account, other])
+    expect(listWithEtag).toHaveBeenCalledTimes(2)
+    expect(listWithEtag).toHaveBeenLastCalledWith(1, 50, expect.anything(), expect.objectContaining({ etag: 'error' }))
     expect(listAccounts).toHaveBeenCalledTimes(1)
     wrapper.unmount()
   })

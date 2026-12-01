@@ -904,6 +904,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
 		sentHeaders := cloneHeader(headers)
+		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
 		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
 			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
 		}, headers, dialer)
@@ -939,8 +940,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if recovered {
 					continue
 				}
-			} else if oauthCredentialOwner != nil && s.openAITokenProvider != nil {
-				s.openAITokenProvider.RecordUnauthorizedAfterRefresh(ctx, oauthCredentialOwner, strings.TrimPrefix(sentHeaders.Get("Authorization"), "Bearer "))
+			} else if oauthCredentialOwner != nil && s.openAITokenProvider != nil && openAIWSDialAuthAttemptUnchanged(dialErr) {
+				s.recordOpenAIInferenceUnauthorizedAfterRefresh(ctx, oauthCredentialOwner, strings.TrimPrefix(sentHeaders.Get("Authorization"), "Bearer "), attempted)
+			}
+			if openAIWSDialAuthAttemptUnchanged(dialErr) {
+				s.recordOpenAIInferenceUnauthorized(ctx, attempted, dialErr.ResponseBody)
 			}
 		}
 		logOpenAIWSV2Passthrough(

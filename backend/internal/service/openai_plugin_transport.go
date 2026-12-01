@@ -19,8 +19,26 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false)
+}
+
+func (s *OpenAIGatewayService) doOpenAIInferenceUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, account != nil && account.IsOpenAI())
+}
+
+func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference bool) (response *http.Response, err error) {
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err
+	}
+	attempt := request
+	var attemptedAccount *Account
+	if inference {
+		attemptedAccount = s.openAIInferenceAuthAttemptAccount(request.Context(), account, request.Header)
+		defer func() {
+			if err == nil {
+				markOpenAIInferenceAuthAttempt(response, attempt, attemptedAccount)
+			}
+		}()
 	}
 	sentAuthorization := request.Header.Get("Authorization")
 	rejectedToken := strings.TrimPrefix(sentAuthorization, "Bearer ")
@@ -29,7 +47,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	if responses {
 		sentAccount = s.openAITokenProvider.accountForSentOpenAIAccess(request.Context(), account, sentAuthorization)
 	}
-	response, err := s.doOpenAIUpstreamOnce(request, proxyURL, account)
+	response, err = s.doOpenAIUpstreamOnce(request, proxyURL, account)
 	if err != nil || response == nil || response.StatusCode != http.StatusUnauthorized || s.openAITokenProvider == nil {
 		return response, err
 	}
@@ -75,6 +93,13 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 	}
 	retry.Header = reloadedHeaders
 	sentAuthorization = reloadedHeaders.Get("Authorization")
+	if inference {
+		attempt = retry
+		attemptedAccount = nil
+		if valueOrZero(reloadedOwner.ProxyID) == valueOrZero(account.ProxyID) && openAIInferenceBearerMatches(reloadedOwner, retry.Header) {
+			attemptedAccount = snapshotOAuthRefreshAccount(reloadedOwner)
+		}
+	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
 	if err != nil || response == nil || response.StatusCode != http.StatusUnauthorized {
 		return response, err
@@ -103,17 +128,25 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 		if retry.Body != nil && retry.Body != http.NoBody {
 			_ = retry.Body.Close()
 		}
-		// Preserve the original 401 and its normal account error policy. A
-		// temporary refresh transport failure must not become a permanent ban.
+		// Preserve the observed upstream 401, not the token endpoint's error.
+		// The conversation forwarding path decides whether that response can
+		// safely change the account's state.
 		return response, nil
 	}
 	if response.Body != nil {
 		_ = response.Body.Close()
 	}
 	retry.Header.Set("Authorization", "Bearer "+token)
+	if inference || responses {
+		attempt = retry
+		attemptedAccount = nil
+		if valueOrZero(credentialAccount.ProxyID) == valueOrZero(account.ProxyID) {
+			attemptedAccount = s.openAIInferenceAuthAttemptAccount(retry.Context(), credentialAccount, retry.Header)
+		}
+	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
 	if err == nil && response != nil && response.StatusCode == http.StatusUnauthorized && responses && sameOpenAIResponsesAuthAttempt(retry, response.Request, "Bearer "+token) {
-		s.openAITokenProvider.RecordUnauthorizedAfterRefresh(request.Context(), credentialAccount, token)
+		s.recordOpenAIInferenceUnauthorizedAfterRefresh(request.Context(), credentialAccount, token, attemptedAccount)
 	}
 	return response, err
 }
@@ -121,9 +154,9 @@ func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL 
 // A redirect can change the endpoint, omit credentials, or select a different
 // workspace. Only a 401 for the inference attempt itself is evidence about it.
 func sameOpenAIResponsesAuthAttempt(request, final *http.Request, authorization string) bool {
-	return final != nil && final.URL != nil && final.Header.Get("Authorization") == authorization &&
+	return request != nil && request.URL != nil && final != nil && final.URL != nil && final.Header.Get("Authorization") == authorization &&
 		final.Method == request.Method && final.URL.String() == request.URL.String() &&
-		strings.EqualFold(final.Host, request.Host) &&
+		strings.EqualFold(firstNonEmpty(final.Host, final.URL.Host), firstNonEmpty(request.Host, request.URL.Host)) &&
 		final.Header.Get("chatgpt-account-id") == request.Header.Get("chatgpt-account-id")
 }
 
