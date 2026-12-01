@@ -29,23 +29,20 @@ func newTiboGroupFixture(t *testing.T) *tiboGroupFixture {
 	t.Helper()
 	f := &tiboGroupFixture{t: t, ctx: context.Background(), client: testEntClient(t), cache: &schedulerCacheRecorder{}}
 	f.repo = newAccountRepositoryWithSQL(f.client, integrationDB, f.cache)
-	for i, name := range []string{service.TiboWelfareGroupName, service.TiboHealthyGroupName, "tibo-unrelated-" + t.Name()} {
-		g := mustCreateGroup(t, f.client, &service.Group{Name: name, Platform: service.PlatformOpenAI})
-		id := g.ID
-		t.Cleanup(func() {
-			_, err := integrationDB.ExecContext(context.Background(), "DELETE FROM groups WHERE id=$1", id)
-			require.NoError(t, err)
-		})
-		switch i {
-		case 0:
-			f.welfare = id
-		case 1:
-			f.healthy = id
-		case 2:
-			f.other = id
-		}
-	}
+	f.welfare = f.group(service.TiboWelfareGroupName)
+	f.healthy = f.group(service.TiboHealthyGroupName)
+	f.other = f.group("tibo-unrelated-" + t.Name())
 	return f
+}
+
+func (f *tiboGroupFixture) group(name string) int64 {
+	f.t.Helper()
+	group := mustCreateGroup(f.t, f.client, &service.Group{Name: name, Platform: service.PlatformOpenAI})
+	f.t.Cleanup(func() {
+		_, err := integrationDB.ExecContext(f.ctx, "DELETE FROM groups WHERE id=$1", group.ID)
+		require.NoError(f.t, err)
+	})
+	return group.ID
 }
 
 func (f *tiboGroupFixture) account(kind, platform string, groups ...int64) *service.Account {
@@ -161,6 +158,40 @@ func TestTiboAutoGroupScopeAndUnavailableTargets(t *testing.T) {
 	require.NoError(t, err)
 	f.sample(a.ID, "degraded")
 	require.Equal(t, before, f.memberships(a.ID))
+}
+
+func TestTiboAutoGroupWelfareNames(t *testing.T) {
+	t.Run("current name with deleted legacy group", func(t *testing.T) {
+		f := newTiboGroupFixture(t)
+		_, err := f.client.Group.UpdateOneID(f.welfare).SetDeletedAt(time.Now()).Save(f.ctx)
+		require.NoError(t, err)
+		welfareID := f.group("GPT-福利(默认降智)")
+		a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, f.other)
+		before := f.memberships(a.ID)
+
+		f.sample(a.ID, "degraded")
+		after := f.memberships(a.ID)
+		require.Len(t, after, 2)
+		require.NotContains(t, after, f.healthy)
+		require.Contains(t, after, welfareID)
+		require.Equal(t, before[f.healthy].Priority, after[welfareID].Priority)
+		require.Equal(t, before[f.healthy].CreatedAt, after[welfareID].CreatedAt)
+		require.Equal(t, before[f.other], after[f.other])
+		require.ElementsMatch(t, []int64{welfareID, f.other}, f.cache.accounts[a.ID].GroupIDs)
+
+		f.sample(a.ID, "healthy")
+		require.Equal(t, before, f.memberships(a.ID))
+	})
+
+	t.Run("both welfare names active", func(t *testing.T) {
+		f := newTiboGroupFixture(t)
+		f.group("GPT-福利(默认降智)")
+		a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy)
+		before := f.memberships(a.ID)
+
+		f.sample(a.ID, "degraded")
+		require.Equal(t, before, f.memberships(a.ID))
+	})
 }
 
 func TestTiboAutoGroupOldAndDuplicateSamples(t *testing.T) {
