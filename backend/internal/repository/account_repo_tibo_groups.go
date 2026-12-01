@@ -13,7 +13,10 @@ import (
 	"github.com/lib/pq"
 )
 
-const tiboAutoGroupSampleKey = "codex_tibo_verdict:auto_group"
+const (
+	tiboAutoGroupSampleKey          = "codex_tibo_verdict:auto_group"
+	tiboDefaultDegradedWelfareGroup = "GPT-福利(默认降智)"
+)
 
 var _ service.TiboAutoGroupRepository = (*accountRepository)(nil)
 
@@ -122,13 +125,13 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 }
 
 func moveTiboAccountGroup(ctx context.Context, client *dbent.Client, id int64, verdict string) (from, to int64, changed bool, reason string, err error) {
-	rows, err := client.QueryContext(ctx, `SELECT id,name FROM groups WHERE name IN ($1,$2)
+	rows, err := client.QueryContext(ctx, `SELECT id,name FROM groups WHERE name IN ($1,$2,$3)
 		AND platform='openai' AND status='active' AND deleted_at IS NULL ORDER BY id FOR SHARE`,
-		service.TiboWelfareGroupName, service.TiboHealthyGroupName)
+		service.TiboWelfareGroupName, tiboDefaultDegradedWelfareGroup, service.TiboHealthyGroupName)
 	if err != nil {
 		return 0, 0, false, "", err
 	}
-	groups := map[string]int64{}
+	var healthyID, welfareID int64
 	count := 0
 	for rows.Next() {
 		count++
@@ -138,17 +141,23 @@ func moveTiboAccountGroup(ctx context.Context, client *dbent.Client, id int64, v
 			rows.Close()
 			return 0, 0, false, "", err
 		}
-		groups[name] = groupID
+		if name == service.TiboHealthyGroupName {
+			healthyID = groupID
+		} else {
+			welfareID = groupID
+		}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return 0, 0, false, "", err
 	}
-	if len(groups) != 2 || count != 2 {
+	// Exactly one active group must represent each role, even when both
+	// welfare names exist in the database.
+	if count != 2 || healthyID == 0 || welfareID == 0 {
 		return 0, 0, false, "target_unavailable", nil
 	}
-	from, to = groups[service.TiboHealthyGroupName], groups[service.TiboWelfareGroupName]
+	from, to = healthyID, welfareID
 	if verdict == "healthy" {
 		from, to = to, from
 	}
