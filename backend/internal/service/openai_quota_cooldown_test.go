@@ -153,3 +153,40 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 		})
 	}
 }
+
+type quotaRecoverySnapshotCache struct {
+	SchedulerCache
+	account *Account
+}
+
+func (c quotaRecoverySnapshotCache) GetAccount(context.Context, int64) (*Account, error) {
+	return c.account, nil
+}
+
+func TestOpenAIQuotaRecoveryInvalidatesOldWebSocketAndReplicaCooldown(t *testing.T) {
+	now := time.Now()
+	limitedAt, resetAt := now.Add(-time.Hour), now.Add(time.Hour).Truncate(time.Second)
+	stale := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, RateLimitedAt: &limitedAt, RateLimitResetAt: &resetAt,
+		Extra: map[string]any{OpenAIQuotaCooldownExtraKey: resetAt.Unix()}}
+	recovered := &Account{ID: stale.ID, Platform: stale.Platform, Type: stale.Type,
+		Extra: map[string]any{OpenAIQuotaRecoveredAtExtraKey: now.UnixMicro()}}
+	replica := NewRateLimitService(nil, nil, nil, nil)
+	replica.extendLocalOpenAIQuota(stale.ID, resetAt, limitedAt)
+	cache := &quotaRecoverySnapshotCache{account: stale}
+	gateway := &OpenAIGatewayService{rateLimitService: replica, schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
+	checkWSTurn := func() error {
+		return gateway.quotaFailureForWSTurn(t.Context(), stale, nil, "gpt-6.2-astra")
+	}
+	require.Error(t, checkWSTurn())
+	cache.account = &Account{ID: recovered.ID, Platform: recovered.Platform, Type: recovered.Type}
+	require.Error(t, checkWSTurn(), "an empty older scheduler snapshot cannot lift a known rejection")
+	cache.account = recovered
+	require.NoError(t, checkWSTurn(), "a recovery from another replica invalidates both stale gates")
+	_, cached := replica.openAIQuotaUntil.Load(stale.ID)
+	require.False(t, cached)
+
+	// A later rejection may have the identical reset time. The old recovery
+	// watermark only supersedes the earlier observation.
+	replica.extendLocalOpenAIQuota(stale.ID, resetAt, now.Add(time.Second))
+	require.Error(t, checkWSTurn())
+}

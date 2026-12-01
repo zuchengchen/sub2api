@@ -66,10 +66,28 @@ func (w *OpenAIRateLimitWindow) UnmarshalJSON(data []byte) error {
 
 // OpenAIRateLimit is a rate-limit envelope (primary + optional secondary window).
 type OpenAIRateLimit struct {
-	Allowed         bool                   `json:"allowed"`
-	LimitReached    bool                   `json:"limit_reached"`
-	PrimaryWindow   *OpenAIRateLimitWindow `json:"primary_window,omitempty"`
-	SecondaryWindow *OpenAIRateLimitWindow `json:"secondary_window,omitempty"`
+	Allowed             bool                   `json:"allowed"`
+	LimitReached        bool                   `json:"limit_reached"`
+	PrimaryWindow       *OpenAIRateLimitWindow `json:"primary_window,omitempty"`
+	SecondaryWindow     *OpenAIRateLimitWindow `json:"secondary_window,omitempty"`
+	missingLimitReached bool
+}
+
+func (r *OpenAIRateLimit) UnmarshalJSON(data []byte) error {
+	type rateLimit OpenAIRateLimit
+	var fields struct {
+		rateLimit
+		LimitReached *bool `json:"limit_reached"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*r = OpenAIRateLimit(fields.rateLimit)
+	r.missingLimitReached = fields.LimitReached == nil
+	if fields.LimitReached != nil {
+		r.LimitReached = *fields.LimitReached
+	}
+	return nil
 }
 
 // OpenAIAdditionalRateLimit describes a per-feature rate limit.
@@ -125,6 +143,7 @@ type OpenAIQuotaUsage struct {
 	FetchedAt             int64                        `json:"fetched_at"`
 	QueryStartedAt        int64                        `json:"query_started_at_us,omitempty"`
 	autoResetCandidates   []openAIAutoResetCreditCandidate
+	quotaCooldownAt       time.Time
 }
 
 func (u *OpenAIQuotaUsage) creditsSnapshot() openAICreditsSnapshot {
@@ -221,7 +240,8 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
+	account, _ := s.accountRepo.GetByID(ctx, accountID)
+	agentIdentity := account != nil && account.IsOpenAIAgentIdentity()
 
 	var payload OpenAIQuotaUsage
 	for recovered := false; ; {
@@ -259,6 +279,9 @@ func (s *OpenAIQuotaService) QueryUsage(ctx context.Context, accountID int64) (*
 
 	payload.QueryStartedAt = queryStartedAt
 	payload.FetchedAt = time.Now().Unix()
+	if account != nil && account.IsOpenAIOAuth() && account.RateLimitedAt != nil && account.RateLimitResetAt != nil && account.RateLimitResetAt.After(time.Now()) {
+		payload.quotaCooldownAt = *account.RateLimitedAt
+	}
 	details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
 	if details != nil {
 		payload.autoResetCandidates = details.AutoResetCandidates
@@ -290,7 +313,7 @@ func (s *OpenAIQuotaService) RefreshQuotaSnapshots(ctx context.Context, accountI
 	if err != nil {
 		return err
 	}
-	return s.cacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits, usage.usageSnapshotUpdates())
+	return s.cacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits, usage)
 }
 
 // CacheResetCreditsSnapshot persists a complete reset-credit snapshot after an
@@ -315,7 +338,7 @@ func (s *OpenAIQuotaService) CacheCreditsSnapshot(ctx context.Context, accountID
 	if usage == nil {
 		return infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_EMPTY_USAGE", "openai quota query returned an empty result")
 	}
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, usage.usageSnapshotUpdates()); err != nil {
+	if err := s.saveQuotaSnapshot(ctx, accountID, usage.usageSnapshotUpdates(), usage); err != nil {
 		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_CACHE_WRITE_FAILED", "failed to cache Codex credits").WithCause(err)
 	}
 	return nil
@@ -327,7 +350,7 @@ func (s *OpenAIQuotaService) CachePostResetSnapshot(ctx context.Context, account
 	if usage == nil {
 		return s.cacheResetCreditsSnapshot(ctx, accountID, nil, nil)
 	}
-	return s.cacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits, usage.usageSnapshotUpdates())
+	return s.cacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits, usage)
 }
 
 func addResetCreditsSnapshot(updates map[string]any, credits *OpenAIRateLimitResetCredits) error {
@@ -342,18 +365,19 @@ func addResetCreditsSnapshot(updates map[string]any, credits *OpenAIRateLimitRes
 	return nil
 }
 
-func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, updates map[string]any) error {
+func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, accountID int64, credits *OpenAIRateLimitResetCredits, usage *OpenAIQuotaUsage) error {
 	if err := scopedAccountIDAccess(ctx, s.accountRepo, accountID, scopedAccountOperation(ctx, "openai.quota.read")); err != nil {
 		return err
 	}
-	if updates == nil {
-		updates = make(map[string]any, 1)
+	updates := make(map[string]any, 1)
+	if usage != nil {
+		updates = usage.usageSnapshotUpdates()
 	}
 	detailsErr := addResetCreditsSnapshot(updates, credits)
 	if len(updates) == 0 {
 		return detailsErr
 	}
-	if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
+	if err := s.saveQuotaSnapshot(ctx, accountID, updates, usage); err != nil {
 		return infraerrors.New(
 			http.StatusInternalServerError,
 			"OPENAI_QUOTA_CACHE_WRITE_FAILED",
@@ -361,6 +385,24 @@ func (s *OpenAIQuotaService) cacheResetCreditsSnapshot(ctx context.Context, acco
 		).WithCause(err)
 	}
 	return detailsErr
+}
+
+func (s *OpenAIQuotaService) saveQuotaSnapshot(ctx context.Context, accountID int64, updates map[string]any, usage *OpenAIQuotaUsage) error {
+	if err := s.accountRepo.UpdateExtra(ctx, accountID, updates); err != nil {
+		return err
+	}
+	if usage == nil || usage.quotaCooldownAt.IsZero() || usage.QueryStartedAt <= 0 || !openAIQuotaAvailable(usage.RateLimit) ||
+		adminaccess.FromContext(ctx) != nil {
+		return nil
+	}
+	repo, ok := s.accountRepo.(openAIQuotaRecoveryRepository)
+	if !ok {
+		return nil
+	}
+	// A complete quota response can omit a window. Drop its old values when
+	// recovering so cached utilization cannot keep the account parked.
+	snapshot := codexUsageSnapshotFromQuota(usage, time.Now()).Normalize()
+	return repo.RecoverOpenAIQuotaCooldown(ctx, accountID, time.UnixMicro(usage.QueryStartedAt), usage.quotaCooldownAt, snapshot.Used5hPercent == nil, snapshot.Used7dPercent == nil)
 }
 
 func buildOpenAIQuotaUsageWindowUpdates(usage *OpenAIQuotaUsage, now time.Time) map[string]any {

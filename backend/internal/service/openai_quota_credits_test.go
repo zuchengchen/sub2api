@@ -138,6 +138,79 @@ func TestRefreshQuotaSnapshots(t *testing.T) {
 	}
 }
 
+type quotaRecoveryRecorder struct {
+	*stubQuotaAccountRepo
+	queryStartedAt, limitedAt time.Time
+	missing5h, missing7d      bool
+}
+
+func (r *quotaRecoveryRecorder) RecoverOpenAIQuotaCooldown(_ context.Context, _ int64, queryStartedAt, limitedAt time.Time, missing5h, missing7d bool) error {
+	r.queryStartedAt, r.limitedAt = queryStartedAt, limitedAt
+	r.missing5h, r.missing7d = missing5h, missing7d
+	return nil
+}
+
+func TestRefreshQuotaSnapshotsRecoversAnExplicitlyAvailableQuota(t *testing.T) {
+	const weekly = `"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}`
+	const windows = weekly + `,"secondary_window":{"used_percent":35,"limit_window_seconds":18000}`
+	for _, tc := range []struct {
+		name, rateLimit string
+		manual, recover bool
+		missing5h       bool
+	}{
+		{"weekly only", `{"allowed":true,"limit_reached":false,` + weekly + `}`, false, true, true},
+		{"both windows", `{"allowed":true,"limit_reached":false,` + windows + `}`, false, true, false},
+		{"manual refresh", `{"allowed":true,"limit_reached":false,` + weekly + `}`, true, true, true},
+		{"still limited", `{"allowed":true,"limit_reached":true,` + weekly + `}`, false, false, false},
+		{"not allowed", `{"allowed":false,"limit_reached":false,` + weekly + `}`, false, false, false},
+		{"missing limit flag", `{"allowed":true,` + weekly + `}`, false, false, false},
+		{"missing windows", `{"allowed":true,"limit_reached":false}`, false, false, false},
+		{"missing percentage", `{"allowed":true,"limit_reached":false,` + weekly + `,"secondary_window":{"limit_window_seconds":18000}}`, false, false, false},
+		{"exhausted secondary", `{"allowed":true,"limit_reached":false,` + weekly + `,"secondary_window":{"used_percent":100,"limit_window_seconds":18000}}`, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limitedAt, resetAt := time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+			account := &Account{
+				ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive,
+				RateLimitedAt: &limitedAt, RateLimitResetAt: &resetAt,
+				Credentials: map[string]any{"access_token": "test-token", "chatgpt_account_id": "test-workspace"},
+			}
+			repo := &quotaRecoveryRecorder{stubQuotaAccountRepo: &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}}
+			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "test-token"}}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/backend-api/wham/rate-limit-reset-credits" {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"rate_limit":%s}`, tc.rateLimit)
+			}))
+			defer srv.Close()
+			svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), newQuotaRedirectingFactory(srv), nil)
+			ctx := t.Context()
+			if tc.manual {
+				usage, err := svc.QueryUsage(ctx, account.ID)
+				require.NoError(t, err)
+				require.Zero(t, repo.extraUpdateCalls)
+				require.True(t, repo.queryStartedAt.IsZero())
+				require.NoError(t, svc.CacheCreditsSnapshot(ctx, account.ID, usage))
+			} else {
+				// Reset-card details are independent of the successful usage read.
+				require.Error(t, svc.RefreshQuotaSnapshots(ctx, account.ID))
+			}
+			require.Equal(t, 1, repo.extraUpdateCalls)
+			if !tc.recover {
+				require.True(t, repo.queryStartedAt.IsZero())
+				return
+			}
+			require.Equal(t, limitedAt, repo.limitedAt)
+			require.Equal(t, repo.extraUpdates[account.ID]["codex_usage_observed_at_us"], repo.queryStartedAt.UnixMicro())
+			require.Equal(t, tc.missing5h, repo.missing5h)
+			require.False(t, repo.missing7d)
+		})
+	}
+}
+
 func TestCacheCodexCreditsSnapshot(t *testing.T) {
 	ctx := context.Background()
 	repo := &stubQuotaAccountRepo{}

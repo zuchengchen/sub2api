@@ -584,15 +584,19 @@ func (r *accountRepository) updateLockedAccount(
 	} else {
 		builder.ClearExpiresAt()
 	}
-	if account.RateLimitedAt != nil {
-		builder.SetRateLimitedAt(*account.RateLimitedAt)
-	} else {
-		builder.ClearRateLimitedAt()
-	}
-	if account.RateLimitResetAt != nil {
-		builder.SetRateLimitResetAt(*account.RateLimitResetAt)
-	} else {
-		builder.ClearRateLimitResetAt()
+	// OpenAI OAuth cooldowns are written by the rate-limit paths. An edit
+	// holding a stale account snapshot must preserve the current cooldown.
+	if !account.IsOpenAIOAuth() {
+		if account.RateLimitedAt != nil {
+			builder.SetRateLimitedAt(*account.RateLimitedAt)
+		} else {
+			builder.ClearRateLimitedAt()
+		}
+		if account.RateLimitResetAt != nil {
+			builder.SetRateLimitResetAt(*account.RateLimitResetAt)
+		} else {
+			builder.ClearRateLimitResetAt()
+		}
 	}
 	if account.OverloadUntil != nil {
 		builder.SetOverloadUntil(*account.OverloadUntil)
@@ -2407,54 +2411,100 @@ func (r *accountRepository) ListModelAvailabilityCandidates(
 }
 
 func (r *accountRepository) SetRateLimited(ctx context.Context, id int64, resetAt time.Time) error {
-	now := time.Now()
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id), dbaccount.Or(
-			dbaccount.PlatformNEQ(service.PlatformOpenAI), dbaccount.TypeNEQ(service.AccountTypeOAuth),
-			dbaccount.RateLimitResetAtIsNil(), dbaccount.RateLimitResetAtLT(resetAt))).
-		SetRateLimitedAt(now).
-		SetRateLimitResetAt(resetAt).
-		Save(ctx)
+	_, err := r.setRateLimited(ctx, id, resetAt, false, 0)
+	return err
+}
+
+func (r *accountRepository) SetOpenAICreditsGuardRateLimited(ctx context.Context, id int64, resetAt time.Time, observedAt int64) (bool, error) {
+	return r.setRateLimited(ctx, id, resetAt, true, observedAt)
+}
+
+func (r *accountRepository) setRateLimited(ctx context.Context, id int64, resetAt time.Time, onlyExtend bool, guardObservedAt int64) (bool, error) {
+	repo := r.accountTransactionScope(ctx)
+	// Keep independent OAuth 429s even when the quota deadline is later, so a
+	// subsequent quota recovery can restore the remaining independent limit.
+	const oauth = `(platform = 'openai' AND type = 'oauth')`
+	result, err := repo.sql.ExecContext(ctx, `
+		UPDATE accounts SET rate_limited_at = clock_timestamp(), updated_at = NOW(),
+			rate_limit_reset_at = CASE WHEN $3 OR `+oauth+` THEN GREATEST(rate_limit_reset_at, $2) ELSE $2 END,
+			extra = CASE WHEN $6::bigint > 0
+				THEN COALESCE(extra, '{}'::jsonb) || jsonb_build_object($7::text, EXTRACT(EPOCH FROM $2::timestamptz)) ||
+					CASE WHEN rate_limit_reset_at > NOW() AND NOT (COALESCE(extra, '{}'::jsonb) ?| ARRAY[$4::text, $7::text])
+					THEN jsonb_build_object($5::text, EXTRACT(EPOCH FROM rate_limit_reset_at)) ELSE '{}'::jsonb END
+				WHEN `+oauth+` AND COALESCE(extra, '{}'::jsonb) ?| ARRAY[$4::text, $7::text]
+				THEN extra || jsonb_build_object($5::text, GREATEST(`+openAINonQuotaResetEpochSQL+`, EXTRACT(EPOCH FROM $2::timestamptz)))
+				ELSE extra END
+		WHERE id = $1 AND deleted_at IS NULL
+			AND ($6::bigint = 0 OR (`+oauth+`
+				AND (jsonb_typeof(extra -> '`+codexUsageObservedAtKey+`') IS DISTINCT FROM 'number'
+					OR extra -> '`+codexUsageObservedAtKey+`' <= to_jsonb($6::bigint))
+				AND (jsonb_typeof(extra -> '`+service.OpenAIQuotaRecoveredAtExtraKey+`') IS DISTINCT FROM 'number'
+					OR extra -> '`+service.OpenAIQuotaRecoveredAtExtraKey+`' < to_jsonb($6::bigint))
+				AND (jsonb_typeof(extra -> '`+codexCreditOwnerChangedKey+`') IS DISTINCT FROM 'number'
+					OR extra -> '`+codexCreditOwnerChangedKey+`' < to_jsonb($6::bigint))))
+			AND (rate_limit_reset_at IS NULL OR rate_limit_reset_at < $2 OR (NOT $3 AND NOT `+oauth+`)
+				OR (`+oauth+` AND $6::bigint = 0 AND extra ?| ARRAY[$4::text, $7::text]
+					AND EXTRACT(EPOCH FROM $2::timestamptz) > `+openAINonQuotaResetEpochSQL+`))`,
+		id, resetAt, onlyExtend, service.OpenAIQuotaCooldownExtraKey, openAINonQuotaResetAtKey, guardObservedAt, openAICreditsGuardResetAtKey)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue rate limit failed: account=%d err=%v", id, err)
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return false, err
 	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
-	return nil
+	if updated > 0 {
+		if err := enqueueSchedulerOutbox(ctx, repo.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+			logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue rate limit failed: account=%d err=%v", id, err)
+		}
+	}
+	service.AfterAccountCommit(ctx, func(propagationCtx context.Context) {
+		r.syncSchedulerAccountSnapshot(propagationCtx, id)
+	})
+	return updated > 0, nil
 }
 
 // SetOpenAIQuotaCooldown records the provider deadline and scheduling state in
 // one row update. A quota lookup may only extend the generation it observed.
 func (r *accountRepository) SetOpenAIQuotaCooldown(ctx context.Context, id int64, until time.Time, provisional bool, expected *time.Time) (bool, error) {
+	// Serialize rejection and recovery writes. Repeated rejections without a
+	// deadline update the most recent rejection time while sharing one probe.
 	result, err := r.sql.ExecContext(ctx, `
-		WITH updated AS (
-		UPDATE accounts SET rate_limit_reset_at = GREATEST(rate_limit_reset_at, $2),
-			rate_limited_at = clock_timestamp(), updated_at = NOW(),
-			extra = COALESCE(extra, '{}'::jsonb) || jsonb_build_object($3::text, GREATEST($4::bigint,
+		WITH observed AS (
+			SELECT id, clock_timestamp() AS observed_at,
 				CASE WHEN rate_limit_reset_at > NOW() AND jsonb_typeof(extra -> $3::text) = 'number'
-					THEN (extra ->> $3::text)::numeric ELSE 0 END), $6::text, $7::boolean)
-		WHERE id = $1 AND deleted_at IS NULL AND platform = 'openai' AND type = 'oauth'
-			AND ($5::timestamptz IS NULL OR rate_limited_at = $5)
-			AND (NOT $7 OR rate_limit_reset_at IS NULL OR rate_limit_reset_at <= NOW()
-				OR COALESCE(extra -> $3::text, '0'::jsonb) <= to_jsonb(EXTRACT(EPOCH FROM NOW())::bigint))
-			AND (NOT $7 AND extra -> $6::text = 'true'::jsonb OR rate_limit_reset_at IS NULL OR rate_limit_reset_at < $2
-				OR (CASE WHEN jsonb_typeof(extra -> $3::text) = 'number' THEN extra -> $3::text ELSE '0'::jsonb END) < to_jsonb($4::bigint))
-		RETURNING id
+					THEN (extra ->> $3::text)::numeric ELSE 0 END AS quota_until
+			FROM accounts WHERE id = $1 AND deleted_at IS NULL AND platform = 'openai' AND type = 'oauth'
+				AND ($5::timestamptz IS NULL OR rate_limited_at = $5)
+			FOR NO KEY UPDATE
+		), prior AS (
+			SELECT *, NOT $7 OR quota_until <= EXTRACT(EPOCH FROM observed_at) AS install_deadline FROM observed
+		), updated AS (
+			UPDATE accounts AS a SET
+				rate_limit_reset_at = CASE WHEN prior.install_deadline THEN GREATEST(a.rate_limit_reset_at, $2) ELSE a.rate_limit_reset_at END,
+				rate_limited_at = CASE WHEN prior.install_deadline THEN prior.observed_at ELSE a.rate_limited_at END,
+				updated_at = NOW(),
+				extra = COALESCE(a.extra, '{}'::jsonb) || CASE WHEN $5 IS NULL
+					THEN jsonb_build_object($10::text, floor(EXTRACT(EPOCH FROM prior.observed_at) * 1000000)) ELSE '{}'::jsonb END
+					|| CASE WHEN prior.install_deadline THEN jsonb_build_object($3::text, GREATEST($4::bigint, prior.quota_until), $6::text, $7::boolean)
+						ELSE '{}'::jsonb END
+					|| CASE WHEN prior.install_deadline AND a.rate_limit_reset_at > NOW() AND NOT (COALESCE(a.extra, '{}'::jsonb) ?| ARRAY[$3::text, $9::text])
+						THEN jsonb_build_object($8::text, EXTRACT(EPOCH FROM a.rate_limit_reset_at)) ELSE '{}'::jsonb END
+			FROM prior WHERE a.id = prior.id RETURNING a.id, prior.install_deadline
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id)
-		SELECT $8, updated.id FROM updated`,
-		id, until, service.OpenAIQuotaCooldownExtraKey, until.Unix(), expected, service.OpenAIQuotaProvisionalExtraKey, provisional, service.SchedulerOutboxEventAccountChanged)
+		SELECT $11, updated.id FROM updated WHERE updated.install_deadline`,
+		id, until, service.OpenAIQuotaCooldownExtraKey, until.Unix(), expected, service.OpenAIQuotaProvisionalExtraKey, provisional,
+		openAINonQuotaResetAtKey, openAICreditsGuardResetAtKey, openAIQuotaLastRejectionAtKey, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	if err != nil {
+	if err != nil || n == 0 {
 		return false, err
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
-	return n > 0, nil
+	return true, nil
 }
 
 // ClearOpenAIRateLimitIfObserved is shared by the generic recovery probe
@@ -2463,15 +2513,16 @@ func (r *accountRepository) ClearOpenAIRateLimitIfObserved(ctx context.Context, 
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts SET rate_limited_at = NULL, rate_limit_reset_at = NULL,
-			extra = extra - $5::text - $6::text, updated_at = NOW(),
+			extra = extra - $5::text - $6::text - $8::text - $9::text - $10::text, updated_at = NOW(),
 			overload_until = CASE WHEN $7 THEN NULL ELSE overload_until END
 		WHERE id = $1 AND platform = 'openai' AND type = $2 AND deleted_at IS NULL
 			AND rate_limited_at IS NOT DISTINCT FROM $3::timestamptz AND rate_limit_reset_at IS NOT DISTINCT FROM $4::timestamptz
 		RETURNING id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id)
-		SELECT $8, updated.id FROM updated`,
-		a.ID, a.Type, a.RateLimitedAt, a.RateLimitResetAt, service.OpenAIQuotaCooldownExtraKey, service.OpenAIQuotaProvisionalExtraKey, clearOverload, service.SchedulerOutboxEventAccountChanged)
+		SELECT $11, updated.id FROM updated`,
+		a.ID, a.Type, a.RateLimitedAt, a.RateLimitResetAt, service.OpenAIQuotaCooldownExtraKey, service.OpenAIQuotaProvisionalExtraKey, clearOverload,
+		openAINonQuotaResetAtKey, openAICreditsGuardResetAtKey, openAIQuotaLastRejectionAtKey, service.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return false, err
 	}
@@ -2483,36 +2534,11 @@ func (r *accountRepository) ClearOpenAIRateLimitIfObserved(ctx context.Context, 
 	return n > 0, nil
 }
 
-// SetRateLimitedIfLater atomically extends an account-level rate limit. Grok
-// requests may finish concurrently, so an older response must not overwrite a
-// later reset boundary observed by another request or instance.
+// SetRateLimitedIfLater atomically extends an account-level rate limit while
+// preserving later deadlines from another request or instance.
 func (r *accountRepository) SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
-	now := time.Now()
-	updated, err := r.client.Account.Update().
-		Where(
-			dbaccount.IDEQ(id),
-			dbaccount.Or(
-				dbaccount.RateLimitResetAtIsNil(),
-				dbaccount.RateLimitResetAtLT(resetAt),
-			),
-		).
-		SetRateLimitedAt(now).
-		SetRateLimitResetAt(resetAt).
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		// This instance may not have observed the later value written elsewhere.
-		// Refresh its local scheduler snapshot even though no outbox event is needed.
-		r.syncSchedulerAccountSnapshot(ctx, id)
-		return nil
-	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue extended rate limit failed: account=%d err=%v", id, err)
-	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
-	return nil
+	_, err := r.setRateLimited(ctx, id, resetAt, true, 0)
+	return err
 }
 
 // ClearRateLimitIfObserved clears exactly the Grok rate-limit generation seen
@@ -2788,8 +2814,8 @@ func (r *accountRepository) ClearRateLimit(ctx context.Context, id int64) error 
 	}
 	_, err := clientFromContext(ctx, r.client).ExecContext(ctx, `
 		UPDATE accounts SET rate_limited_at = NULL, rate_limit_reset_at = NULL, overload_until = NULL,
-			extra = extra - $2::text - $3::text, updated_at = NOW()
-		WHERE id = $1 AND deleted_at IS NULL`, id, service.OpenAIQuotaCooldownExtraKey, service.OpenAIQuotaProvisionalExtraKey)
+			extra = extra - $2::text - $3::text - $4::text - $5::text - $6::text, updated_at = NOW()
+	WHERE id = $1 AND deleted_at IS NULL`, id, service.OpenAIQuotaCooldownExtraKey, service.OpenAIQuotaProvisionalExtraKey, openAINonQuotaResetAtKey, openAICreditsGuardResetAtKey, openAIQuotaLastRejectionAtKey)
 	if err != nil {
 		return err
 	}
