@@ -12,6 +12,7 @@ import (
 
 var _ service.OpenAIOAuthRefreshSuccessRepository = (*accountRepository)(nil)
 var _ service.OpenAIOAuthRefreshErrorRepository = (*accountRepository)(nil)
+var _ service.OpenAIInferenceAuthErrorRepository = (*accountRepository)(nil)
 
 // Error accounts are excluded from the ordinary background refresh pager.
 func (r *accountRepository) ListOpenAIOAuthRefreshErrors(ctx context.Context, afterID int64, limit int, message string) ([]service.Account, error) {
@@ -49,7 +50,7 @@ func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.
 		WITH updated AS (
 		UPDATE accounts AS a
 		SET credentials = $1::jsonb, updated_at = NOW()` + openAIRefreshAccountMatch + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIRefreshUpdate(ctx, id, expectedCredentials, expectedProxyID, query, string(credentialsJSON))
+	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, string(credentialsJSON))
 }
 
 func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
@@ -60,7 +61,19 @@ func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx
 		UPDATE accounts AS a
 		SET error_message = $1, status = $8, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND a.status = $9` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIRefreshUpdate(ctx, id, expectedCredentials, expectedProxyID, query, errorMsg, service.StatusError, service.StatusActive)
+	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, errorMsg, service.StatusError, service.StatusActive)
+}
+
+func (r *accountRepository) SetOpenAIInferenceAuthErrorIfUnchanged(ctx context.Context, attempted *service.Account, errorMsg string) (bool, error) {
+	if attempted == nil || !attempted.IsOpenAI() {
+		return false, nil
+	}
+	const query = `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET error_message = $1, status = $8, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
+			AND a.status = $9` + openAIRefreshAccountChangedOutbox
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Type, attempted.Credentials, attempted.ProxyID, query, errorMsg, service.StatusError, service.StatusActive)
 }
 
 // The worker passes the error produced by this credential's rejected refresh.
@@ -71,15 +84,15 @@ func (r *accountRepository) ClearOpenAIOAuthRefreshErrorIfCredentialsUnchanged(c
 		UPDATE accounts AS a
 		SET error_message = '', status = $8, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND a.status = $9 AND a.schedulable AND a.error_message = $1` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIRefreshUpdate(ctx, id, expectedCredentials, expectedProxyID, query, expectedErrorMessage, service.StatusActive, service.StatusError)
+	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, expectedErrorMessage, service.StatusActive, service.StatusError)
 }
 
-func (r *accountRepository) applyOpenAIRefreshUpdate(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, query, value string, extraArgs ...any) (bool, error) {
+func (r *accountRepository) applyOpenAIAuthUpdate(ctx context.Context, id int64, accountType string, expectedCredentials map[string]any, expectedProxyID *int64, query, value string, extraArgs ...any) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		applied, err := scoped.applyOpenAIRefreshUpdate(ctx, id, expectedCredentials, expectedProxyID, query, value, extraArgs...)
+		applied, err := scoped.applyOpenAIAuthUpdate(ctx, id, accountType, expectedCredentials, expectedProxyID, query, value, extraArgs...)
 		if applied && err == nil {
 			service.AfterAccountCommit(ctx, func(committed context.Context) { r.syncSchedulerAccountSnapshotDetached(committed, id) })
 		}
@@ -89,7 +102,7 @@ func (r *accountRepository) applyOpenAIRefreshUpdate(ctx context.Context, id int
 	if err != nil {
 		return false, err
 	}
-	args := []any{value, id, service.PlatformOpenAI, service.AccountTypeOAuth, string(expectedJSON), expectedProxyID, service.SchedulerOutboxEventAccountChanged}
+	args := []any{value, id, service.PlatformOpenAI, accountType, string(expectedJSON), expectedProxyID, service.SchedulerOutboxEventAccountChanged}
 	result, err := r.sql.ExecContext(ctx, query, append(args, extraArgs...)...)
 	if err != nil {
 		return false, err

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2297,12 +2298,32 @@ func TestOpenAIResponses_APIKeyPassthroughPool5xxRetriesThenExhaustsMaxSwitches(
 	require.Equal(t, "Upstream service temporarily unavailable", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())
 }
 
-func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailureRetriesThenSwitchesToHealthyAccount(t *testing.T) {
+type openAIInference401HandlerAccountRepo struct {
+	*openAIWSFailoverHandlerAccountRepoStub
+}
+
+func (s *openAIInference401HandlerAccountRepo) SetOpenAIInferenceAuthErrorIfUnchanged(_ context.Context, attempted *service.Account, message string) (bool, error) {
+	for i := range s.accounts {
+		current := &s.accounts[i]
+		if current.ID != attempted.ID || !current.IsActive() ||
+			!reflect.DeepEqual(current.Credentials, attempted.Credentials) {
+			continue
+		}
+		current.Status = service.StatusError
+		current.ErrorMessage = message
+		current.Schedulable = false
+		return true, nil
+	}
+	return false, nil
+}
+
+func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailuresSwitchToHealthyAccount(t *testing.T) {
 	tests := []struct {
 		name       string
 		statusCode int
+		wantError  bool
 	}{
-		{name: "401", statusCode: http.StatusUnauthorized},
+		{name: "401", statusCode: http.StatusUnauthorized, wantError: true},
 		{name: "403", statusCode: http.StatusForbidden},
 	}
 
@@ -2338,7 +2359,7 @@ func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailureRetriesThenSwitchesToHe
 			cfg.Security.URLAllowlist.Enabled = false
 			cfg.Gateway.MaxAccountSwitches = 1
 
-			accountRepo := &openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}
+			accountRepo := &openAIInference401HandlerAccountRepo{&openAIWSFailoverHandlerAccountRepoStub{accounts: accounts}}
 			upstream := &openAIHTTPPassthroughAuthFailoverUpstream{statusCode: tt.statusCode}
 			rateLimitSvc := service.NewRateLimitService(accountRepo, nil, cfg, nil)
 			billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
@@ -2393,7 +2414,18 @@ func TestOpenAIResponses_APIKeyPassthroughPoolAuthFailureRetriesThenSwitchesToHe
 
 			h.Responses(c)
 
-			require.Equal(t, []int64{9910, 9910, 9911}, upstream.calls())
+			stored, err := accountRepo.GetByID(c.Request.Context(), 9910)
+			require.NoError(t, err)
+			if tt.wantError {
+				require.Equal(t, []int64{9910, 9911}, upstream.calls(), "an inference 401 skips the configured same-key retry")
+				require.Equal(t, service.StatusError, stored.Status)
+				require.False(t, stored.Schedulable)
+				require.Contains(t, stored.ErrorMessage, "401")
+			} else {
+				require.Equal(t, []int64{9910, 9910, 9911}, upstream.calls(), "403 keeps the existing configured retry")
+				require.Equal(t, service.StatusActive, stored.Status)
+				require.True(t, stored.Schedulable)
+			}
 			require.Equal(t, http.StatusOK, rec.Code)
 			require.Equal(t, "resp_healthy", gjson.GetBytes(rec.Body.Bytes(), "id").String())
 		})

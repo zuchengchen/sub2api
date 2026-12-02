@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -180,15 +181,70 @@ func (d *openAIRecoveryLocalDialer) Dial(ctx context.Context, _ string, headers 
 }
 
 func TestOpenAIWSOAuthRecovery_PassthroughLocalHandshake(t *testing.T) {
+	testOpenAIWSOAuthRecoveryIngressHandshake(t, OpenAIWSIngressModePassthrough)
+}
+
+func TestOpenAIWSOAuthRecovery_CtxPoolLocalHandshake(t *testing.T) {
+	testOpenAIWSOAuthRecoveryIngressHandshake(t, OpenAIWSIngressModeCtxPool)
+}
+
+type openAIWSRecoveryAccountRepo struct{ *openAIRecoveryRepo }
+
+func (r *openAIWSRecoveryAccountRepo) SetOpenAIInferenceAuthErrorIfUnchanged(_ context.Context, attempted *Account, message string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.account.ID != attempted.ID || r.account.Platform != attempted.Platform || r.account.Type != attempted.Type || !r.account.IsActive() ||
+		!reflect.DeepEqual(r.account.Credentials, attempted.Credentials) || !reflect.DeepEqual(r.account.ProxyID, attempted.ProxyID) {
+		return false, nil
+	}
+	r.account.Status = StatusError
+	r.account.ErrorMessage = message
+	r.account.Schedulable = false
+	r.setError++
+	return true, nil
+}
+
+func testOpenAIWSOAuthRecoveryIngressHandshake(t *testing.T, mode string) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
-	for _, rejectsReplacement := range []bool{false, true} {
-		t.Run(map[bool]string{false: "refresh_then_stream", true: "refresh_then_401"}[rejectsReplacement], func(t *testing.T) {
-			account, repo, executor, provider := newOpenAIRecoveryFixture()
-			account.Extra = astraHealthyTestExtra(map[string]any{"openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModePassthrough})
+	for _, tc := range []struct {
+		name              string
+		final401          bool
+		reauthorizeBearer string
+		redirect          bool
+	}{
+		{name: "refresh_then_stream"},
+		{name: "refresh_then_401", final401: true},
+		{name: "reauthorize_before_final_401", final401: true, reauthorizeBearer: "reauthorized-access"},
+		{name: "rotate_refresh_token_before_final_401", final401: true, reauthorizeBearer: "repaired-access"},
+		{name: "redirect_before_final_401", final401: true, redirect: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account, stored, executor, provider := newOpenAIRecoveryFixture()
+			repo := &openAIWSRecoveryAccountRepo{openAIRecoveryRepo: stored}
+			account.Extra = astraHealthyTestExtra(map[string]any{"openai_oauth_responses_websockets_v2_mode": mode})
 			var calls atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/other" {
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
 				calls.Add(1)
-				if r.Header.Get("Authorization") != "Bearer repaired-access" || rejectsReplacement {
+				authorization := r.Header.Get("Authorization")
+				if authorization == "Bearer repaired-access" && tc.reauthorizeBearer != "" {
+					changed := shallowCopyMap(account.Credentials)
+					changed["access_token"] = tc.reauthorizeBearer
+					changed["refresh_token"] = "reauthorized-refresh"
+					if err := repo.UpdateCredentials(r.Context(), account.ID, changed); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
+				}
+				if authorization == "Bearer repaired-access" && tc.redirect {
+					http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					return
+				}
+				if authorization != "Bearer repaired-access" || tc.final401 {
 					http.Error(w, "unauthorized", http.StatusUnauthorized)
 					return
 				}
@@ -208,10 +264,21 @@ func TestOpenAIWSOAuthRecovery_PassthroughLocalHandshake(t *testing.T) {
 			defer upstream.Close()
 			cfg := passthroughLifecycleConfig()
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
 			svc := newPassthroughLifecycleService(cfg, nil)
 			svc.accountRepo = repo
 			svc.openAITokenProvider = provider
-			svc.openaiWSPassthroughDialer = &openAIRecoveryLocalDialer{url: "ws" + strings.TrimPrefix(upstream.URL, "http") + "/responses"}
+			svc.rateLimitService = NewRateLimitService(repo, nil, cfg, nil)
+			dialer := &openAIRecoveryLocalDialer{url: "ws" + strings.TrimPrefix(upstream.URL, "http") + "/responses"}
+			if mode == OpenAIWSIngressModePassthrough {
+				svc.openaiWSPassthroughDialer = dialer
+			} else {
+				pool := newOpenAIWSConnPool(cfg)
+				pool.setClientDialerForTest(dialer)
+				svc.openaiWSPool = pool
+				defer pool.Close()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			downstream, serverErr := startPassthroughLifecycleServer(t, ctx, svc, account)
@@ -219,7 +286,7 @@ func TestOpenAIWSOAuthRecovery_PassthroughLocalHandshake(t *testing.T) {
 			client := dialPassthroughLifecycleClient(t, downstream)
 			defer client.CloseNow()
 			payload, err := readPassthroughLifecycleFrame(t, client, 4*time.Second)
-			if rejectsReplacement {
+			if tc.final401 {
 				require.Error(t, err)
 			} else {
 				require.NoError(t, err)
@@ -227,17 +294,40 @@ func TestOpenAIWSOAuthRecovery_PassthroughLocalHandshake(t *testing.T) {
 			}
 			_ = client.CloseNow()
 			select {
-			case <-serverErr:
+			case err := <-serverErr:
+				if tc.final401 {
+					var dialErr *openAIWSDialError
+					require.ErrorAs(t, err, &dialErr)
+					require.Equal(t, http.StatusUnauthorized, dialErr.StatusCode)
+				}
 			case <-ctx.Done():
-				t.Fatal("passthrough auth recovery did not terminate")
+				t.Fatal("websocket auth recovery did not terminate")
 			}
 			require.Equal(t, int32(3), calls.Load())
 			require.Equal(t, int32(1), executor.calls.Load())
-			require.Zero(t, repo.setError)
-			if rejectsReplacement {
-				_, err := provider.RefreshAfterUnauthorized(context.Background(), account, "repaired-access")
+			current, err := repo.GetByID(context.Background(), account.ID)
+			require.NoError(t, err)
+			switch {
+			case tc.reauthorizeBearer != "":
+				require.Equal(t, StatusActive, current.Status, "a late 401 must not disable reauthorized credentials")
+				require.Equal(t, tc.reauthorizeBearer, current.GetOpenAIAccessToken())
+				require.Equal(t, "reauthorized-refresh", current.GetOpenAIRefreshToken())
+				require.Zero(t, repo.setError)
+			case tc.redirect:
+				require.Equal(t, StatusActive, current.Status, "a redirected 401 must not disable the original credential")
+				require.Zero(t, repo.setError)
+			case tc.final401:
+				require.Equal(t, "repaired-access", current.GetOpenAIAccessToken())
+				require.Equal(t, StatusError, current.Status)
+				require.False(t, current.Schedulable)
+				require.Contains(t, current.ErrorMessage, "401")
+				require.Equal(t, 1, repo.setError, "only the final rejection should mark the account")
+				_, err = provider.RefreshAfterUnauthorized(context.Background(), account, "repaired-access")
 				require.Error(t, err)
 				require.Equal(t, int32(1), executor.calls.Load())
+			default:
+				require.Equal(t, StatusActive, current.Status)
+				require.Zero(t, repo.setError, "a successful recovery must not mark the account")
 			}
 		})
 	}

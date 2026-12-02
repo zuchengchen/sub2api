@@ -91,8 +91,9 @@ type coderOpenAIWSClientDialer struct {
 // Agent Identity recovery path can distinguish an invalid task from other
 // 401 handshake failures.
 type openAIWSHandshakeError struct {
-	Body []byte
-	Err  error
+	Body               []byte
+	Err                error
+	authAttemptChanged bool
 }
 
 func (e *openAIWSHandshakeError) Error() string {
@@ -107,6 +108,13 @@ func (e *openAIWSHandshakeError) Unwrap() error {
 		return nil
 	}
 	return e.Err
+}
+
+// The compatibility dialer can follow a redirect. Its final 401 only proves
+// credential rejection if it came from the original authenticated handshake.
+func openAIWSDialAuthAttemptUnchanged(err error) bool {
+	var handshakeErr *openAIWSHandshakeError
+	return !errors.As(err, &handshakeErr) || handshakeErr == nil || !handshakeErr.authAttemptChanged
 }
 
 type openAIWSProxyClientEntry struct {
@@ -162,7 +170,21 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			body, _ = io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 		}
-		return nil, status, respHeaders, &openAIWSHandshakeError{Body: body, Err: err}
+		handshakeErr := &openAIWSHandshakeError{Body: body, Err: err}
+		if status == http.StatusUnauthorized {
+			handshakeErr.authAttemptChanged = true
+			if target, parseErr := url.Parse(targetURL); parseErr == nil {
+				switch target.Scheme {
+				case "ws":
+					target.Scheme = "http"
+				case "wss":
+					target.Scheme = "https"
+				}
+				attempt := &http.Request{Method: http.MethodGet, URL: target, Header: headers}
+				handshakeErr.authAttemptChanged = !sameOpenAIResponsesAuthAttempt(attempt, resp.Request, headers.Get("Authorization"))
+			}
+		}
+		return nil, status, respHeaders, handshakeErr
 	}
 	// coder/websocket 默认单消息读取上限为 32KB，Codex WS 事件（如 rate_limits/大 delta）
 	// 可能超过该阈值，需显式提高上限，避免本地 read_fail(message too big)。

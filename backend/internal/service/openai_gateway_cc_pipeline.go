@@ -120,6 +120,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
+	inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	modelReplayAllowed := true
 	if (account == nil || account.Platform != PlatformGrok) && isOpenAIModelUnavailableError(resp.StatusCode, respBody) {
@@ -129,7 +130,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		shouldFailover = shouldFailover && modelReplayAllowed
 	}
 	tempUnscheduled := false
-	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
+	if !inference401 && c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		stateCtx, cancelState := openAIAccountStateContext(ctx)
 		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(stateCtx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
 		cancelState()
@@ -166,8 +167,8 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	shouldDisable := tempUnscheduled
-	if account.Platform != PlatformGrok && !tempUnscheduled {
+	shouldDisable := tempUnscheduled || inference401
+	if account.Platform != PlatformGrok && !shouldDisable {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
 	}
 	return s.newOpenAIAccountFailoverError(
@@ -332,7 +333,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 	}

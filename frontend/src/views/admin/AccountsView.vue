@@ -1559,6 +1559,12 @@ const applyOpenAIAccountSnapshots = (nextRows: Account[]) => {
     const incoming = openAIRows.get(row.id)
     if (!incoming || !isOpenAIOAuthRow(row)) continue
     const next = keepLatestOpenAIWindows(row, incoming)
+    // Carry error transitions without replacing unrelated row data in the background poll.
+    if (row.status === 'error' || next.status === 'error') {
+      row.status = next.status
+      row.error_message = next.error_message
+      row.schedulable = next.schedulable
+    }
     if (buildOpenAIAstraPolicyRefreshKey(row) !== buildOpenAIAstraPolicyRefreshKey(next)) {
       row.codex_turn_tickets = next.codex_turn_tickets
       row.openai_oauth_model_policy = next.openai_oauth_model_policy
