@@ -1072,6 +1072,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
 		req.ForceNewConn = dedicatedMode || forceNewConn
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+		if !cookieWS {
+			req.captureUnauthorizedAttempt = &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount}
+		}
 		lease, acquireErr := s.acquireOpenAIWSWithAuthRecovery(acquireCtx, pool, &req)
 		baseAcquireReq.Headers = req.Headers
 		acquireCancel()
@@ -1122,10 +1125,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				baseAcquireReq.ProxyURL != "",
 			)
 			recordOpenAIWSDialRejected(c, account, acquireErr)
-			var dialErr *openAIWSDialError
-			if errors.As(acquireErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
-				s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
-				return nil, s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, acquireErr.Error(), false, false)
+			if errors.As(acquireErr, &dialErr) && dialErr != nil {
+				switch dialErr.StatusCode {
+				case http.StatusUnauthorized:
+					if capture := req.captureUnauthorizedAttempt; capture != nil && capture.rejected != nil {
+						s.recordOpenAIInferenceUnauthorized(ctx, capture.rejected, dialErr.ResponseBody)
+					}
+				case http.StatusTooManyRequests:
+					s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
+					return nil, s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, acquireErr.Error(), false, false)
+				}
 			}
 			// Handshake 403 before the first turn reaches upstream: nothing has
 			// been relayed, so the handler can replay the first frame on another

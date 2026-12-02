@@ -70,6 +70,13 @@ func (e *openAIWSDialError) Unwrap() error {
 	return e.Err
 }
 
+// openAIWSUnauthorizedAttemptCapture is scoped to one foreground acquire.
+// Resolve the credential before dialing; expose it only for a rejected dial.
+type openAIWSUnauthorizedAttemptCapture struct {
+	resolve  func(context.Context, *Account, http.Header) *Account
+	rejected *Account
+}
+
 type openAIWSAcquireRequest struct {
 	Account *Account
 	WSURL   string
@@ -77,8 +84,9 @@ type openAIWSAcquireRequest struct {
 	// HeadersFactory resolves authentication for this dial, including a fresh
 	// OAuth owner when the stored credentials have rotated. Neither its bearer
 	// nor the resolved owner is retained in a prewarm snapshot or a dial error.
-	HeadersFactory func(context.Context, http.Header) (http.Header, *Account, error)
-	onUnauthorized func(*Account, string)
+	HeadersFactory             func(context.Context, http.Header) (http.Header, *Account, error)
+	onUnauthorized             func(*Account, string)
+	captureUnauthorizedAttempt *openAIWSUnauthorizedAttemptCapture
 	// BeforeFreshDial is request-local. It runs after current auth headers are
 	// resolved and only when reuse could not satisfy this acquire. Persistent
 	// prewarm snapshots must clear it; ordinary clones/auth retries retain it.
@@ -2724,9 +2732,19 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 		}
 	}
 	sentAuthorization := headers.Get("Authorization")
+	var attempted *Account
+	if capture := req.captureUnauthorizedAttempt; capture != nil {
+		capture.rejected = nil
+		attempted = capture.resolve(ctx, req.Account, headers)
+	}
 	conn, status, handshakeHeaders, err = dialOpenAIWSForAccount(ctx, p.cfg, req, headers, p.clientDialer)
-	if status == http.StatusUnauthorized && req.onUnauthorized != nil {
-		req.onUnauthorized(credentialOwner, sentAuthorization)
+	if status == http.StatusUnauthorized && openAIWSDialAuthAttemptUnchanged(err) {
+		if req.onUnauthorized != nil {
+			req.onUnauthorized(credentialOwner, sentAuthorization)
+		}
+		if capture := req.captureUnauthorizedAttempt; capture != nil {
+			capture.rejected = attempted
+		}
 	}
 	if err != nil {
 		var handshakeErr *openAIWSHandshakeError
@@ -2944,6 +2962,7 @@ func cloneOpenAIWSPersistentAcquireRequest(req *openAIWSAcquireRequest) *openAIW
 	copied := cloneOpenAIWSAcquireRequestPtr(req)
 	if copied != nil {
 		copied.BeforeFreshDial = nil
+		copied.captureUnauthorizedAttempt = nil
 	}
 	return copied
 }

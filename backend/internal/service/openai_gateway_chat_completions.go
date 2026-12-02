@@ -731,7 +731,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		cacheDiagnosticAttempt = cacheDiagnostic.upstreamRequest(account, upstreamReq)
 		diagnosticUpstreamAttempt++
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
 		cacheDiagnosticAttempt.upstreamResponse(resp, err)
 		if nativeChat.preSendFallback(err) {
 			continue
@@ -763,6 +763,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			_ = resp.Body.Close()
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+				s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
 			recoveryPromptCacheKey := promptCacheKey

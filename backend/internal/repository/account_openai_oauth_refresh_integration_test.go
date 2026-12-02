@@ -98,6 +98,53 @@ func (s *AccountRepoSuite) TestOpenAIOAuthRefreshErrorCAS_PreservesSchedulingAnd
 	}
 }
 
+func (s *AccountRepoSuite) TestOpenAIInferenceAuthErrorCAS() {
+	for _, mode := range []string{"oauth", "api_key", "rotated", "disabled"} {
+		s.Run(mode, func() {
+			accountType := service.AccountTypeOAuth
+			credentials := map[string]any{"access_token": "observed", "refresh_token": "observed-refresh"}
+			if mode == "api_key" {
+				accountType, credentials = service.AccountTypeAPIKey, map[string]any{"api_key": "observed"}
+			}
+			status := service.StatusActive
+			if mode == "disabled" {
+				status = service.StatusDisabled
+			}
+			account := mustCreateAccount(s.T(), s.client, &service.Account{
+				Name: "openai-inference-auth-error-" + mode, Platform: service.PlatformOpenAI, Type: accountType,
+				Status: status, Schedulable: true, Credentials: credentials,
+			})
+			observed, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			if mode == "rotated" {
+				s.Require().NoError(s.repo.UpdateCredentials(s.ctx, account.ID, map[string]any{"access_token": "observed", "refresh_token": "new-refresh"}))
+			}
+			_, err = s.repo.sql.ExecContext(s.ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+			s.Require().NoError(err)
+			const message = "OpenAI upstream authentication failed (401)"
+			applied, err := s.repo.SetOpenAIInferenceAuthErrorIfUnchanged(s.ctx, observed, message)
+			s.Require().NoError(err)
+			wantApplied := mode == "oauth" || mode == "api_key"
+			s.Require().Equal(wantApplied, applied)
+			current, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			var outboxCount int
+			err = scanSingleRow(s.ctx, s.repo.sql, "SELECT COUNT(*) FROM scheduler_outbox WHERE event_type = $1 AND account_id = $2", []any{service.SchedulerOutboxEventAccountChanged, account.ID}, &outboxCount)
+			s.Require().NoError(err)
+			if wantApplied {
+				s.Require().Equal(service.StatusError, current.Status)
+				s.Require().False(current.Schedulable)
+				s.Require().Equal(message, current.ErrorMessage)
+				s.Require().Equal(1, outboxCount)
+			} else {
+				s.Require().Equal(status, current.Status)
+				s.Require().Empty(current.ErrorMessage)
+				s.Require().Zero(outboxCount)
+			}
+		})
+	}
+}
+
 func (s *AccountRepoSuite) TestOpenAIAccessProbeStartupPagesOnlyRecoverableErrors() {
 	const message = "Token refresh failed (non-retryable): OpenAI OAuth credentials permanently rejected; sign in again"
 	add := func(name string, mutate func(*dbent.AccountCreate)) int64 {

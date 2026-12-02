@@ -276,7 +276,7 @@ func (p *OpenAITokenProvider) RefreshAfterUnauthorized(ctx context.Context, acco
 // RecordUnauthorizedAfterRefresh suppresses further refresh attempts only for
 // the exact credential version used by the rejected replay. Never clear stored
 // tokens or disable a concurrently reauthorized account.
-func (p *OpenAITokenProvider) RecordUnauthorizedAfterRefresh(ctx context.Context, account *Account, rejectedAccessToken string) {
+func (p *OpenAITokenProvider) RecordUnauthorizedAfterRefresh(ctx context.Context, account *Account, rejectedAccessToken string, attempted ...*Account) {
 	if p == nil || p.refreshAPI == nil || p.accountRepo == nil || !canRecoverOpenAIOAuth(account) {
 		return
 	}
@@ -287,6 +287,12 @@ func (p *OpenAITokenProvider) RecordUnauthorizedAfterRefresh(ctx context.Context
 	defer mu.Unlock()
 	latest, err := p.accountRepo.GetByID(ctx, account.ID)
 	if err != nil || latest == nil || !sameOpenAIOAuthOwner(account, latest) || !canRecoverOpenAIOAuth(latest) || latest.GetOpenAIAccessToken() != rejectedAccessToken {
+		return
+	}
+	// Foreground inference can supply the exact version sent, not just the
+	// bearer. A concurrent refresh may change its refresh token but keep the
+	// same access token; its version must not inherit the old rejection.
+	if len(attempted) != 0 && (attempted[0] == nil || !sameOpenAIAccessProbeSnapshot(attempted[0], latest)) {
 		return
 	}
 	// This bearer already failed an inference replay after refresh. It is

@@ -782,6 +782,10 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
+	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp)
+	if inference401 && !policyChecked {
+		s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, body)
+	}
 
 	// cyber_policy 硬阻断：透传上游原始错误体给客户端（不重包成通用 502），不冷却账号。
 	// 当前请求恒透传（需求1）；标记供 handler 事后写风控/邮件。400 cyber 不可 failover
@@ -842,7 +846,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		// Native Responses has no prior CC policy check. Preserve its bounded
 		// account-state update even when usage/output forbids replay. Responses
 		// converted to Chat already ran failoverOpenAIUpstreamHTTPError once.
-		if !policyChecked && account != nil && account.IsOpenAI() {
+		if !policyChecked && !inference401 && account != nil && account.IsOpenAI() {
 			_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, model)
 		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
@@ -947,7 +951,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	shouldDisable := inference401 || s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -1178,7 +1182,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	if len(requestedModel) > 0 {
 		modelForCooldown = requestedModel[0]
 	}
-	shouldDisable := s.handleOpenAIAccountUpstreamError(
+	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp) // already handled in the shared CC pipeline
+	shouldDisable := !inference401 && s.handleOpenAIAccountUpstreamError(
 		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForCooldown,
 	)
 	kind := "http_error"

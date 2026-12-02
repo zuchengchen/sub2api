@@ -43,9 +43,10 @@ func TestOpenAIWS401HTTPAccountFailoverBoundary(t *testing.T) {
 			cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 			cfg.Gateway.OpenAIWS.SessionDisableEnabled = true
 			cfg.Gateway.OpenAIWS.SessionDisableRetryTTLMS = 900000
-			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg)}
+			account := &Account{ID: 9081, Name: "synthetic", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Concurrency: 1, Credentials: map[string]any{"api_key": "synthetic-key", "base_url": wsServer.URL}, Extra: map[string]any{"responses_websockets_v2_enabled": true}}
+			repo := &openAIWSRecoveryAccountRepo{openAIRecoveryRepo: &openAIRecoveryRepo{account: snapshotOAuthRefreshAccount(account)}}
+			svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, accountRepo: repo, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), tiboRouteDisabled: true}
 			defer svc.CloseOpenAIWSPool()
-			account := &Account{ID: 9081, Name: "synthetic", Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{"api_key": "synthetic-key", "base_url": wsServer.URL}, Extra: map[string]any{"responses_websockets_v2_enabled": true}}
 			body := []byte(`{"model":"gpt-5.1","stream":false,"input":[{"type":"input_text","text":"synthetic"}]}`)
 			result, err := svc.Forward(context.Background(), c, account, body)
 			require.Error(t, err)
@@ -53,6 +54,12 @@ func TestOpenAIWS401HTTPAccountFailoverBoundary(t *testing.T) {
 			require.EqualValues(t, 1, dials.Load(), "do not retry rejected API key on this account")
 			require.Empty(t, upstream.requests, "401 must not fall back to HTTP on the same account")
 			require.Empty(t, svc.openAIWSSessionDisabledReason(resolveOpenAIWSSessionScope(c, account, body)))
+			current, readErr := repo.GetByID(context.Background(), account.ID)
+			require.NoError(t, readErr)
+			require.Equal(t, StatusError, current.Status, "a verified handshake 401 is authoritative even after downstream output")
+			require.False(t, current.Schedulable)
+			require.Contains(t, current.ErrorMessage, "401")
+			require.Equal(t, 1, repo.setError)
 			var failure *UpstreamFailoverError
 			if written {
 				require.False(t, errors.As(err, &failure), "never replay after semantic output")

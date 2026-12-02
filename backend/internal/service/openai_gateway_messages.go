@@ -563,7 +563,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			if account.IsOpenAIOAuthLike() {
 				resp, err, encryptedRejection = s.sendOpenAIMessagesResponsesRequest(ctx, c, account, upstreamReq, proxyURL, responsesBody)
 			} else {
-				resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+				resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
 			}
 			if err != nil {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -613,6 +613,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 				expectedTaskID := account.GetCredential("task_id")
 				if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
+					s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 					return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 				}
 				return s.ForwardAsAnthropic(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel)

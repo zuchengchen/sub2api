@@ -61,7 +61,7 @@ func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request
 		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
 		defer stop()
 	}
-	response, err := s.doOpenAIUpstream(request, proxyURL, account)
+	response, err := s.doOpenAIInferenceUpstream(request, proxyURL, account)
 	timing.markResponse(response, err)
 	return response, err
 }
