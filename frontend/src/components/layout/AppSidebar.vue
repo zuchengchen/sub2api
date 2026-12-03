@@ -20,12 +20,14 @@
         <router-link
           :to="homePath"
           class="sidebar-brand-title text-lg font-bold text-gray-900 transition-colors hover:text-primary-600 dark:text-white dark:hover:text-primary-400"
+          :class="{ 'leading-6': !isAdmin }"
           @click="handleMenuItemClick(homePath)"
         >
           {{ siteName }}
         </router-link>
+        <p v-if="!isAdmin" class="text-xs text-gray-600 dark:text-dark-300">QQ群: 870353254</p>
         <!-- Version Badge -->
-        <VersionBadge :version="siteVersion" />
+        <VersionBadge :version="siteVersion" :class="{ 'text-xs': !isAdmin }" />
       </div>
     </div>
 
