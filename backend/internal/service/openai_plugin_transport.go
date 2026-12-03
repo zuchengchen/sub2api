@@ -30,6 +30,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err
 	}
+	probeRoute, cooldownProbe := request.Context().Value(openAICooldownAuthProbeKey{}).(openAICooldownAuthProbeRoute)
 	attempt := request
 	var attemptedAccount *Account
 	if inference {
@@ -82,6 +83,12 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		}
 	}
 	reloadedHeaders, reloadedOwner, reloaded := s.reloadOpenAIOAuthHeaders(request.Context(), credentialAccount, request.Header)
+	if reloaded && cooldownProbe && !probeRoute.matchesAccountProxy(reloadedOwner) {
+		// The first 401 came from the previous route. Stop before replaying a
+		// reloaded credential through that route or recording it as rejected.
+		response.Request = nil
+		reloaded = false
+	}
 	if !reloaded {
 		if retry.Body != nil {
 			_ = retry.Body.Close()
@@ -143,6 +150,12 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		if valueOrZero(credentialAccount.ProxyID) == valueOrZero(account.ProxyID) {
 			attemptedAccount = s.openAIInferenceAuthAttemptAccount(retry.Context(), credentialAccount, retry.Header)
 		}
+	}
+	if cooldownProbe && !probeRoute.matchesAccountProxy(attemptedAccount) {
+		if retry.Body != nil {
+			_ = retry.Body.Close()
+		}
+		return nil, fmt.Errorf("OpenAI cooldown auth probe proxy changed during recovery")
 	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
 	if err == nil && response != nil && response.StatusCode == http.StatusUnauthorized && responses && sameOpenAIResponsesAuthAttempt(retry, response.Request, "Bearer "+token) {
@@ -238,6 +251,23 @@ func (s *OpenAIGatewayService) maybeCompressCodexUpstreamRequest(request *http.R
 func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
 	if err := checkNativeReasoningRequestCredential(request); err != nil {
 		return nil, err
+	}
+	if route, ok := request.Context().Value(openAICooldownAuthProbeKey{}).(openAICooldownAuthProbeRoute); ok {
+		// Plugins report their input request, so their final outbound credentials
+		// cannot be verified here. Require the native transport's actual request.
+		if s.pluginManager.ShouldRouteOpenAIOAuth(account) {
+			return nil, fmt.Errorf("OpenAI cooldown auth probe requires verifiable transport")
+		}
+		response, err := s.doOpenAIHTTPTransport(request, proxyURL, account, account)
+		if response != nil && response.StatusCode == http.StatusUnauthorized {
+			latest, readErr := s.accountRepo.GetByID(request.Context(), account.ID)
+			if readErr != nil || !route.matchesAccountProxy(latest) ||
+				openAITestResponseAuthorization(account, response.Request) != request.Header.Get("Authorization") {
+				// Do not use an ambiguous rejection for recovery or credential state.
+				response.Request = nil
+			}
+		}
+		return response, err
 	}
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)

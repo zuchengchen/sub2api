@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -451,6 +452,10 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 		if err == nil && proxy != nil {
 			proxyURL = proxy.URL()
 		}
+	}
+	if route, ok := ctx.Value(openAICooldownAuthProbeKey{}).(openAICooldownAuthProbeRoute); ok &&
+		(route.proxyID != valueOrZero(account.ProxyID) || route.proxyURL != proxyURL) {
+		return nil, errors.New("OpenAI cooldown auth probe proxy changed before token refresh")
 	}
 
 	accessToken := account.GetCredential("access_token")

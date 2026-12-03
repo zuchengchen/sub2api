@@ -1525,10 +1525,12 @@ const keepLatestOpenAIWindows = (current: Account, next: Account): Account => {
 const mergeAccountsIncrementally = (nextRows: Account[]) => {
   const currentRows = accounts.value
   const currentByID = new Map(currentRows.map(row => [row.id, row]))
-  let changed = nextRows.length !== currentRows.length
+  let membershipChanged = nextRows.length !== currentRows.length
+  let changed = membershipChanged
   const mergedRows = nextRows.map((nextRow) => {
     const currentRow = currentByID.get(nextRow.id)
     if (!currentRow) {
+      membershipChanged = true
       changed = true
       return nextRow
     }
@@ -1551,6 +1553,7 @@ const mergeAccountsIncrementally = (nextRows: Account[]) => {
   if (changed) {
     accounts.value = mergedRows
   }
+  return membershipChanged
 }
 
 const applyOpenAIAccountSnapshots = (nextRows: Account[]) => {
@@ -1587,9 +1590,11 @@ const applyOpenAIAccountSnapshots = (nextRows: Account[]) => {
 const accountListRefreshBlocked = () => document.hidden || loading.value || isAnyModalOpen.value ||
   menu.show || showAccountToolsDropdown.value || showAutoRefreshDropdown.value
 
-const refreshAccountsIncrementally = async (openAISnapshotsOnly = false) => {
+const refreshAccountsIncrementally = async (backgroundOpenAIRefresh = false) => {
   if (accountListRefreshController) return
   syncAccountListDerivedParams()
+  // An account can leave the rate-limited page entirely when it enters an error state.
+  const refreshRateLimitedPage = backgroundOpenAIRefresh && params.status === 'rate_limited'
   const controller = new AbortController()
   accountListRefreshController = controller
   try {
@@ -1601,19 +1606,29 @@ const refreshAccountsIncrementally = async (openAISnapshotsOnly = false) => {
     )
     if (controller.signal.aborted || accountListRefreshBlocked() || inAutoRefreshSilentWindow()) return
     autoRefreshETag = result.etag
-    if (openAISnapshotsOnly) {
+    if (backgroundOpenAIRefresh && !refreshRateLimitedPage) {
       if (!result.notModified && result.data) applyOpenAIAccountSnapshots(result.data.items)
       return
     }
+    let refreshTodayStats = !backgroundOpenAIRefresh
     if (!result.notModified && result.data) {
       pagination.total = result.data.total || 0
       pagination.pages = result.data.pages || 0
-      mergeAccountsIncrementally(result.data.items || [])
+      const membershipChanged = mergeAccountsIncrementally(result.data.items || [])
       hasPendingListSync.value = false
+      refreshTodayStats = refreshTodayStats || membershipChanged
+      const lastPage = Math.max(1, pagination.pages)
+      if (refreshRateLimitedPage && pagination.page > lastPage) {
+        pagination.page = lastPage
+        if (pagination.total > 0) {
+          await load()
+          return
+        }
+      }
     }
     accountListNow.value = Date.now()
 
-    await refreshTodayStatsBatch()
+    if (refreshTodayStats) await refreshTodayStatsBatch()
   } catch (error) {
     if (!controller.signal.aborted) console.error('Auto refresh failed:', error)
   } finally {

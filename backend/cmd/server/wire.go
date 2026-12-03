@@ -24,9 +24,10 @@ import (
 )
 
 type Application struct {
-	Server        *http.Server
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	Server                   *http.Server
+	PluginManager            *service.PluginManager
+	OpenAIQuotaRefreshWorker *service.OpenAIQuotaRefreshWorker
+	Cleanup                  func()
 }
 
 func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
@@ -56,7 +57,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideCleanup,
 
 		// Application struct
-		wire.Struct(new(Application), "Server", "PluginManager", "Cleanup"),
+		wire.Struct(new(Application), "Server", "PluginManager", "OpenAIQuotaRefreshWorker", "Cleanup"),
 	)
 	return nil, nil
 }

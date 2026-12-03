@@ -407,6 +407,94 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
+  it('reconciles the rate-limited page and total from the five-minute poll', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-filter-values', JSON.stringify({ status: 'rate_limited' }))
+    localStorage.setItem('account-hidden-columns', '[]')
+    const limited = { ...listRow, rate_limit_reset_at: '2099-07-11T13:00:00Z' }
+    const other = { ...limited, id: 43 }
+    const replacement = { ...limited, id: 44 }
+    const pagination = { page: 1, page_size: 50, pages: 1 }
+    listAccounts.mockResolvedValueOnce({ ...pagination, items: [limited, other], total: 2 })
+    listWithEtag
+      .mockResolvedValueOnce({
+        notModified: false, etag: 'filtered-1',
+        data: { ...pagination, items: [replacement], total: 1 }
+      })
+      .mockResolvedValueOnce({
+        notModified: false, etag: 'filtered-2',
+        data: { ...pagination, items: [], total: 0 }
+      })
+    const wrapper = mountView()
+    await flushPromises()
+    const table = wrapper.getComponent(DataTableStub)
+    const pageControls = () => wrapper.findComponent({ name: 'Pagination' })
+    expect(table.props('data')).toEqual([limited, other])
+    expect(pageControls().props('total')).toBe(2)
+    getBatchTodayStatsWithEtag.mockClear()
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(table.props('data')).toEqual([replacement])
+    expect(pageControls().props('total')).toBe(1)
+    expect(getBatchTodayStatsWithEtag).toHaveBeenCalledWith([replacement.id], expect.anything())
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(table.props('data')).toEqual([])
+    expect(pageControls().exists()).toBe(false)
+    expect(listWithEtag).toHaveBeenCalledTimes(2)
+    expect(listWithEtag).toHaveBeenLastCalledWith(
+      1, 50,
+      expect.objectContaining({ lite: '1', status: 'rate_limited' }),
+      expect.objectContaining({ etag: 'filtered-1' })
+    )
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+    expect(getBatchTodayStatsWithEtag).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('reloads the last valid rate-limited page when the current page disappears', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    localStorage.setItem('account-filter-values', JSON.stringify({ status: 'rate_limited' }))
+    localStorage.setItem('account-hidden-columns', '[]')
+    const limited = { ...listRow, rate_limit_reset_at: '2099-07-11T13:00:00Z' }
+    const remaining = Array.from({ length: 50 }, (_, index) => ({ ...limited, id: 100 + index }))
+    listAccounts
+      .mockResolvedValueOnce({ items: remaining, page: 1, page_size: 50, total: 51, pages: 2 })
+      .mockResolvedValueOnce({ items: [limited], page: 2, page_size: 50, total: 51, pages: 2 })
+      .mockResolvedValueOnce({ items: remaining, page: 1, page_size: 50, total: 50, pages: 1 })
+    listWithEtag.mockResolvedValueOnce({
+      notModified: false, etag: 'last-page-removed',
+      data: { items: [], page: 2, page_size: 50, total: 50, pages: 1 }
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const table = wrapper.getComponent(DataTableStub)
+    const pageControls = wrapper.getComponent({ name: 'Pagination' })
+    pageControls.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(table.props('data')).toEqual([limited])
+    expect(pageControls.props('page')).toBe(2)
+    expect(pageControls.props('total')).toBe(51)
+    getBatchTodayStatsWithEtag.mockClear()
+
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(table.props('data')).toEqual(remaining)
+    expect(pageControls.props('page')).toBe(1)
+    expect(pageControls.props('total')).toBe(50)
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    expect(listAccounts).toHaveBeenCalledTimes(3)
+    expect(listAccounts).toHaveBeenLastCalledWith(
+      1, 50,
+      expect.objectContaining({ lite: '1', status: 'rate_limited' }),
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+    expect(getBatchTodayStatsWithEtag).toHaveBeenCalledTimes(1)
+    expect(getBatchTodayStatsWithEtag).toHaveBeenCalledWith(remaining.map(row => row.id), expect.anything())
+    wrapper.unmount()
+  })
+
   it('shows a newly created GPT account’s quota, credits and Tibo result on the import poll', async () => {
     vi.spyOn(i18n.global, 't').mockImplementation((key) => String(key))
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

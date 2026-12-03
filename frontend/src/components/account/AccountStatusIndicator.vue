@@ -1,7 +1,7 @@
 <template>
   <div class="flex items-center gap-2">
     <!-- Show persisted OpenAI errors even when a cooldown is still present. -->
-    <span v-if="account.platform === 'openai' && hasError" class="badge text-xs badge-danger">
+    <span v-if="hasOpenAIError" class="badge text-xs badge-danger">
       {{ statusText }}
     </span>
 
@@ -67,7 +67,7 @@
     </div>
 
     <!-- Rate Limit Indicator (429) -->
-    <div v-if="isRateLimited" class="group relative">
+    <div v-if="isRateLimited && !hasOpenAIError" class="group relative">
       <span
         class="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
       >
@@ -273,6 +273,8 @@ const isTempUnschedulable = computed(() => {
 const hasError = computed(() => {
   return props.account.status === 'error'
 })
+
+const hasOpenAIError = computed(() => props.account.platform === 'openai' && hasError.value)
 
 const isQuotaExceeded = computed(() => {
   const exceeded = (used?: number | null, limit?: number | null) =>
