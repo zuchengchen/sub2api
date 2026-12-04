@@ -19,7 +19,6 @@ const (
 	CodexModelsStageConfiguredMerge    CodexModelsFailureStage = "configured_merge"
 	CodexModelsStagePinnedOrder        CodexModelsFailureStage = "pinned_order"
 	CodexModelsStageRetiredFilter      CodexModelsFailureStage = "retired_filter"
-	CodexModelsStageGroupFilter        CodexModelsFailureStage = "group_filter"
 	CodexModelsStageCacheRevalidation  CodexModelsFailureStage = "cache_revalidation"
 	CodexModelsStageUpstreamFetch      CodexModelsFailureStage = "upstream_fetch"
 	CodexModelsStagePinnedFetch        CodexModelsFailureStage = "pinned_fetch"
@@ -93,7 +92,7 @@ func CodexModelsFailureMetadata(err error, fallback CodexModelsFailureStage) (st
 func normalizeCodexModelsFailureStage(stage CodexModelsFailureStage) CodexModelsFailureStage {
 	switch stage {
 	case CodexModelsStageGroupAccountRead, CodexModelsStageConfiguredBuild, CodexModelsStageConfiguredMerge,
-		CodexModelsStagePinnedOrder, CodexModelsStageRetiredFilter, CodexModelsStageGroupFilter,
+		CodexModelsStagePinnedOrder, CodexModelsStageRetiredFilter,
 		CodexModelsStageCacheRevalidation, CodexModelsStageUpstreamFetch, CodexModelsStagePinnedFetch,
 		CodexModelsStageMetadataCompletion, CodexModelsStageAccountMapping, CodexModelsStageUserFilter:
 		return stage
