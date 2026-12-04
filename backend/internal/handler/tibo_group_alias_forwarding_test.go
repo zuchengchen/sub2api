@@ -16,25 +16,26 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestTiboHealthyGroupModelCanonicalLunaAliasesHTTPForwarding(t *testing.T) {
+func TestTiboHealthyGroupModelHTTPForwarding(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name, group, requested, upstream string
-		status                           int
 	}{
-		// Unknown names retain their identity; the healthy group's historical
-		// Luna exclusion is a local admission policy, not a global alias rule.
-		{"welfare_lunatic", service.TiboWelfareGroupName, "gpt-5.6-lunatic", "gpt-5.6-lunatic", http.StatusOK},
-		{"welfare_lunaevil", service.TiboWelfareGroupName, "gpt-5.6-lunaevil", "gpt-5.6-lunaevil", http.StatusOK},
-		{"welfare_luna_alias", service.TiboWelfareGroupName, "openai/GPT5.6LUNA-max", "gpt-5.6-luna", http.StatusOK},
-		{"healthy_lunatic", service.TiboHealthyGroupName, "gpt-5.6-lunatic", "gpt-5.6-luna", http.StatusNotFound},
-		{"healthy_lunaevil", service.TiboHealthyGroupName, "gpt-5.6-lunaevil", "gpt-5.6-luna", http.StatusNotFound},
-		{"healthy_prefixed_lunatic", service.TiboHealthyGroupName, "provider/GPT5.6LUNATIC", "", http.StatusNotFound},
-		{"healthy_luna_alias", service.TiboHealthyGroupName, "openai/GPT5.6LUNA-max", "", http.StatusNotFound},
-		{"healthy_unrelated_lunatic", service.TiboHealthyGroupName, "gpt-6-lunatic", "gpt-6-lunatic", http.StatusOK},
-		{"healthy_private_sol", service.TiboHealthyGroupName, "gpt-5.6-sol-private", "gpt-5.6-sol-private", http.StatusOK},
-		{"healthy_future_family", service.TiboHealthyGroupName, "gpt-5.7", "gpt-5.7", http.StatusOK},
-		{"healthy_known_sol_alias", service.TiboHealthyGroupName, "gpt-5.6sol", "gpt-5.6-sol", http.StatusOK},
+		{"healthy_gpt6_luna", service.TiboHealthyGroupName, "gpt-6-luna", "gpt-6-luna"},
+		{"healthy_gpt56_luna", service.TiboHealthyGroupName, "gpt-5.6-luna", "gpt-5.6-luna"},
+		{"healthy_gpt6_luna_alias", service.TiboHealthyGroupName, "openai/GPT_6_LUNA-high", "gpt-6-luna"},
+		{"healthy_gpt56_luna_alias", service.TiboHealthyGroupName, "openai/GPT5.6LUNA-max", "gpt-5.6-luna"},
+		{"welfare_luna_alias", service.TiboWelfareGroupName, "openai/GPT5.6LUNA-max", "gpt-5.6-luna"},
+		// Unknown names retain their identity through OAuth forwarding.
+		{"welfare_lunatic", service.TiboWelfareGroupName, "gpt-5.6-lunatic", "gpt-5.6-lunatic"},
+		{"welfare_lunaevil", service.TiboWelfareGroupName, "gpt-5.6-lunaevil", "gpt-5.6-lunaevil"},
+		{"healthy_lunatic", service.TiboHealthyGroupName, "gpt-5.6-lunatic", "gpt-5.6-lunatic"},
+		{"healthy_lunaevil", service.TiboHealthyGroupName, "gpt-5.6-lunaevil", "gpt-5.6-lunaevil"},
+		{"healthy_prefixed_lunatic", service.TiboHealthyGroupName, "provider/GPT5.6LUNATIC", "provider/GPT5.6LUNATIC"},
+		{"healthy_gpt6_lunatic", service.TiboHealthyGroupName, "gpt-6-lunatic", "gpt-6-lunatic"},
+		{"healthy_private_sol", service.TiboHealthyGroupName, "gpt-5.6-sol-private", "gpt-5.6-sol-private"},
+		{"healthy_future_family", service.TiboHealthyGroupName, "gpt-5.7", "gpt-5.7"},
+		{"healthy_known_sol_alias", service.TiboHealthyGroupName, "gpt-5.6sol", "gpt-5.6-sol"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := newAstraProCapturedUpstream(&http.Response{
@@ -62,14 +63,9 @@ func TestTiboHealthyGroupModelCanonicalLunaAliasesHTTPForwarding(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			router.ServeHTTP(recorder, req)
 
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			urls, accountIDs, bodies := upstream.snapshot()
-			require.Equal(t, tc.status, recorder.Code, recorder.Body.String())
-			if tc.status == http.StatusNotFound {
-				require.Equal(t, "model_not_found", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
-				require.Empty(t, accountIDs, "deny before the OAuth upstream transport")
-				return
-			}
-			require.Len(t, accountIDs, 1, "positive controls must really reach the OAuth upstream")
+			require.Len(t, accountIDs, 1)
 			require.Equal(t, []string{astraProCodexURL}, urls)
 			require.Len(t, bodies, 1)
 			require.Equal(t, tc.upstream, gjson.GetBytes(bodies[0], "model").String(),
