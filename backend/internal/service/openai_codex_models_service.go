@@ -160,10 +160,6 @@ func (s *OpenAIGatewayService) BuildGroupConfiguredCodexModelsManifest(
 	if err != nil {
 		return nil, false, withCodexModelsFailureStage(err, CodexModelsStageConfiguredMerge)
 	}
-	body, _, err = filterTiboGroupModelsBody(body, group)
-	if err != nil {
-		return nil, false, withCodexModelsFailureStage(err, CodexModelsStageGroupFilter)
-	}
 	manifest := &OpenAIModelsResponse{
 		Body: body,
 		ETag: codexModelsManifestBodyETag(body),
@@ -220,14 +216,9 @@ func (s *OpenAIGatewayService) MergeGroupConfiguredCodexModels(
 	if err != nil {
 		return withCodexModelsFailureStage(err, CodexModelsStageRetiredFilter)
 	}
-	body = filtered
-	body, tiboFiltered, err := filterTiboGroupModelsBody(body, group)
-	if err != nil {
-		return withCodexModelsFailureStage(err, CodexModelsStageGroupFilter)
-	}
-	if changed || retired || tiboFiltered {
-		manifest.Body = body
-		manifest.ETag = codexModelsManifestBodyETag(body)
+	if changed || retired {
+		manifest.Body = filtered
+		manifest.ETag = codexModelsManifestBodyETag(filtered)
 	}
 	if codexModelsManifestETagMatches(ifNoneMatch, manifest.ETag) {
 		manifest.Body = nil
