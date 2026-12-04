@@ -332,6 +332,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	stepUpAuthMiddleware := middleware.NewStepUpAuthMiddleware(totpService, userService, settingService)
 	engine := server.ProvideRouter(configConfig, handlers, jwtAuthMiddleware, optionalJWTAuthMiddleware, adminAuthMiddleware, apiKeyAuthMiddleware, auditLogMiddleware, stepUpAuthMiddleware, apiKeyService, subscriptionService, opsService, settingService, compositeRouteResolver, redisClient)
 	httpServer := server.ProvideHTTPServer(configConfig, engine)
+	openAIQuotaRefreshWorker, err := service.ProvideOpenAIQuotaRefreshWorker(accountRepository, openAIQuotaService, leaderLockCache, openAIGatewayService)
+	if err != nil {
+		return nil, err
+	}
 	opsMetricsCollector := service.ProvideOpsMetricsCollector(opsRepository, settingRepository, accountRepository, concurrencyService, db, redisClient, configConfig)
 	opsAggregationService := service.ProvideOpsAggregationService(opsRepository, settingRepository, db, redisClient, configConfig)
 	opsAlertEvaluatorService := service.ProvideOpsAlertEvaluatorService(opsService, opsRepository, emailService, redisClient, configConfig, proxyRepository)
@@ -346,15 +350,12 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorQuotaFetcher := service.NewChannelMonitorQuotaFetcher(accountUsageService, cnProviderQuotaService, cnProviderBalanceService, accountRepository, configConfig)
 	channelMonitorRunner := service.ProvideChannelMonitorRunner(channelMonitorService, settingService, channelMonitorQuotaFetcher)
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
-	openAIQuotaRefreshWorker, err := service.ProvideOpenAIQuotaRefreshWorker(accountRepository, openAIQuotaService, leaderLockCache)
-	if err != nil {
-		return nil, err
-	}
 	v := provideCleanup(client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, cnProviderBalanceCheckService, openAICodexVersionSyncService, claudeCodeVersionSyncService, proxyExpiryService, openAIRequestTimezoneRefreshWorker, usageCleanupService, pricingService, billingCacheService, subscriptionService, oAuthService, openAIOAuthService, grokOAuthService, openAIGatewayService, backupService, channelMonitorRunner, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, ollamaCloudUsageService, openCodeGoUsageService, auditLogService, openAIQuotaAutoResetService, openAIQuotaRefreshWorker, openAIAccountImportChecks, contentModerationService, pluginManager, usagePolicyService, billingOutboxWorker, balanceNotifyService, digestSessionStore, runtime)
 	application := &Application{
-		Server:        httpServer,
-		PluginManager: pluginManager,
-		Cleanup:       v,
+		Server:                   httpServer,
+		PluginManager:            pluginManager,
+		OpenAIQuotaRefreshWorker: openAIQuotaRefreshWorker,
+		Cleanup:                  v,
 	}
 	return application, nil
 }
@@ -362,9 +363,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 // wire.go:
 
 type Application struct {
-	Server        *http.Server
-	PluginManager *service.PluginManager
-	Cleanup       func()
+	Server                   *http.Server
+	PluginManager            *service.PluginManager
+	OpenAIQuotaRefreshWorker *service.OpenAIQuotaRefreshWorker
+	Cleanup                  func()
 }
 
 func providePrivacyClientFactory() service.PrivacyClientFactory {

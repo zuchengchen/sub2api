@@ -72,6 +72,29 @@ describe('AccountStatusIndicator', () => {
     wrapper.unmount()
   })
 
+  it('hides the 429 badge during an OpenAI error and shows it after recovery', async () => {
+    const account = makeAccount({
+      platform: 'openai',
+      status: 'error',
+      schedulable: false,
+      error_message: 'OpenAI upstream authentication failed (401): token_revoked',
+      rate_limit_reset_at: '2099-07-11T13:00:00Z'
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+
+    expect(wrapper.text()).not.toContain('429')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedUntil')
+
+    await wrapper.setProps({ account: { ...account, status: 'active', schedulable: true, error_message: null } })
+    expect(wrapper.text()).toContain('429')
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedUntil')
+
+    await wrapper.setProps({ account: { ...account, platform: 'anthropic' } })
+    expect(wrapper.text()).toContain('429')
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedUntil')
+    wrapper.unmount()
+  })
+
   it('keeps the paused badge after a healthy Tibo result arrives', async () => {
     const account = makeAccount({ platform: 'openai', type: 'oauth', schedulable: false })
     const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })

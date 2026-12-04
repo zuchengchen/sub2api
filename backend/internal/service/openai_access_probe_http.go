@@ -50,21 +50,10 @@ func (s *AccountTestService) probeRejectedOpenAIAccess(ctx context.Context, acco
 		return openAIAccessProbeResult{outcome: openAIAccessProbeRetry}
 	}
 
-	payload := createOpenAITestPayload(openAIAccessProbeModel, true)
-	payload["instructions"] = "Reply only with OK."
-	payload["reasoning"] = map[string]string{"effort": "low"}
-	body, err := json.Marshal(payload)
+	req, err := newOpenAIAccessProbeRequest(ctx, account)
 	if err != nil {
 		return openAIAccessProbeResult{outcome: openAIAccessProbeSkipped}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatgptCodexAPIURL, bytes.NewReader(body))
-	if err != nil {
-		return openAIAccessProbeResult{outcome: openAIAccessProbeSkipped}
-	}
-	req.Header.Set("Authorization", "Bearer "+account.GetOpenAIAccessToken())
-	req.Header.Set("OpenAI-Beta", "responses=experimental")
-	setOpenAIChatGPTAccountHeaders(req.Header, account)
-	account.ApplyHeaderOverrides(req.Header)
 	if !sentOpenAIAccessTokenMatches(account, openAITestResponseAuthorization(account, req)) {
 		return openAIAccessProbeResult{outcome: openAIAccessProbeSkipped}
 	}
@@ -100,4 +89,23 @@ func (s *AccountTestService) probeRejectedOpenAIAccess(ctx context.Context, acco
 		return openAIAccessProbeResult{outcome: openAIAccessProbeRetry}
 	}
 	return openAIAccessProbeResult{outcome: openAIAccessProbeVerified, authorization: authorization}
+}
+
+func newOpenAIAccessProbeRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	payload := createOpenAITestPayload(openAIAccessProbeModel, true)
+	payload["instructions"] = "Reply only with OK."
+	payload["reasoning"] = map[string]string{"effort": "low"}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatgptCodexAPIURL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+account.GetOpenAIAccessToken())
+	req.Header.Set("OpenAI-Beta", "responses=experimental")
+	setOpenAIChatGPTAccountHeaders(req.Header, account)
+	account.ApplyHeaderOverrides(req.Header)
+	return req, nil
 }
