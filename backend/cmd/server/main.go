@@ -160,11 +160,14 @@ func runMainServer() {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}
 	defer app.Cleanup()
+	enableCooldownAuth := true
 	if app.PluginManager != nil {
 		if err := app.PluginManager.Start(context.Background()); err != nil {
 			log.Printf("Plugin manager started in degraded state: %v", err)
+			enableCooldownAuth = false
 		}
 	}
+	app.OpenAIQuotaRefreshWorker.Start(enableCooldownAuth)
 
 	// 启动服务器
 	go func() {
