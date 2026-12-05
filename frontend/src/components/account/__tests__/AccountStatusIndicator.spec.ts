@@ -65,10 +65,28 @@ describe('AccountStatusIndicator', () => {
     })
     const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
 
-    expect(wrapper.get('.badge-danger').text()).toBe('admin.accounts.status.error')
+    expect(wrapper.get('.badge-danger').text()).toBe('401')
     expect(wrapper.text()).toContain(account.error_message)
     await wrapper.setProps({ account: { ...account, platform: 'anthropic' } })
     expect(wrapper.get('.badge').text()).toBe(`admin.accounts.status.${cooldownStatus}`)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['OpenAI upstream authentication failed (401)', '401'],
+    ['Authentication failed (401): {"error":{"code":"token_revoked"}}', '401'],
+    ['Chat Completions authentication failed (401): unauthorized', '401'],
+    ['Token revoked (401): account authentication permanently revoked', '401'],
+    ['Unauthorized (401): account authentication failed permanently', '401'],
+    ['OAuth 401 (no refresh_token): unauthorized', '401'],
+    ['Probe configuration: Authentication failed (401): upstream message', 'admin.accounts.status.error'],
+    ['Authentication failed (401) appeared in the configuration log', 'admin.accounts.status.error']
+  ])('shows the appropriate badge for an OpenAI error message %s', (errorMessage, badgeText) => {
+    const account = makeAccount({ platform: 'openai', status: 'error', error_message: errorMessage })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+
+    expect(wrapper.get('.badge-danger').text()).toBe(badgeText)
+    expect(wrapper.text()).toContain(errorMessage)
     wrapper.unmount()
   })
 
@@ -82,6 +100,7 @@ describe('AccountStatusIndicator', () => {
     })
     const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
 
+    expect(wrapper.get('.badge-danger').text()).toBe('401')
     expect(wrapper.text()).not.toContain('429')
     expect(wrapper.text()).not.toContain('admin.accounts.status.rateLimitedUntil')
 

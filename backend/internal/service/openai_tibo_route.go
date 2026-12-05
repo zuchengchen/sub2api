@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -629,17 +631,24 @@ func (s *OpenAIGatewayService) probeOpenAITiboHTTP(ctx context.Context, account 
 			return unknown
 		}
 	}
-	resp, err := s.doOpenAICodexProbe(req, openAITiboAccountProxyURL(account), account)
-	if resp != nil && resp.Body != nil {
-		defer func() { _ = resp.Body.Close() }()
-	}
-	if err != nil || resp == nil || resp.Body == nil {
-		if resp != nil {
-			unknown.status = resp.StatusCode
+	proxy := openAIAuthProbeProxy{proxyID: valueOrZero(account.ProxyID), proxyURL: openAITiboAccountProxyURL(account)}
+	attempted := s.openAIInferenceAuthAttemptAccount(ctx, account, req.Header)
+	resp, native, err := s.doOpenAICodexProbeWithTransport(req, proxy.proxyURL, account)
+	if resp != nil {
+		unknown.status = resp.StatusCode
+		if resp.Body != nil {
+			defer func() { _ = resp.Body.Close() }()
 		}
+	}
+	if err != nil || resp == nil {
 		return unknown
 	}
-	unknown.status = resp.StatusCode
+	if native && resp.StatusCode == http.StatusUnauthorized {
+		s.recordOpenAITiboUnauthorized(ctx, req, resp, attempted, proxy)
+	}
+	if resp.Body == nil {
+		return unknown
+	}
 	if resp.StatusCode != http.StatusOK {
 		unknown.retryAt = parseRetryAfterResetTime(resp.Header, time.Now())
 		return unknown
@@ -649,6 +658,47 @@ func (s *OpenAIGatewayService) probeOpenAITiboHTTP(ctx context.Context, account 
 		return unknown
 	}
 	return openAITiboSampleFromObservation(resp.StatusCode, observeOpenAITiboHTTPProbe(data))
+}
+
+func (s *OpenAIGatewayService) recordOpenAITiboUnauthorized(ctx context.Context, req *http.Request, resp *http.Response, attempted *Account, proxy openAIAuthProbeProxy) {
+	if ctx.Err() != nil || !proxy.matchesAccountProxy(attempted) ||
+		!sameOpenAIResponsesAuthAttempt(req, resp.Request, req.Header.Get("Authorization")) {
+		return
+	}
+	authorization, unambiguous := openAITestIdentityHeader(resp.Request.Header, "Authorization")
+	if !unambiguous || authorization == "" || !openAIInferenceBearerMatches(attempted, resp.Request.Header) ||
+		(attempted.IsOpenAIOAuthLike() && openAITestResponseAuthorization(attempted, resp.Request) != authorization) {
+		return
+	}
+	body := s.readUpstreamErrorBody(resp)
+	if attempted.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
+		// Inference can register a replacement task for this credential.
+		return
+	}
+	if attempted.IsOpenAIApiKey() && isOpenAITiboAPIKeyRouteError(body) {
+		return
+	}
+	if proxy.proxyID != 0 {
+		// A proxy's endpoint can be edited without changing its ID.
+		latest, err := s.openAIInferenceAccountRepository().GetByID(ctx, attempted.ID)
+		if err != nil || !proxy.matchesAccountProxy(latest) {
+			return
+		}
+	}
+	if ctx.Err() == nil && s.recordOpenAIInferenceUnauthorized(ctx, attempted, body) {
+		slog.Info("openai_tibo_probe_upstream_401", "account_id", attempted.ID)
+	}
+}
+
+// A key may still serve other models or Chat Completions when this Responses
+// probe's model or scope is rejected.
+func isOpenAITiboAPIKeyRouteError(body []byte) bool {
+	switch strings.ToLower(extractUpstreamErrorCode(body)) {
+	case "insufficient_scope", "missing_scope":
+		return true
+	}
+	return isResponsesProbeModelUnavailableBody(body) || isOpenAICompatibleModelNotFoundBody(body) ||
+		strings.Contains(strings.ToLower(extractUpstreamErrorMessage(body)), "missing scopes")
 }
 
 // openAITiboSampleFromObservation classifies a completed probe stream: True

@@ -30,7 +30,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err
 	}
-	probeRoute, cooldownProbe := request.Context().Value(openAICooldownAuthProbeKey{}).(openAICooldownAuthProbeRoute)
+	probeRoute, cooldownProbe := request.Context().Value(openAICooldownAuthProbeKey{}).(openAIAuthProbeProxy)
 	attempt := request
 	var attemptedAccount *Account
 	if inference {
@@ -252,7 +252,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxy
 	if err := checkNativeReasoningRequestCredential(request); err != nil {
 		return nil, err
 	}
-	if route, ok := request.Context().Value(openAICooldownAuthProbeKey{}).(openAICooldownAuthProbeRoute); ok {
+	if route, ok := request.Context().Value(openAICooldownAuthProbeKey{}).(openAIAuthProbeProxy); ok {
 		// Plugins report their input request, so their final outbound credentials
 		// cannot be verified here. Require the native transport's actual request.
 		if s.pluginManager.ShouldRouteOpenAIOAuth(account) {
