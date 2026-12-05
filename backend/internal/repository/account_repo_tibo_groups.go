@@ -16,6 +16,8 @@ import (
 const (
 	tiboAutoGroupSampleKey          = "codex_tibo_verdict:auto_group"
 	tiboDefaultDegradedWelfareGroup = "GPT-福利(默认降智)"
+	tiboFastHealthyGroupName        = "GPT-高速不降智"
+	tiboGPTGroupName                = "GPT"
 )
 
 var _ service.TiboAutoGroupRepository = (*accountRepository)(nil)
@@ -53,10 +55,14 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 	}
 	defer func() { _ = tx.Rollback() }()
 	client := tx.Client()
-	var platform, credentialType, status string
+	var platform, credentialType, status, planType string
 	var raw []byte
-	err = scanSingleRow(ctx, client, `SELECT platform, type, status, extra FROM accounts
-		WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE`, []any{id}, &platform, &credentialType, &status, &raw)
+	// Read only the subscription SKU, not the credentials document. The plan
+	// can change while the upstream probe is in flight, so read it under lock.
+	err = scanSingleRow(ctx, client, `SELECT platform, type, status, extra,
+		CASE WHEN jsonb_typeof(credentials->'plan_type')='string' THEN credentials->>'plan_type' ELSE '' END
+		FROM accounts WHERE id=$1 AND deleted_at IS NULL FOR NO KEY UPDATE`,
+		[]any{id}, &platform, &credentialType, &status, &raw, &planType)
 	if err != nil {
 		return err
 	}
@@ -84,11 +90,10 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 		// refresh failed. Retrying must refresh, without reapplying the move.
 		return r.syncSchedulerAccountSnapshot(ctx, id)
 	}
-	changed := false
-	var fromID, toID int64
-	reason := "ineligible_account"
+	var changes tiboGroupChanges
 	if platform == service.PlatformOpenAI && credentialType == service.AccountTypeOAuth && status == service.StatusActive {
-		fromID, toID, changed, reason, err = moveTiboAccountGroup(ctx, client, id, sample.Verdict)
+		plan := normalizeAccountPlanType(planType)
+		changes, err = reconcileTiboAccountGroups(ctx, client, id, sample.Verdict == "healthy", plan == "promax" || plan == "pro500")
 		if err != nil {
 			return err
 		}
@@ -107,105 +112,156 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 	if err := r.UpdateExtra(dbent.NewTxContext(ctx, tx), id, write); err != nil {
 		return err
 	}
-	if changed {
+	if groupIDs := mergeGroupIDs(changes.added, changes.removed); len(groupIDs) > 0 {
 		if err := enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountGroupsChanged,
-			&id, nil, buildSchedulerGroupPayload([]int64{fromID, toID})); err != nil {
+			&id, nil, buildSchedulerGroupPayload(groupIDs)); err != nil {
 			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	if changed {
-		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d verdict=%s from=%d to=%d", id, sample.Verdict, fromID, toID)
-	} else if reason == "target_unavailable" {
-		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=%s", id, reason)
+	if len(changes.added)+len(changes.removed) > 0 {
+		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d verdict=%s added=%v removed=%v", id, sample.Verdict, changes.added, changes.removed)
+	}
+	if changes.primaryUnavailable {
+		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=target_unavailable", id)
+	} else if changes.pro500Unavailable {
+		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=pro500_target_unavailable", id)
 	}
 	return r.syncSchedulerAccountSnapshot(ctx, id)
 }
 
-func moveTiboAccountGroup(ctx context.Context, client *dbent.Client, id int64, verdict string) (from, to int64, changed bool, reason string, err error) {
-	rows, err := client.QueryContext(ctx, `SELECT id,name FROM groups WHERE name IN ($1,$2,$3)
+type tiboGroupChanges struct {
+	added, removed                        []int64
+	primaryUnavailable, pro500Unavailable bool
+}
+
+type tiboGroupTargets struct {
+	welfare, healthy int64
+	pro500, ids      []int64
+}
+
+func loadTiboGroupTargets(ctx context.Context, client *dbent.Client) (tiboGroupTargets, error) {
+	rows, err := client.QueryContext(ctx, `SELECT id,name FROM groups WHERE name IN ($1,$2,$3,$4,$5)
 		AND platform='openai' AND status='active' AND deleted_at IS NULL ORDER BY id FOR SHARE`,
-		service.TiboWelfareGroupName, tiboDefaultDegradedWelfareGroup, service.TiboHealthyGroupName)
+		service.TiboWelfareGroupName, tiboDefaultDegradedWelfareGroup, service.TiboHealthyGroupName, tiboFastHealthyGroupName, tiboGPTGroupName)
 	if err != nil {
-		return 0, 0, false, "", err
+		return tiboGroupTargets{}, err
 	}
-	var healthyID, welfareID int64
-	count := 0
+	defer func() { _ = rows.Close() }()
+	var targets tiboGroupTargets
+	welfareCount := 0
 	for rows.Next() {
-		count++
 		var groupID int64
 		var name string
-		if err = rows.Scan(&groupID, &name); err != nil {
-			rows.Close()
-			return 0, 0, false, "", err
+		if err := rows.Scan(&groupID, &name); err != nil {
+			return tiboGroupTargets{}, err
 		}
-		if name == service.TiboHealthyGroupName {
-			healthyID = groupID
-		} else {
-			welfareID = groupID
+		targets.ids = append(targets.ids, groupID)
+		switch name {
+		case service.TiboHealthyGroupName:
+			targets.healthy = groupID
+		case service.TiboWelfareGroupName, tiboDefaultDegradedWelfareGroup:
+			targets.welfare = groupID
+			welfareCount++
+		case tiboFastHealthyGroupName, tiboGPTGroupName:
+			targets.pro500 = append(targets.pro500, groupID)
 		}
 	}
-	err = rows.Err()
-	rows.Close()
+	if welfareCount != 1 {
+		// Require exactly one active welfare alias to resolve the primary pair.
+		targets.welfare = 0
+	}
+	return targets, rows.Err()
+}
+
+func lockTiboGroupMemberships(ctx context.Context, client *dbent.Client, accountID int64, groupIDs []int64) (map[int64]bool, error) {
+	rows, err := client.QueryContext(ctx, `SELECT group_id FROM account_groups
+		WHERE account_id=$1 AND group_id=ANY($2) ORDER BY group_id FOR UPDATE`, accountID, pq.Array(groupIDs))
 	if err != nil {
-		return 0, 0, false, "", err
+		return nil, err
 	}
-	// Exactly one active group must represent each role, even when both
-	// welfare names exist in the database.
-	if count != 2 || healthyID == 0 || welfareID == 0 {
-		return 0, 0, false, "target_unavailable", nil
-	}
-	from, to = healthyID, welfareID
-	if verdict == "healthy" {
-		from, to = to, from
-	}
-	rows, err = client.QueryContext(ctx, `SELECT group_id FROM account_groups
-		WHERE account_id=$1 AND group_id IN ($2,$3) ORDER BY group_id FOR UPDATE`, id, from, to)
-	if err != nil {
-		return 0, 0, false, "", err
-	}
-	hasSource, hasTarget := false, false
+	defer func() { _ = rows.Close() }()
+	memberships := make(map[int64]bool, len(groupIDs))
 	for rows.Next() {
 		var groupID int64
-		if err = rows.Scan(&groupID); err != nil {
-			rows.Close()
-			return 0, 0, false, "", err
+		if err := rows.Scan(&groupID); err != nil {
+			return nil, err
 		}
-		hasSource = hasSource || groupID == from
-		hasTarget = hasTarget || groupID == to
+		memberships[groupID] = true
 	}
-	err = rows.Err()
-	rows.Close()
+	return memberships, rows.Err()
+}
+
+func reconcileTiboAccountGroups(ctx context.Context, client *dbent.Client, id int64, healthy, pro500 bool) (tiboGroupChanges, error) {
+	var changes tiboGroupChanges
+	targets, err := loadTiboGroupTargets(ctx, client)
 	if err != nil {
-		return 0, 0, false, "", err
+		return changes, err
 	}
-	if !hasSource {
-		if hasTarget {
-			return from, to, false, "already_target", nil
+	if len(targets.ids) == 0 {
+		return changes, nil
+	}
+	memberships, err := lockTiboGroupMemberships(ctx, client, id, targets.ids)
+	if err != nil || len(memberships) == 0 {
+		// This also respects manual removal from every managed group while
+		// the probe was in flight. Never re-enroll an opted-out account.
+		return changes, err
+	}
+	changes.primaryUnavailable = targets.healthy == 0 || targets.welfare == 0
+	var insertIDs, deleteIDs []int64
+	if !changes.primaryUnavailable {
+		from, to := targets.healthy, targets.welfare
+		if healthy {
+			from, to = to, from
 		}
-		return from, to, false, "outside_target_groups", nil
+		switch {
+		case memberships[from] && !memberships[to]:
+			// Moving the locked link in place preserves its priority and timestamp.
+			if _, err := client.ExecContext(ctx, `UPDATE account_groups SET group_id=$3 WHERE account_id=$1 AND group_id=$2`, id, from, to); err != nil {
+				return tiboGroupChanges{}, err
+			}
+			changes.removed = append(changes.removed, from)
+			changes.added = append(changes.added, to)
+		case memberships[from]:
+			// The correct link already exists; leave its metadata alone.
+			deleteIDs = append(deleteIDs, from)
+		case !memberships[to]:
+			// Accounts currently only in a Pro 500 group still need a primary group.
+			insertIDs = append(insertIDs, to)
+		}
 	}
-	// UPDATE the existing source link instead of deleting and recreating it.
-	// Concurrent manual DELETE/BindGroups uses the same row lock: if the source
-	// disappeared, never insert a replacement that would pull the account back.
-	query := `UPDATE account_groups SET group_id=$3 WHERE account_id=$1 AND group_id=$2`
-	args := []any{id, from, to}
-	if hasTarget {
-		query = `DELETE FROM account_groups WHERE account_id=$1 AND group_id=$2`
-		args = args[:2]
+	if !healthy || !pro500 {
+		// An unavailable sibling must not leave an ineligible account in an
+		// available Pro 500 group.
+		for _, groupID := range targets.pro500 {
+			if memberships[groupID] {
+				deleteIDs = append(deleteIDs, groupID)
+			}
+		}
+	} else if !changes.primaryUnavailable {
+		changes.pro500Unavailable = len(targets.pro500) != 2
+		if !changes.pro500Unavailable {
+			for _, groupID := range targets.pro500 {
+				if !memberships[groupID] {
+					insertIDs = append(insertIDs, groupID)
+				}
+			}
+		}
 	}
-	result, err := client.ExecContext(ctx, query, args...)
-	if err != nil {
-		return from, to, false, "", err
+	if len(deleteIDs) > 0 {
+		if _, err := client.ExecContext(ctx, `DELETE FROM account_groups WHERE account_id=$1 AND group_id=ANY($2)`, id, pq.Array(deleteIDs)); err != nil {
+			return tiboGroupChanges{}, err
+		}
+		changes.removed = append(changes.removed, deleteIDs...)
 	}
-	affected, err := result.RowsAffected()
-	if err != nil {
-		return from, to, false, "", err
+	if len(insertIDs) > 0 {
+		if _, err := client.ExecContext(ctx, `INSERT INTO account_groups (account_id, group_id)
+			SELECT $1::bigint, unnest($2::bigint[])`, id, pq.Array(insertIDs)); err != nil {
+			return tiboGroupChanges{}, err
+		}
+		changes.added = append(changes.added, insertIDs...)
 	}
-	if affected == 0 {
-		return from, to, false, "outside_target_groups", nil
-	}
-	return from, to, true, "moved", nil
+	return changes, nil
 }
