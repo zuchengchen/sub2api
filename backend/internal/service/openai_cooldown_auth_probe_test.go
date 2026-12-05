@@ -228,7 +228,7 @@ func TestOpenAICooldownAuthProbeDoesNotRefreshIfProxyLookupFails(t *testing.T) {
 	account, _, _, _ := newOpenAICooldownAuthProbeFixture()
 	proxyID := int64(24)
 	account.ProxyID = &proxyID
-	route := openAICooldownAuthProbeRoute{proxyID: proxyID, proxyURL: "http://localhost:8081"}
+	route := openAIAuthProbeProxy{proxyID: proxyID, proxyURL: "http://localhost:8081"}
 	ctx := context.WithValue(context.Background(), openAICooldownAuthProbeKey{}, route)
 
 	_, err := (&OpenAIOAuthService{}).RefreshAccountToken(ctx, account)

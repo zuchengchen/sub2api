@@ -37,8 +37,15 @@ func codexProbeConfig(cfg *config.Config) *config.Config {
 }
 
 func (s *OpenAIGatewayService) doOpenAICodexProbe(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	resp, _, err := s.doOpenAICodexProbeWithTransport(req, proxyURL, account)
+	return resp, err
+}
+
+// V1 plugins return the request handed to them, which cannot attest to the
+// credentials or destination they used upstream.
+func (s *OpenAIGatewayService) doOpenAICodexProbeWithTransport(req *http.Request, proxyURL string, account *Account) (resp *http.Response, native bool, err error) {
 	if s == nil || s.httpUpstream == nil || req == nil || account == nil {
-		return nil, fmt.Errorf("codex probe transport is unavailable")
+		return nil, false, fmt.Errorf("codex probe transport is unavailable")
 	}
 	if s.cfg == nil {
 		s = &OpenAIGatewayService{
@@ -47,20 +54,20 @@ func (s *OpenAIGatewayService) doOpenAICodexProbe(req *http.Request, proxyURL st
 		}
 	}
 	if err := s.prepareOpenAICodexProbeRequest(req, account); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	// Preserve each diagnostic caller's admission and error policy. A health
-	// sample must not refresh credentials or record a permanent auth failure.
+	// Callers own their probe's admission and response policy.
 	if err := s.maybeCompressCodexUpstreamRequest(req, account); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(req.Context(), req, proxyURL, account)
 		if handled {
-			return response, err
+			return response, false, err
 		}
 	}
-	return s.doOpenAIHTTPTransport(req, proxyURL, account, account)
+	resp, err = s.doOpenAIHTTPTransport(req, proxyURL, account, account)
+	return resp, true, err
 }
 
 func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request, account *Account) error {

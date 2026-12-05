@@ -121,13 +121,13 @@ func (s *OpenAIGatewayService) openAIInferenceAuthAttemptAccount(ctx context.Con
 	return snapshotOAuthRefreshAccount(latest)
 }
 
-func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorized(ctx context.Context, attempted *Account, body []byte) {
+func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorized(ctx context.Context, attempted *Account, body []byte) bool {
 	if attempted == nil || !attempted.IsOpenAI() {
-		return
+		return false
 	}
 	writer := s.openAIInferenceAccountRepository()
 	if writer == nil {
-		return
+		return false
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
@@ -142,10 +142,10 @@ func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorized(ctx context.Con
 	applied, err := writer.SetOpenAIInferenceAuthErrorIfUnchanged(stateCtx, attempted, message)
 	if err != nil {
 		slog.Error("openai_inference_401_set_error_failed", "account_id", attempted.ID, "error", err)
-		return
+		return false
 	}
 	if !applied {
-		return
+		return false
 	}
 	s.BlockAccountScheduling(attempted, time.Time{}, "openai_inference_401")
 	if s.rateLimitService != nil && s.rateLimitService.tokenCacheInvalidator != nil && attempted.IsOpenAIOAuthLike() {
@@ -153,6 +153,7 @@ func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorized(ctx context.Con
 			slog.Warn("oauth_401_invalidate_cache_failed", "account_id", attempted.ID, "error", err)
 		}
 	}
+	return true
 }
 
 func (s *OpenAIGatewayService) recordOpenAIInferenceUnauthorizedAfterRefresh(ctx context.Context, owner *Account, bearer string, attempted *Account) {

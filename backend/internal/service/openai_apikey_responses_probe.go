@@ -352,6 +352,10 @@ func isResponsesProbeModelUnavailable(status int, body []byte) bool {
 	if status != http.StatusBadRequest && status != http.StatusNotFound {
 		return false
 	}
+	return isResponsesProbeModelUnavailableBody(body)
+}
+
+func isResponsesProbeModelUnavailableBody(body []byte) bool {
 	for _, path := range []string{"error.code", "error.type", "response.error.code", "response.error.type"} {
 		switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).String())) {
 		case "model_not_found", "model_not_available", "unsupported_model", "invalid_model":

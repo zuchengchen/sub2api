@@ -328,10 +328,24 @@ const statusClass = computed(() => {
   return 'badge-success'
 })
 
+const openAIAuth401Messages = [
+  'OpenAI upstream authentication failed (401)',
+  'OpenAI authentication failed (401)',
+  'Authentication failed (401)',
+  'Chat Completions authentication failed (401)',
+  'Token revoked (401)',
+  'Unauthorized (401)',
+  'OAuth 401 (no refresh_token)'
+]
+
 // Computed: status text
 const statusText = computed(() => {
   if (hasError.value) {
-    return t('admin.accounts.status.error')
+    const message = props.account.error_message ?? ''
+    const isOpenAIAuth401 = hasOpenAIError.value && openAIAuth401Messages.some(
+      (prefix) => message === prefix || message.startsWith(`${prefix}:`)
+    )
+    return isOpenAIAuth401 ? '401' : t('admin.accounts.status.error')
   }
   if (isTempUnschedulable.value) {
     return t('admin.accounts.status.tempUnschedulable')
