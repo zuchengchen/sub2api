@@ -10,12 +10,12 @@ import (
 
 type openAICooldownAuthProbeKey struct{}
 
-type openAICooldownAuthProbeRoute struct {
+type openAIAuthProbeProxy struct {
 	proxyID  int64
 	proxyURL string
 }
 
-func (route openAICooldownAuthProbeRoute) matchesAccountProxy(account *Account) bool {
+func (route openAIAuthProbeProxy) matchesAccountProxy(account *Account) bool {
 	if account == nil || route.proxyID != valueOrZero(account.ProxyID) {
 		return false
 	}
@@ -35,7 +35,7 @@ func (s *OpenAIGatewayService) probeOpenAICooldownAuth(ctx context.Context, acco
 	if err != nil || !shouldProbeOpenAICooldownAuth(account, time.Now()) || account.ID != accountID {
 		return
 	}
-	route := openAICooldownAuthProbeRoute{proxyID: valueOrZero(account.ProxyID), proxyURL: resolveAccountProxyURL(account)}
+	route := openAIAuthProbeProxy{proxyID: valueOrZero(account.ProxyID), proxyURL: resolveAccountProxyURL(account)}
 	if !route.matchesAccountProxy(account) {
 		// A missing configured proxy must not send the account's token directly.
 		return

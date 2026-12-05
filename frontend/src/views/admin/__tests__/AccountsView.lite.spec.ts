@@ -368,14 +368,14 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
-  it('updates persisted GPT errors and recovery without replacing the row on the five-minute poll', async () => {
+  it('updates GPT 401 errors and recovery without replacing the row on the five-minute poll', async () => {
     vi.useFakeTimers()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
     const account = { ...listRow, error_message: null, updated_at: '2026-11-20T00:00:00Z' }
     const other = { ...account, id: 43, name: 'other upstream', platform: 'anthropic' }
     const page = { total: 2, pages: 1 }
     listAccounts.mockResolvedValueOnce({ ...page, items: [{ ...account }, { ...other }] })
-    const error = { status: 'error', error_message: 'OpenAI authentication failed (401)', schedulable: false }
+    const error = { status: 'error', error_message: 'OpenAI upstream authentication failed (401)', schedulable: false }
     listWithEtag.mockResolvedValueOnce({
       notModified: false, etag: 'error',
       data: { ...page, items: [
@@ -389,7 +389,7 @@ describe('admin AccountsView lite account list', () => {
     expect(rowStatus().get('.badge').text()).toBe('admin.accounts.status.active')
 
     await vi.advanceTimersByTimeAsync(300_000)
-    expect(rowStatus().get('.badge').text()).toBe('admin.accounts.status.error')
+    expect(rowStatus().get('.badge').text()).toBe('401')
     expect(rowStatus().text()).toContain(error.error_message)
     expect(wrapper.getComponent(DataTableStub).props('data')).toEqual([{ ...account, ...error }, other])
 
