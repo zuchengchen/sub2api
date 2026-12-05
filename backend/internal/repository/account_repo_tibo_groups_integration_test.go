@@ -16,6 +16,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	testTiboFastGroupName = "GPT-高速不降智"
+	testTiboGPTGroupName  = "GPT"
+)
+
 type tiboGroupFixture struct {
 	t                       *testing.T
 	ctx                     context.Context
@@ -45,6 +50,11 @@ func (f *tiboGroupFixture) group(name string) int64 {
 	return group.ID
 }
 
+func (f *tiboGroupFixture) premiumGroups() (fast, gpt int64) {
+	f.t.Helper()
+	return f.group(testTiboFastGroupName), f.group(testTiboGPTGroupName)
+}
+
 func (f *tiboGroupFixture) account(kind, platform string, groups ...int64) *service.Account {
 	f.t.Helper()
 	a := mustCreateAccount(f.t, f.client, &service.Account{Name: "tibo-test", Platform: platform, Type: kind,
@@ -58,6 +68,14 @@ func (f *tiboGroupFixture) account(kind, platform string, groups ...int64) *serv
 		require.NoError(f.t, err)
 	}
 	return a
+}
+
+func (f *tiboGroupFixture) setPlan(id int64, plan any) {
+	f.t.Helper()
+	require.NoError(f.t, f.client.Account.UpdateOneID(id).SetCredentials(map[string]any{
+		"access_token": "fixture-only",
+		"plan_type":    plan,
+	}).Exec(f.ctx))
 }
 
 func tiboGroupObservation(verdict string, start, finish time.Time) (map[string]any, service.TiboAutoGroupSample) {
@@ -85,6 +103,16 @@ func (f *tiboGroupFixture) memberships(id int64) map[int64]service.AccountGroup 
 		out[g.GroupID] = g
 	}
 	return out
+}
+
+func (f *tiboGroupFixture) requireMemberships(id int64, want ...int64) map[int64]service.AccountGroup {
+	f.t.Helper()
+	actual := f.memberships(id)
+	require.Len(f.t, actual, len(want))
+	for _, groupID := range want {
+		require.Contains(f.t, actual, groupID)
+	}
+	return actual
 }
 
 func TestTiboAutoGroupMappingAndMetadata(t *testing.T) {
@@ -129,20 +157,133 @@ func TestTiboAutoGroupMappingAndMetadata(t *testing.T) {
 	require.Equal(t, beforeBoth[f.other], afterBoth[f.other])
 }
 
+func TestTiboAutoGroupPro500Eligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		plan   any
+		pro500 bool
+	}{
+		{name: "promax", plan: "promax", pro500: true},
+		{name: "normalized-promax", plan: " PrO-MaX\t", pro500: true},
+		{name: "pro500", plan: "pro500", pro500: true},
+		{name: "normalized-pro500", plan: " PRO_ 500\t", pro500: true},
+		{name: "pro200", plan: "pro"},
+		{name: "pro100", plan: "prolite"},
+		{name: "plus", plan: "plus"},
+		{name: "missing"},
+		{name: "malformed", plan: map[string]string{"plan_type": "promax"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTiboGroupFixture(t)
+			fast, gpt := f.premiumGroups()
+			a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.welfare, f.other)
+			if tc.plan != nil {
+				f.setPlan(a.ID, tc.plan)
+			}
+			before := f.memberships(a.ID)
+			f.sample(a.ID, "healthy")
+			want := []int64{f.healthy, f.other}
+			if tc.pro500 {
+				want = append(want, fast, gpt)
+			}
+			after := f.requireMemberships(a.ID, want...)
+			require.Equal(t, before[f.other], after[f.other])
+			require.Equal(t, before[f.welfare].Priority, after[f.healthy].Priority)
+			require.Equal(t, before[f.welfare].CreatedAt, after[f.healthy].CreatedAt)
+			require.ElementsMatch(t, want, f.cache.accounts[a.ID].GroupIDs)
+		})
+	}
+}
+
+func TestTiboAutoGroupPro500ReconcilesFreshSamples(t *testing.T) {
+	f := newTiboGroupFixture(t)
+	fast, gpt := f.premiumGroups()
+	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, fast, f.other)
+	f.setPlan(a.ID, "promax")
+	before := f.memberships(a.ID)
+
+	f.sample(a.ID, "healthy")
+	healthy := f.requireMemberships(a.ID, f.healthy, fast, gpt, f.other)
+	require.Equal(t, before[fast], healthy[fast], "an existing eligible premium membership keeps its metadata")
+	require.Equal(t, before[f.other], healthy[f.other])
+	f.sample(a.ID, "healthy")
+	require.Equal(t, healthy, f.memberships(a.ID), "a repeated healthy verdict keeps existing memberships")
+
+	f.setPlan(a.ID, "pro")
+	f.sample(a.ID, "healthy")
+	downgraded := f.requireMemberships(a.ID, f.healthy, f.other)
+	require.Equal(t, healthy[f.healthy], downgraded[f.healthy], "the same health verdict must honor the current saved plan")
+	require.Equal(t, before[f.other], downgraded[f.other])
+
+	f.setPlan(a.ID, "pro500")
+	f.sample(a.ID, "healthy")
+	f.requireMemberships(a.ID, f.healthy, fast, gpt, f.other)
+	f.sample(a.ID, "degraded")
+	degraded := f.requireMemberships(a.ID, f.welfare, f.other)
+	require.Equal(t, before[f.other], degraded[f.other])
+	require.Equal(t, healthy[f.healthy].Priority, degraded[f.welfare].Priority)
+	require.Equal(t, healthy[f.healthy].CreatedAt, degraded[f.welfare].CreatedAt)
+}
+
+func TestTiboAutoGroupUnavailablePremiumPool(t *testing.T) {
+	for _, tc := range []struct {
+		name, available, unavailable string
+	}{
+		{"missing", testTiboFastGroupName, testTiboGPTGroupName},
+		{"disabled", testTiboGPTGroupName, testTiboFastGroupName},
+		{"wrong-platform", testTiboFastGroupName, testTiboGPTGroupName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTiboGroupFixture(t)
+			available := f.group(tc.available)
+			switch tc.name {
+			case "disabled":
+				id := f.group(tc.unavailable)
+				require.NoError(t, f.client.Group.UpdateOneID(id).SetStatus(service.StatusDisabled).Exec(f.ctx))
+			case "wrong-platform":
+				id := f.group(tc.unavailable)
+				require.NoError(t, f.client.Group.UpdateOneID(id).SetPlatform(service.PlatformAnthropic).Exec(f.ctx))
+			}
+
+			healthy := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.welfare, f.other)
+			f.setPlan(healthy.ID, "promax")
+			f.sample(healthy.ID, "healthy")
+			f.requireMemberships(healthy.ID, f.healthy, f.other)
+
+			enrolled := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, available, f.other)
+			f.setPlan(enrolled.ID, "promax")
+			before := f.memberships(enrolled.ID)
+			f.sample(enrolled.ID, "healthy")
+			after := f.requireMemberships(enrolled.ID, f.healthy, available, f.other)
+			require.Equal(t, before[available], after[available])
+			f.setPlan(enrolled.ID, "pro")
+			f.sample(enrolled.ID, "healthy")
+			f.requireMemberships(enrolled.ID, f.healthy, f.other)
+
+			degraded := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, available, f.other)
+			f.setPlan(degraded.ID, "promax")
+			f.sample(degraded.ID, "degraded")
+			f.requireMemberships(degraded.ID, f.welfare, f.other)
+		})
+	}
+}
+
 func TestTiboAutoGroupScopeAndUnavailableTargets(t *testing.T) {
 	f := newTiboGroupFixture(t)
+	fast, gpt := f.premiumGroups()
 	for _, tc := range []struct {
 		name, kind, platform string
 		groups               []int64
 	}{
 		{"other-only", service.AccountTypeOAuth, service.PlatformOpenAI, []int64{f.other}},
 		{"ungrouped", service.AccountTypeOAuth, service.PlatformOpenAI, nil},
-		{"api-key", service.AccountTypeAPIKey, service.PlatformOpenAI, []int64{f.healthy, f.other}},
-		{"setup", service.AccountTypeSetupToken, service.PlatformOpenAI, []int64{f.healthy}},
-		{"claude", service.AccountTypeOAuth, service.PlatformAnthropic, []int64{f.healthy}},
+		{"api-key", service.AccountTypeAPIKey, service.PlatformOpenAI, []int64{f.healthy, fast, f.other}},
+		{"setup", service.AccountTypeSetupToken, service.PlatformOpenAI, []int64{fast}},
+		{"claude", service.AccountTypeOAuth, service.PlatformAnthropic, []int64{gpt}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := f.account(tc.kind, tc.platform, tc.groups...)
+			f.setPlan(a.ID, "promax")
 			before := f.memberships(a.ID)
 			f.sample(a.ID, "degraded")
 			require.Equal(t, before, f.memberships(a.ID))
@@ -246,7 +387,9 @@ func TestTiboAutoGroupManualRemovalWhileProbeWaits(t *testing.T) {
 
 func TestTiboAutoGroupOutboxFailureRollsBackAndRetries(t *testing.T) {
 	f := newTiboGroupFixture(t)
-	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, f.other)
+	fast, gpt := f.premiumGroups()
+	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, fast, gpt, f.other)
+	f.setPlan(a.ID, "promax")
 	before := f.memberships(a.ID)
 	_, err := integrationDB.ExecContext(f.ctx, `CREATE FUNCTION test_tibo_outbox_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
 		IF NEW.event_type='account_groups_changed' THEN RAISE EXCEPTION 'test injected Tibo notification failure'; END IF;
@@ -268,7 +411,7 @@ func TestTiboAutoGroupOutboxFailureRollsBackAndRetries(t *testing.T) {
 	_, err = integrationDB.ExecContext(f.ctx, `DROP TRIGGER test_tibo_outbox_failure ON scheduler_outbox`)
 	require.NoError(t, err)
 	require.NoError(t, f.repo.PersistTiboProbeResult(f.ctx, a.ID, updates, sample))
-	require.Contains(t, f.memberships(a.ID), f.welfare)
+	f.requireMemberships(a.ID, f.welfare, f.other)
 }
 
 func TestTiboAutoGroupSkippedSampleIsConsumed(t *testing.T) {
@@ -347,11 +490,14 @@ func (r *tiboGatedOutbox) ListAfterAndReleaseDedup(ctx context.Context, after in
 
 func TestTiboAutoGroupOutboxPublishesAllGroups(t *testing.T) {
 	f := newTiboGroupFixture(t)
-	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, f.other)
+	fast, gpt := f.premiumGroups()
+	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, fast, gpt, f.other)
+	f.setPlan(a.ID, "promax")
 	// Empty snapshots intentionally count as cache misses. Keep independent
-	// control accounts in both buckets so hit=true is positive publication evidence.
-	f.account(service.AccountTypeAPIKey, service.PlatformOpenAI, f.healthy)
-	f.account(service.AccountTypeAPIKey, service.PlatformOpenAI, f.welfare)
+	// control accounts in the changed buckets so hit=true proves publication.
+	for _, groupID := range []int64{f.healthy, f.welfare, fast, gpt} {
+		f.account(service.AccountTypeAPIKey, service.PlatformOpenAI, groupID)
+	}
 	_, err := integrationDB.ExecContext(f.ctx, "TRUNCATE scheduler_outbox")
 	require.NoError(t, err)
 	cache := NewSchedulerCache(testRedis(t))
@@ -378,7 +524,8 @@ func TestTiboAutoGroupOutboxPublishesAllGroups(t *testing.T) {
 	// before changing membership; startup cannot mask a missing old-group event.
 	require.Eventually(t, func() bool {
 		for _, mode := range []string{service.SchedulerModeSingle, service.SchedulerModeForced} {
-			if !contains(f.healthy, mode, true) || !contains(f.welfare, mode, false) || !contains(f.other, mode, true) {
+			if !contains(f.healthy, mode, true) || !contains(f.welfare, mode, false) || !contains(f.other, mode, true) ||
+				!contains(fast, mode, true) || !contains(gpt, mode, true) {
 				return false
 			}
 		}
@@ -388,10 +535,13 @@ func TestTiboAutoGroupOutboxPublishesAllGroups(t *testing.T) {
 	f.sample(a.ID, "degraded")
 	require.True(t, contains(f.healthy, service.SchedulerModeSingle, true), "consumer is paused and old cache really exists")
 	require.True(t, contains(f.welfare, service.SchedulerModeSingle, false))
+	require.True(t, contains(fast, service.SchedulerModeSingle, true))
+	require.True(t, contains(gpt, service.SchedulerModeSingle, true))
 	require.Zero(t, outbox.groupEvents.Load())
 	outbox.enabled.Store(true)
 	require.Eventually(t, func() bool {
 		return outbox.groupEvents.Load() > 0 && contains(f.healthy, service.SchedulerModeSingle, false) &&
-			contains(f.welfare, service.SchedulerModeSingle, true) && contains(f.other, service.SchedulerModeSingle, true)
+			contains(f.welfare, service.SchedulerModeSingle, true) && contains(f.other, service.SchedulerModeSingle, true) &&
+			contains(fast, service.SchedulerModeSingle, false) && contains(gpt, service.SchedulerModeSingle, false)
 	}, 8*time.Second, 20*time.Millisecond, "actual PostgreSQL outbox worker must rebuild old, new and preserved groups in Redis")
 }

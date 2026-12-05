@@ -1157,13 +1157,17 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 	return q
 }
 
-func accountPlanTypePredicate(planType string) dbpredicate.Account {
-	key := strings.Map(func(r rune) rune {
+func normalizeAccountPlanType(planType string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || r == '_' || r == '-' {
 			return -1
 		}
 		return unicode.ToLower(r)
 	}, planType)
+}
+
+func accountPlanTypePredicate(planType string) dbpredicate.Account {
+	key := normalizeAccountPlanType(planType)
 	aliases := []string{key}
 	switch key {
 	case "prolite", "pro100":
