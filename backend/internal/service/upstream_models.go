@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -352,6 +353,24 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 				Code:    UpstreamModelMetadataIncompleteCode,
 				Message: "Model IDs were synced, but capability metadata is incomplete.",
 			})
+		}
+	}
+	if isOpenAIPro500Account(account) {
+		for _, modelID := range capabilityIDs {
+			if openai.GPT62ModelID(modelID) == "" {
+				continue
+			}
+			metadata := catalog.Metadata[modelID]
+			if metadata.ID == "" {
+				metadata.ID = modelID
+			}
+			// Keep the saved upstream snapshot independent of the plan-derived response.
+			metadata.CodexToolCapabilities = maps.Clone(metadata.CodexToolCapabilities)
+			if metadata.CodexToolCapabilities == nil {
+				metadata.CodexToolCapabilities = make(map[string]json.RawMessage)
+			}
+			metadata.CodexToolCapabilities["service_tiers"] = effectiveGPT62OAuthServiceTiers(account, modelID, metadata.CodexToolCapabilities["service_tiers"])
+			catalog.Metadata[modelID] = metadata
 		}
 	}
 	return catalog, nil

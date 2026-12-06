@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/tidwall/gjson"
 )
 
 var codexToolCapabilityFields = []string{
@@ -101,8 +103,7 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 			capabilities["use_responses_lite"] = json.RawMessage("false")
 		}
 	}
-	// API Astra publicly supports Ultrafast. OAuth must advertise it in its
-	// account manifest; a subscription label alone does not grant the capability.
+	// Official API models can advertise Ultrafast independently of a subscription.
 	if account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL) && (isOpenAIGPT6AstraModel(modelID) || openai.IsGPT62ModelSpelling(modelID)) {
 		tiers := configuredCodexServiceTiersForModel(modelID)
 		description := "Lowest latency; 6x Standard token pricing."
@@ -115,6 +116,9 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 			panic(err)
 		}
 		applyCodexToolCapabilities(capabilities, map[string]json.RawMessage{"service_tiers": encoded}, false)
+	}
+	if tiers := effectiveGPT62OAuthServiceTiers(account, modelID, capabilities["service_tiers"]); len(tiers) > 0 {
+		capabilities["service_tiers"] = tiers
 	}
 	return capabilities
 }
@@ -230,6 +234,7 @@ func groupCodexModelMetadata(
 			}
 			missingMetadata = true
 		}
+		metadata.ID = lookupModel
 		metadata.CodexToolCapabilities = accountCodexToolCapabilities(account, lookupModel)
 		candidates = append(candidates, metadata)
 	}
@@ -317,7 +322,7 @@ func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMe
 			case "supports_search_tool", "use_responses_lite":
 				fallback = json.RawMessage("false")
 			case "service_tiers":
-				fallback = json.RawMessage("[]")
+				fallback = intersectGPT62ServiceTiers(modelID, candidates)
 			}
 			result.CodexToolCapabilities[field] = fallback
 		}
@@ -422,6 +427,54 @@ func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMe
 		}
 	}
 	return result
+}
+
+// GPT-6.2 providers can use different metadata for the same Fast or Ultrafast
+// tier. Retain the first provider's entries for tier IDs shared by every route.
+func intersectGPT62ServiceTiers(modelID string, candidates []UpstreamModelMetadata) json.RawMessage {
+	var firstEntries []gjson.Result
+	shared := map[string]bool{OpenAIFastTierPriority: true, OpenAIFastTierUltrafast: true}
+	for i, candidate := range candidates {
+		candidateModel := candidate.ID
+		if candidateModel == "" {
+			candidateModel = modelID
+		}
+		if !openai.IsGPT62ModelSpelling(candidateModel) {
+			return json.RawMessage("[]")
+		}
+		tiers := bytes.TrimSpace(candidate.CodexToolCapabilities["service_tiers"])
+		if len(tiers) == 0 {
+			// Omitted tiers inherit the configured Fast tier. An explicit empty
+			// array means the account offers no service tiers.
+			var err error
+			tiers, err = json.Marshal(configuredCodexServiceTiersForModel(candidateModel))
+			if err != nil {
+				return json.RawMessage("[]")
+			}
+		}
+		entries := gjson.ParseBytes(tiers).Array()
+		if i == 0 {
+			firstEntries = entries
+		}
+		for id := range shared {
+			if !slices.ContainsFunc(entries, func(tier gjson.Result) bool { return tier.Get("id").String() == id }) {
+				delete(shared, id)
+			}
+		}
+	}
+	result := make([]json.RawMessage, 0, len(shared))
+	for _, entry := range firstEntries {
+		id := entry.Get("id").String()
+		if shared[id] {
+			result = append(result, json.RawMessage(entry.Raw))
+			delete(shared, id)
+		}
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		return json.RawMessage("[]")
+	}
+	return encoded
 }
 
 func applyUpstreamModelMetadataToCodexDescriptor(

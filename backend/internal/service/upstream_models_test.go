@@ -694,6 +694,37 @@ func TestSyncUpstreamModelCatalogPrefersDirectUpstreamMetadata(t *testing.T) {
 	require.Equal(t, int64(256_000), metadata.ContextWindow)
 }
 
+func TestSyncUpstreamModelCatalogPro500ShowsPlanTier(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	const reportedTiers = `[{"id":"priority","name":"My Fast"}]`
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"models":[{
+			"slug":"gpt-6.2-astra","supported_reasoning_levels":[{"effort":"low"}],
+			"input_modalities":["text"],"context_window":272000,"service_tiers":` + reportedTiers + `
+		}]}`)),
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{ID: 13, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "test", "plan_type": "promax"},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Empty(t, catalog.Warnings)
+	require.Len(t, upstream.requests, 1)
+	var tiers []configuredCodexServiceTier
+	require.NoError(t, json.Unmarshal(catalog.Metadata[model].CodexToolCapabilities["service_tiers"], &tiers))
+	require.Len(t, tiers, 2)
+	require.Equal(t, "My Fast", tiers[0].Name)
+	require.Equal(t, OpenAIFastTierUltrafast, tiers[1].ID)
+	metadata, ok := account.GetUpstreamModelMetadata(model)
+	require.True(t, ok)
+	require.JSONEq(t, reportedTiers, string(metadata.CodexToolCapabilities["service_tiers"]))
+}
+
 // Scenario: 上游 /models 增删型号后，正式同步用最新清单替换能力快照。
 func TestSyncUpstreamModelCatalogReplacesSnapshotWhenUpstreamModelsChange(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{

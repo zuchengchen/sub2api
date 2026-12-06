@@ -18,7 +18,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
@@ -1157,17 +1156,8 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 	return q
 }
 
-func normalizeAccountPlanType(planType string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsSpace(r) || r == '_' || r == '-' {
-			return -1
-		}
-		return unicode.ToLower(r)
-	}, planType)
-}
-
 func accountPlanTypePredicate(planType string) dbpredicate.Account {
-	key := normalizeAccountPlanType(planType)
+	key := service.NormalizeAccountPlanType(planType)
 	aliases := []string{key}
 	switch key {
 	case "prolite", "pro100":

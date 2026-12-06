@@ -3526,6 +3526,121 @@ func TestFetchCodexModelsManifestOAuthFreshWindowZeroUpstreamRequests(t *testing
 	require.EqualValues(t, 1, calls.Load(), "新鲜期内重复请求不得打到 chatgpt.com")
 }
 
+func TestFetchCodexModelsManifestOAuthPro500AdvertisesGPT62Ultrafast(t *testing.T) {
+	const upstreamBody = `{"vendor":{"preserve":true},"models":[
+		{"slug":"gpt-6.2-astra","model_messages":{"keep":"provider text"},"service_tiers":[{"id":"priority","name":"Provider Fast","custom":true}]},
+		{"slug":"gpt-6.2-sol-max"},
+		{"slug":"gpt-6.2-sol","service_tiers":[{"id":"ultrafast","name":"Workspace Ultra"}]},
+		{"slug":"gpt-6.1-sol","service_tiers":[]}
+	]}`
+	const upstreamETag = `W/"provider"`
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("ETag", upstreamETag)
+		_, _ = w.Write([]byte(upstreamBody))
+	}))
+	t.Cleanup(server.Close)
+	original := chatgptCodexModelsURL
+	chatgptCodexModelsURL = server.URL
+	t.Cleanup(func() { chatgptCodexModelsURL = original })
+
+	s := &OpenAIGatewayService{}
+	account := newCodexModelsTestAccount()
+	account.Credentials["plan_type"] = "PRO_500"
+	ctx := context.Background()
+	manifest, err := s.FetchCodexModelsManifest(ctx, account, "0.137.0", upstreamETag)
+	require.NoError(t, err)
+	require.False(t, manifest.NotModified)
+	require.Equal(t, codexModelsManifestBodyETag(manifest.Body), manifest.ETag)
+	require.Equal(t, upstreamETag, manifest.upstreamETag)
+	require.Equal(t, upstreamBody, string(manifest.upstreamSourceBody))
+	envelope, models, err := modelCatalogEntries(manifest.Body, "models")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"preserve":true}`, string(envelope["vendor"]))
+	require.Len(t, models, 4)
+
+	var astra, sol map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(models[0], &astra))
+	require.NoError(t, json.Unmarshal(models[1], &sol))
+	require.JSONEq(t, `{"keep":"provider text"}`, string(astra["model_messages"]))
+	var tiers []json.RawMessage
+	require.NoError(t, json.Unmarshal(astra["service_tiers"], &tiers))
+	require.Len(t, tiers, 2)
+	require.JSONEq(t, `{"id":"priority","name":"Provider Fast","custom":true}`, string(tiers[0]))
+	var ultrafast []configuredCodexServiceTier
+	require.NoError(t, json.Unmarshal(sol["service_tiers"], &ultrafast))
+	require.NotEmpty(t, ultrafast)
+	require.Equal(t, "ultrafast", ultrafast[len(ultrafast)-1].ID)
+	require.Contains(t, string(tiers[1]), `"ultrafast"`)
+	require.JSONEq(t, `{"slug":"gpt-6.2-sol","service_tiers":[{"id":"ultrafast","name":"Workspace Ultra"}]}`, string(models[2]))
+	require.JSONEq(t, `{"slug":"gpt-6.1-sol","service_tiers":[]}`, string(models[3]))
+
+	conditional, err := s.FetchCodexModelsManifest(ctx, account, "0.137.0", manifest.ETag)
+	require.NoError(t, err)
+	require.True(t, conditional.NotModified)
+	require.Equal(t, manifest.ETag, conditional.ETag)
+
+	account.Credentials["plan_type"] = "pro200"
+	downgraded, err := s.FetchCodexModelsManifest(ctx, account, "0.137.0", manifest.ETag)
+	require.NoError(t, err)
+	require.False(t, downgraded.NotModified)
+	require.Equal(t, upstreamETag, downgraded.ETag)
+	require.Equal(t, upstreamBody, string(downgraded.Body))
+	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestFetchCodexModelsManifestOAuthPro500UsesSourceETagForCacheRefresh(t *testing.T) {
+	const upstreamBody = `{"models":[{"slug":"gpt-6.2-astra"}]}`
+	const upstreamETag = `W/"provider"`
+	source := &OpenAIModelsResponse{
+		Body: []byte(upstreamBody), ETag: upstreamETag, upstreamETag: upstreamETag,
+	}
+	s := &OpenAIGatewayService{}
+	account := newCodexModelsTestAccount()
+	account.Credentials["plan_type"] = "promax"
+	request := openAIModelsRequest{accountID: account.ID, credentialAccount: account}
+	var calls atomic.Int32
+	revalidated := make(chan string, 1)
+	fetch := func(_ context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+		if calls.Add(1) == 1 {
+			return source, nil
+		}
+		revalidated <- ifNoneMatch
+		return &OpenAIModelsResponse{NotModified: true}, nil
+	}
+	ctx := context.Background()
+	first, err := s.fetchCachedOpenAIModels(ctx, request, fetch, "")
+	require.NoError(t, err)
+	require.Contains(t, string(first.Body), `"ultrafast"`)
+	require.NotEqual(t, upstreamETag, first.ETag)
+	expireCodexModelsManifestCache(s, time.Second)
+
+	stale, err := s.fetchCachedOpenAIModels(ctx, request, fetch, "")
+	require.NoError(t, err)
+	require.Equal(t, first.Body, stale.Body)
+	require.Equal(t, first.ETag, stale.ETag)
+	select {
+	case validator := <-revalidated:
+		require.Equal(t, upstreamETag, validator)
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale manifest was not revalidated")
+	}
+
+	cacheKey := buildOpenAIModelsCacheKey(request)
+	require.Eventually(t, func() bool {
+		_, state := s.openAIModelsCache.get(cacheKey, time.Now())
+		return state == openAIModelsCacheFresh
+	}, 3*time.Second, 10*time.Millisecond)
+	cacheEntry, _ := s.openAIModelsCache.get(cacheKey, time.Now())
+	require.Equal(t, upstreamBody, string(cacheEntry.Body))
+	require.Equal(t, upstreamETag, cacheEntry.ETag)
+	fresh, err := s.fetchCachedOpenAIModels(ctx, request, fetch, first.ETag)
+	require.NoError(t, err)
+	require.True(t, fresh.NotModified)
+	require.EqualValues(t, 2, calls.Load())
+}
+
 func TestFetchCodexModelsManifestOAuthStaleServesOldValueAndRefreshesInBackground(t *testing.T) {
 	calls := &atomic.Int32{}
 	refreshStarted := make(chan struct{})
