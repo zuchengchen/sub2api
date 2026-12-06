@@ -92,8 +92,7 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 	}
 	var changes tiboGroupChanges
 	if platform == service.PlatformOpenAI && credentialType == service.AccountTypeOAuth && status == service.StatusActive {
-		plan := normalizeAccountPlanType(planType)
-		changes, err = reconcileTiboAccountGroups(ctx, client, id, sample.Verdict == "healthy", plan == "promax" || plan == "pro500")
+		changes, err = reconcileTiboAccountGroups(ctx, client, id, sample.Verdict == "healthy", service.IsOpenAIPro500PlanType(planType))
 		if err != nil {
 			return err
 		}

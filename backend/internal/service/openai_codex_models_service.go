@@ -1709,9 +1709,9 @@ func (c *openAIModelsCache) set(key string, manifest *OpenAIModelsResponse, now 
 // FetchCodexModelsManifest fetches the live Codex models manifest from either
 // the ChatGPT backend for OAuth accounts or a custom upstream for API key accounts.
 //
-// After validating the stable top-level envelope, OAuth response bodies are
-// passed through verbatim. Custom API key manifests receive only the narrowly
-// scoped compatibility adjustments required by custom-provider Codex clients.
+// After validating the stable top-level envelope, the client catalog applies
+// global model retirement and the Pro 500 service tier defaults. Custom API key
+// manifests also receive compatibility adjustments for Codex clients.
 func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*OpenAIModelsResponse, error) {
 	if account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
@@ -1895,15 +1895,24 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	pro500Catalog := !request.standardModelsList && isOpenAIPro500Account(request.credentialAccount)
 	forClient := func(manifest *OpenAIModelsResponse) (*OpenAIModelsResponse, error) {
 		if manifest.NotModified {
 			return openAIModelsResponseForClient(manifest, ifNoneMatch), nil
 		}
-		// Apply global retirement to live, fresh and stale bodies before comparing
-		// the client ETag. Keep the upstream body/ETag intact for revalidation.
+		// Apply client catalog changes before comparing the client ETag. The cache
+		// retains the upstream representation and its revalidation ETag.
 		body, changed, err := filterRetiredOpenAIPublicModelsBody(manifest.Body, nil, !request.standardModelsList)
 		if err != nil {
 			return nil, err
+		}
+		if pro500Catalog {
+			var tierChanged bool
+			body, tierChanged, err = addGPT62Pro500UltrafastToCodexManifest(body)
+			if err != nil {
+				return nil, err
+			}
+			changed = changed || tierChanged
 		}
 		if changed {
 			manifest = cloneOpenAIModelsResponse(manifest)
@@ -1934,6 +1943,48 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 		}
 		return forClient(manifest)
 	}
+}
+
+func addGPT62Pro500UltrafastToCodexManifest(body []byte) ([]byte, bool, error) {
+	envelope, models, err := modelCatalogEntries(body, "models")
+	if err != nil {
+		return nil, false, err
+	}
+	changed := false
+	for i, raw := range models {
+		var model map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &model); err != nil {
+			continue
+		}
+		var slug string
+		if err := json.Unmarshal(model["slug"], &slug); err != nil {
+			continue
+		}
+		modelID := openai.GPT62ModelID(slug)
+		if modelID == "" {
+			continue
+		}
+		current := model["service_tiers"]
+		tiers := withGPT62Pro500UltrafastTier(modelID, current)
+		if bytes.Equal(tiers, current) {
+			continue
+		}
+		model["service_tiers"] = tiers
+		models[i], err = json.Marshal(model)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = true
+	}
+	if !changed {
+		return body, false, nil
+	}
+	envelope["models"], err = json.Marshal(models)
+	if err != nil {
+		return nil, false, err
+	}
+	updated, err := json.Marshal(envelope)
+	return updated, true, err
 }
 
 func (s *OpenAIGatewayService) refreshCachedOpenAIModels(cacheKey string, request openAIModelsRequest, fetch func(ctx context.Context, ifNoneMatch string) (*OpenAIModelsResponse, error)) <-chan singleflight.Result {

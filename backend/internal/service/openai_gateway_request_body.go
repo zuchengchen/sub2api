@@ -2458,8 +2458,11 @@ func openAIGroupForcedServiceTier(ctx context.Context, account *Account, model s
 	}
 	if group.ForceOpenAIUltrafast && openAIModelSupportsUltrafast(model) {
 		if base := openai.GPT62ModelID(model); base != "" && account.IsOpenAIOAuthLike() {
+			if isOpenAIPro500Account(account) {
+				return OpenAIFastTierUltrafast
+			}
 			metadata, ok := account.GetUpstreamModelMetadata(base)
-			if ok && gjson.GetBytes(metadata.CodexToolCapabilities["service_tiers"], `#(id=="ultrafast")`).Exists() {
+			if ok && hasReportedGPT62Ultrafast(metadata.CodexToolCapabilities["service_tiers"]) {
 				return OpenAIFastTierUltrafast
 			}
 		} else {

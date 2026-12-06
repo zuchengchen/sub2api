@@ -305,6 +305,67 @@ func TestCodexToolCapabilitiesNeverAdvertiseNullServiceTiers(t *testing.T) {
 	require.JSONEq(t, `[]`, string(merged.CodexToolCapabilities["service_tiers"]))
 }
 
+func TestConfiguredCodexManifestKeepsSharedGPT62Ultrafast(t *testing.T) {
+	const firstPriority = `{"id":"priority","name":"Provider Fast"}`
+	const firstUltrafast = `{"id":"ultrafast","name":"Provider Ultra Fast","provider_details":{"version":2}}`
+	const firstTiers = "[" + firstPriority + "," + firstUltrafast + "]"
+	const secondTiers = `[{"id":"ultrafast","description":"Lowest latency"},{"id":"priority","name":"Fast"}]`
+	newAccount := func(id int64, publicModel, upstreamModel, tiers string) Account {
+		account := Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{
+			"base_url":      "https://relay.example/v1",
+			"model_mapping": map[string]any{publicModel: upstreamModel},
+		}}
+		if tiers != "" {
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				upstreamModel: {CodexToolCapabilities: map[string]json.RawMessage{"service_tiers": json.RawMessage(tiers)}},
+			}})
+		}
+		return account
+	}
+	for _, tc := range []struct {
+		name, publicModel, upstreamModel, otherTiers, want string
+	}{
+		{"shared Astra tiers with different descriptors", "gpt-6.2-astra", "gpt-6.2-astra", secondTiers, firstTiers},
+		{"shared Sol tiers through a configured alias", "my-sol", "gpt-6.2-sol", secondTiers, firstTiers},
+		{"identical tiers keep all entries", "gpt-6.2-astra", "gpt-6.2-astra", firstTiers, firstTiers},
+		{"explicit peer Fast tier", "gpt-6.2-astra", "gpt-6.2-astra", `[{"id":"priority"}]`, "[" + firstPriority + "]"},
+		{"implicit peer Fast tier", "gpt-6.2-astra", "gpt-6.2-astra", "", "[" + firstPriority + "]"},
+		{"explicitly empty peer tiers", "gpt-6.2-astra", "gpt-6.2-astra", `[]`, `[]`},
+		{"peer only declares Ultrafast", "gpt-6.2-astra", "gpt-6.2-astra", `[{"id":"ultrafast"}]`, "[" + firstUltrafast + "]"},
+		{"other upstream model preserves existing behavior", "gpt-6.2-astra", "gpt-6-astra", secondTiers, `[]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accounts := []Account{
+				newAccount(1, tc.publicModel, tc.upstreamModel, firstTiers),
+				newAccount(2, tc.publicModel, tc.upstreamModel, tc.otherTiers),
+			}
+			body, err := buildCodexModelsManifestForAccounts(PlatformOpenAI, []string{tc.publicModel}, accounts, nil, nil, true)
+			require.NoError(t, err)
+			models := decodeCodexManifestModels(t, body)
+			require.Len(t, models, 1)
+			tiers, err := json.Marshal(models[0]["service_tiers"])
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, string(tiers))
+		})
+	}
+}
+
+func TestConfiguredCodexManifestKeepsFastForMixedGPT62Plans(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	pro500 := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "promax"}}
+	pro200 := Account{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "pro200"}}
+	for _, accounts := range [][]Account{{pro500, pro200}, {pro200, pro500}} {
+		body, err := buildCodexModelsManifestForAccounts(PlatformOpenAI, []string{model}, accounts, nil, nil, true)
+		require.NoError(t, err)
+		models := decodeCodexManifestModels(t, body)
+		require.Len(t, models, 1)
+		tiers, ok := models[0]["service_tiers"].([]any)
+		require.True(t, ok)
+		require.Len(t, tiers, 1)
+		require.Equal(t, OpenAIFastTierPriority, tiers[0].(map[string]any)["id"])
+	}
+}
+
 func TestAstraCodexToolCapabilitiesPreserveLiveNullAndFalse(t *testing.T) {
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{"base_url": "https://api.openai.com/v1"}}
