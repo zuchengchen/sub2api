@@ -10,6 +10,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT62OfflineCodexCatalogAndAccountTiers(t *testing.T) {
@@ -65,8 +66,10 @@ func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 		{"pro", "gpt-6.2-sol", fastOnly, false},
 		{"pro", "gpt-6.2-astra", fastOnly, false},
 		{"chatgpt_pro", "gpt-6.2-sol", "", false},
-		{"promax", "gpt-6.2-astra", fastOnly, false},
-		{"promax", "gpt-6.2-sol", "", false},
+		{"promax", "gpt-6.2-astra", fastOnly, true},
+		{"promax", "gpt-6.2-sol", "", true},
+		{" Pro-500 ", "gpt-6.2-astra", "", true},
+		{"PRO_500", "gpt-6.2-sol", both, true},
 		{"prolite", "gpt-6.2-sol", fastOnly, false},
 		{"enterprise", "gpt-6.2-astra", both, true},
 		{"edu", "gpt-6.2-sol", fastOnly, false},
@@ -107,4 +110,52 @@ func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGPT62Pro500ImportedAccountUsesTierDefaults(t *testing.T) {
+	account, err := buildAccountForCreate(&CreateAccountInput{
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "Pro 500"},
+	}, nil)
+	require.NoError(t, err)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+
+	group := &Group{ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, ForceOpenAIUltrafast: true}
+	ctx := context.WithValue(context.Background(), ctxkey.Group, group)
+	svc := &OpenAIGatewayService{}
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+		tiers := accountCodexToolCapabilities(account, model)["service_tiers"]
+		require.Equal(t, OpenAIFastTierPriority, gjson.GetBytes(tiers, "0.id").String())
+		require.Equal(t, OpenAIFastTierUltrafast, gjson.GetBytes(tiers, "1.id").String())
+		body, err := svc.applyOpenAIFastPolicyToBody(ctx, account, model+"-high", []byte(`{"service_tier":"priority"}`))
+		require.NoError(t, err)
+		require.Equal(t, OpenAIFastTierUltrafast, gjson.GetBytes(body, "service_tier").String())
+	}
+	require.NotContains(t, string(accountCodexToolCapabilities(account, "gpt-5.4")["service_tiers"]), OpenAIFastTierUltrafast)
+}
+
+func TestGPT62Pro500BackfilledTierFollowsCurrentPlan(t *testing.T) {
+	const model = "gpt-6.2-astra"
+	const stored = `[{"id":"priority","provider":{"label":"Fast"}},{"id":"ultrafast","_sub2api_pro500_default":true}]`
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "promax"}}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		model: {ID: model, CodexToolCapabilities: map[string]json.RawMessage{"service_tiers": json.RawMessage(stored)}},
+	}})
+	ctx := context.WithValue(context.Background(), ctxkey.Group, &Group{
+		ID: 1, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true, ForceOpenAIUltrafast: true,
+	})
+
+	tiers := accountCodexToolCapabilities(account, model)["service_tiers"]
+	require.NotContains(t, string(tiers), pro500BackfillTierMarker)
+	require.Equal(t, "Fast", gjson.GetBytes(tiers, "0.provider.label").String())
+	require.Equal(t, OpenAIFastTierUltrafast, gjson.GetBytes(tiers, "1.id").String())
+	require.Equal(t, OpenAIFastTierUltrafast, openAIGroupForcedServiceTier(ctx, account, model))
+
+	account.Credentials["plan_type"] = "pro200"
+	require.JSONEq(t, `[{"id":"priority","provider":{"label":"Fast"}}]`, string(accountCodexToolCapabilities(account, model)["service_tiers"]))
+	require.Empty(t, openAIGroupForcedServiceTier(ctx, account, model))
+	metadata, ok := account.GetUpstreamModelMetadata(model)
+	require.True(t, ok)
+	require.JSONEq(t, stored, string(metadata.CodexToolCapabilities["service_tiers"]))
 }
