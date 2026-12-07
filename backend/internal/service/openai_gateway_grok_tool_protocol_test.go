@@ -65,6 +65,35 @@ func TestPatchGrokResponsesBodyWithClientToolsLowersCodexProtocol(t *testing.T) 
 	require.False(t, gjson.GetBytes(patched, "input.4.namespace").Exists())
 }
 
+func TestPatchGrokResponsesBodyPreservesHostedSearchWithSameNameAsClientTool(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct{ name, hostedID string }{
+		{"x_keyword_search", "xs_123"},
+		{"attachment_search", "as_123"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hosted := fmt.Sprintf(`{"type":"custom_tool_call","id":"ctc_hosted","call_id":%q,"name":%q,"input":"{}","status":"completed"}`, tc.hostedID, tc.name)
+			body := []byte(fmt.Sprintf(`{
+				"tools":[{"type":"custom","name":%q}],
+				"input":[%s,
+					{"type":"custom_tool_call","id":"ctc_local","call_id":"call_local","name":%q,"input":"local query"},
+					{"type":"custom_tool_call_output","call_id":"call_local","output":"local result"}]
+			}`, tc.name, hosted, tc.name))
+
+			patched, mapping, err := patchGrokResponsesBodyWithClientTools(body, "grok-4.6")
+			require.NoError(t, err)
+			require.True(t, mapping.CustomTools[tc.name])
+			require.JSONEq(t, hosted, gjson.GetBytes(patched, "input.0").Raw)
+			require.Equal(t, "function_call", gjson.GetBytes(patched, "input.1.type").String())
+			require.Equal(t, "call_local", gjson.GetBytes(patched, "input.1.call_id").String())
+			require.JSONEq(t, `{"input":"local query"}`, gjson.GetBytes(patched, "input.1.arguments").String())
+			require.Equal(t, "function_call_output", gjson.GetBytes(patched, "input.2.type").String())
+			require.Equal(t, "call_local", gjson.GetBytes(patched, "input.2.call_id").String())
+		})
+	}
+}
+
 func TestPatchGrokResponsesBodyWithClientToolsLowersDiscoveredToolsOutput(t *testing.T) {
 	t.Parallel()
 

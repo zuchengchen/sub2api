@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -32,12 +31,12 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 	}
 
 	var items []any
-	decoder := json.NewDecoder(bytes.NewReader([]byte(input.Raw)))
+	decoder := json.NewDecoder(strings.NewReader(input.Raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&items); err != nil {
 		return nil, fmt.Errorf("parse Grok Responses model input: %w", err)
 	}
-	callIDs, outputIDs := pairGrokReplayCallIDs(items)
+	ids := pairGrokReplayCallIDs(parseRawJSONView(body), input.Array())
 	filtered := make([]any, 0, len(items))
 	pendingOutputImages := make([]grokToolOutputImage, 0)
 	for index, rawItem := range items {
@@ -54,7 +53,7 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 		itemType := strings.ToLower(strings.TrimSpace(grokStringValue(item["type"])))
 		role := strings.ToLower(strings.TrimSpace(grokStringValue(item["role"])))
 		if role == "tool" || role == "function" || isGrokReplayOutputType(itemType) {
-			callID := outputIDs[index]
+			callID := ids.outputs[index]
 			rawOutput := firstNonNilGrokJSONValue(item["output"], item["content"], item["results"])
 			output, nestedImages := normalizeGrokToolOutput(rawOutput, callID)
 			filtered = append(filtered, map[string]any{
@@ -69,6 +68,10 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 		filtered = appendGrokToolOutputImageMessage(filtered, pendingOutputImages)
 		pendingOutputImages = pendingOutputImages[:0]
 
+		if isGrokHostedSearchCall(itemType, grokStringValue(item["call_id"])) {
+			filtered = append(filtered, item)
+			continue
+		}
 		switch itemType {
 		case "agent_message":
 			content, err := json.Marshal(item["content"])
@@ -149,7 +152,7 @@ func sanitizeGrokResponsesModelInput(body []byte) ([]byte, error) {
 			if name == "" {
 				name = "unknown_tool"
 			}
-			item["call_id"] = callIDs[index]
+			item["call_id"] = ids.calls[index]
 			item["name"] = name
 			item["arguments"] = grokModelInputString(arguments, "{}")
 			for _, field := range []string{"id", "status", "tool_call_id", "function", "input", "query", "execution"} {
@@ -346,57 +349,131 @@ func appendGrokToolOutputImageMessage(items []any, images []grokToolOutputImage)
 	})
 }
 
-func pairGrokReplayCallIDs(items []any) (map[int]string, map[int]string) {
-	callIDs := make(map[int]string)
-	outputIDs := make(map[int]string)
-	aliases := make(map[string]string)
-	conflictingAliases := make(map[string]struct{})
+// Hosted search actions are xAI history. Multiple actions can share a search
+// ID and none of them supplies a call for a client tool result.
+func isGrokHostedSearchCall(kind, callID string) bool {
+	return kind == "web_search_call" || kind == "x_search_call" || apicompat.IsServerSideSearchCall(kind, callID)
+}
+
+// ValidateGrokResponsesContinuationInput checks the same explicit call IDs
+// that the Grok adapter will forward. Keep the original types, names and
+// order for validation, even when the adapter later lowers tools to functions.
+func ValidateGrokResponsesContinuationInput(body []byte) error {
+	wire := responsesContinuationInputIDs{skipItem: isGrokHostedSearchCall}
+	proof := analyzeResponsesContinuationReplayProof(body, false, wire)
+	contextErr := validateOpenAIContinuationInputProof(proof)
+	if contextErr == nil {
+		return nil
+	}
+	root := parseRawJSONView(body)
+	input := root.Get("input")
+	if !input.IsArray() {
+		return contextErr
+	}
+	items := input.Array()
+	ids := pairGrokReplayCallIDs(root, items)
+	wire.callIDs = make(map[int]string)
+	wire.aliasedItemIDs = make(map[int]bool)
+	for index, resolved := range ids.calls {
+		if items[index].Get("type").Str == "function_call" && items[index].Get("call_id").Str != resolved {
+			wire.callIDs[index] = resolved
+		}
+	}
+	for outputIndex, callIndex := range ids.matchedCalls {
+		call, output := items[callIndex], items[outputIndex]
+		if !grokCompletedFunctionPair(call, output) {
+			continue
+		}
+		id := ids.calls[callIndex]
+		if output.Get("call_id").Str != id {
+			wire.callIDs[outputIndex] = id
+		}
+		if alias := output.Get("id").Str; alias != "" && alias == call.Get("id").Str {
+			// Some Grok histories repeat the call's item ID on its result.
+			wire.aliasedItemIDs[outputIndex] = true
+		}
+	}
+	if len(wire.callIDs) == 0 && len(wire.aliasedItemIDs) == 0 {
+		return contextErr
+	}
+	return validateOpenAIContinuationInputProof(analyzeResponsesContinuationReplayProof(body, false, wire))
+}
+
+type grokReplayCallIDs struct {
+	calls, outputs map[int]string
+	// Only unique, explicit references to a preceding call count for local
+	// validation. The xAI adapter also supports positional legacy inputs.
+	matchedCalls map[int]int
+}
+
+func pairGrokReplayCallIDs(root gjson.Result, items []gjson.Result) grokReplayCallIDs {
+	ids := grokReplayCallIDs{calls: make(map[int]string), outputs: make(map[int]string), matchedCalls: make(map[int]int)}
+	type callAlias struct {
+		canonical string
+		index     int
+	}
+	aliases := make(map[string]callAlias)
 	pendingCalls := make([]string, 0)
 	nextID := 0
+	var reserved map[string]bool
 	synthetic := func() string {
-		nextID++
-		return fmt.Sprintf("grok_replay_call_%d", nextID)
+		if reserved == nil {
+			reserved = make(map[string]bool)
+			for _, item := range items {
+				for _, field := range []string{"call_id", "tool_call_id", "id"} {
+					reserved[strings.TrimSpace(item.Get(field).Str)] = true
+				}
+			}
+		}
+		for {
+			nextID++
+			id := fmt.Sprintf("grok_replay_call_%d", nextID)
+			if !reserved[id] {
+				return id
+			}
+		}
 	}
-	registerAlias := func(alias, canonical string) {
+	registerAlias := func(alias, canonical string, index int) {
 		alias = strings.TrimSpace(alias)
 		if alias == "" {
 			return
 		}
-		if _, conflict := conflictingAliases[alias]; conflict {
+		if existing, exists := aliases[alias]; exists && existing.index != index {
+			existing.index = -1
+			if existing.canonical != canonical || alias != canonical {
+				existing.canonical = ""
+			}
+			aliases[alias] = existing
 			return
 		}
-		if existing, exists := aliases[alias]; exists && existing != canonical {
-			delete(aliases, alias)
-			conflictingAliases[alias] = struct{}{}
-			return
-		}
-		aliases[alias] = canonical
+		aliases[alias] = callAlias{canonical: canonical, index: index}
 	}
 
-	for index, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok {
+	stateless := root.Get("previous_response_id").Type == gjson.Null && root.Get("conversation").Type == gjson.Null
+	for index, item := range items {
+		itemType := strings.ToLower(strings.TrimSpace(item.Get("type").Str))
+		if itemType == "item_reference" || (itemType == "" && item.Get("role").Type != gjson.String && item.Get("id").Exists()) {
+			stateless = false
+		}
+		if !isGrokReplayCallType(itemType) || isGrokHostedSearchCall(itemType, item.Get("call_id").Str) {
 			continue
 		}
-		itemType := strings.ToLower(strings.TrimSpace(grokStringValue(item["type"])))
-		if !isGrokReplayCallType(itemType) {
-			continue
-		}
-		callID := firstNonEmptyGrokString(item["call_id"], item["tool_call_id"])
+		callID := firstNonEmpty(item.Get("call_id").Str, item.Get("tool_call_id").Str)
 		if callID == "" {
 			callID = synthetic()
 		}
-		callIDs[index] = callID
+		ids.calls[index] = callID
 		pendingCalls = append(pendingCalls, callID)
-		registerAlias(callID, callID)
-		registerAlias(grokStringValue(item["call_id"]), callID)
-		registerAlias(grokStringValue(item["tool_call_id"]), callID)
-		registerAlias(grokStringValue(item["id"]), callID)
+		registerAlias(callID, callID, index)
+		registerAlias(item.Get("tool_call_id").Str, callID, index)
+		registerAlias(item.Get("id").Str, callID, index)
 	}
 
 	consumedCalls := make(map[string]struct{})
 	consumeNextCall := func() string {
-		for _, callID := range pendingCalls {
+		for len(pendingCalls) > 0 {
+			callID := pendingCalls[0]
+			pendingCalls = pendingCalls[1:]
 			if _, consumed := consumedCalls[callID]; consumed {
 				continue
 			}
@@ -405,34 +482,79 @@ func pairGrokReplayCallIDs(items []any) (map[int]string, map[int]string) {
 		}
 		return synthetic()
 	}
-	for index, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok {
+	type callState struct {
+		index       int
+		resultIndex int
+		ambiguous   bool
+	}
+	preceding := make(map[string]callState)
+	for index, item := range items {
+		itemType := strings.ToLower(strings.TrimSpace(item.Get("type").Str))
+		role := strings.ToLower(strings.TrimSpace(item.Get("role").Str))
+		if originalID, isCall := ids.calls[index]; isCall {
+			current := callState{index: index, resultIndex: -1}
+			if previous, seen := preceding[originalID]; seen && stateless {
+				// Grok CLI replays entire turns and xAI call IDs can be reused.
+				// Only a settled function call frees its ID for the next call.
+				// Overlapping calls retain the collision for validation.
+				if !previous.ambiguous && previous.resultIndex >= 0 && itemType == "function_call" &&
+					openAIContinuationProofCallComplete(item, itemType) &&
+					grokCompletedFunctionPair(items[previous.index], items[previous.resultIndex]) {
+					ids.calls[index] = synthetic()
+				} else {
+					current.ambiguous = true
+					ids.calls[index] = ids.calls[previous.index]
+				}
+			}
+			preceding[originalID] = current
 			continue
 		}
-		itemType := strings.ToLower(strings.TrimSpace(grokStringValue(item["type"])))
-		role := strings.ToLower(strings.TrimSpace(grokStringValue(item["role"])))
 		if role != "tool" && role != "function" && !isGrokReplayOutputType(itemType) {
 			continue
 		}
-		alias := firstNonEmptyGrokString(item["call_id"], item["tool_call_id"], item["id"])
-		_, conflict := conflictingAliases[alias]
-		if canonical := aliases[alias]; canonical != "" && !conflict {
-			outputIDs[index] = canonical
+		explicitID := firstNonEmpty(item.Get("call_id").Str, item.Get("tool_call_id").Str)
+		alias := firstNonEmpty(explicitID, item.Get("id").Str)
+		ref, registered := aliases[alias]
+		if canonical := ref.canonical; canonical != "" {
+			ids.outputs[index] = canonical
+			current, found := preceding[canonical]
+			owner := ref.index
+			if owner < 0 && found {
+				owner = current.index
+			}
+			if owner >= 0 {
+				// A future call's item alias must never attach this result to
+				// an earlier call that happens to share its canonical ID.
+				ids.outputs[index] = ids.calls[owner]
+			}
+			if owner >= 0 && owner < index {
+				ids.matchedCalls[index] = owner
+				if found && owner == current.index {
+					current.ambiguous = current.ambiguous || current.resultIndex >= 0
+					current.resultIndex = index
+					preceding[canonical] = current
+				}
+			}
 			consumedCalls[canonical] = struct{}{}
-		} else if firstNonEmptyGrokString(item["call_id"], item["tool_call_id"]) != "" {
+		} else if explicitID != "" {
 			// Explicit call identifiers remain authoritative even when an invalid
 			// transcript reuses the same identifier for more than one call.
-			outputIDs[index] = alias
-		} else if conflict {
+			ids.outputs[index] = alias
+		} else if registered {
 			// An item ID shared by multiple calls cannot safely identify either
 			// one. Keep it out of the call_id namespace and leave the output orphaned.
-			outputIDs[index] = synthetic()
+			ids.outputs[index] = synthetic()
 		} else {
-			outputIDs[index] = consumeNextCall()
+			ids.outputs[index] = consumeNextCall()
 		}
 	}
-	return callIDs, outputIDs
+	return ids
+}
+
+func grokCompletedFunctionPair(call, result gjson.Result) bool {
+	return call.Get("type").Str == "function_call" && result.Get("type").Str == "function_call_output" &&
+		openAIContinuationProofCallComplete(call, "function_call") && openAIContinuationProofOutput(result, "function_call_output") &&
+		openAIContinuationProofMatchesToolIdentity(result, call.Get("name").Str, call.Get("namespace").Str)
 }
 
 func isGrokReplayCallType(itemType string) bool {
@@ -451,15 +573,6 @@ func isGrokReplayOutputType(itemType string) bool {
 	default:
 		return false
 	}
-}
-
-func firstNonEmptyGrokString(values ...any) string {
-	for _, value := range values {
-		if text := strings.TrimSpace(grokStringValue(value)); text != "" {
-			return text
-		}
-	}
-	return ""
 }
 
 func firstNonNilGrokJSONValue(values ...any) any {

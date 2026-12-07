@@ -431,6 +431,26 @@ func TestAdaptResponsesClientTools_RejectsAmbiguousNames(t *testing.T) {
 	}
 }
 
+func TestAdaptResponsesClientToolsWithInheritedMapping_ScopeOfServerSideSearchIDs(t *testing.T) {
+	for _, tc := range []struct {
+		platform string
+		xai      bool
+		wantType string
+	}{
+		{"Grok", true, "custom_tool_call"},
+		{"OpenAI", false, "function_call"},
+	} {
+		t.Run(tc.platform, func(t *testing.T) {
+			call := map[string]any{"type": "custom_tool_call", "call_id": "xs_123", "name": "search", "input": "query"}
+			inherited := ResponsesClientToolMapping{CustomTools: map[string]bool{"search": true}}
+			_, changed, err := AdaptResponsesClientToolsForUpstream(map[string]any{"input": []any{call}}, inherited, tc.xai)
+			require.NoError(t, err)
+			require.Equal(t, !tc.xai, changed)
+			require.Equal(t, tc.wantType, call["type"])
+		})
+	}
+}
+
 func TestAdaptResponsesClientToolsWithInheritedMapping_LowersFollowupHistoryWithoutTools(t *testing.T) {
 	req := map[string]any{
 		"input": []any{
