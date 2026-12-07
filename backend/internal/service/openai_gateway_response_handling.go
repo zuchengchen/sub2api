@@ -460,7 +460,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			completeGuardedEvent(true)
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && bareErrorAccountSideEffectsPending {
-			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
+			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, bareErrorPayload, failedMessage, resp, resp.Header, mappedModel)
 			bareErrorAccountSideEffectsPending = false
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && !clientDisconnected {
@@ -702,12 +702,12 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					}
 				}
 				if (outputStarted || !replayGuard.CanReplay(c)) && !cyberHit {
-					if codexFailureTerminal && eventType == "error" {
+					if codexFailureTerminal && eventType == "error" && !openAIReportsFreePlan(http.StatusTooManyRequests, dataBytes) {
 						// OpenAI commonly follows a bare error with response.failed.
 						// Defer account health updates so the pair is applied once.
 						bareErrorAccountSideEffectsPending = true
 					} else {
-						s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
+						s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, dataBytes, failedMessage, resp, resp.Header, mappedModel)
 						bareErrorAccountSideEffectsPending = false
 					}
 					if eventType == "response.failed" {
@@ -729,7 +729,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					}
 					if shouldFailover && replayGuard.CanReplay(c) {
 						sawFailedEvent = true
-						streamEarlyErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
+						streamEarlyErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp)
 						return
 					}
 					if !cyberHit && !sawBareError {
@@ -1182,7 +1182,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					// Share the first-output budget with the other early stream failures.
 					failoverErr := s.newOpenAIStreamFailoverErrorWithModel(
 						c, account, false, upstreamRequestID, nil,
-						"OpenAI upstream stream idle timeout before model output", mappedModel, resp.Header,
+						"OpenAI upstream stream idle timeout before model output", mappedModel, resp,
 					)
 					failoverErr.SafeToFailoverAfterWrite = true
 					return resultWithUsage(), failoverErr

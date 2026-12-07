@@ -170,6 +170,100 @@ func TestAdminService_BulkUpdateAccounts_AllSuccessIDs(t *testing.T) {
 	require.Len(t, result.Results, 3)
 }
 
+func TestAdminService_BulkUpdateAccounts_ReportsFreeAccountsStillDisabled(t *testing.T) {
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: AccountStatusInactive, Credentials: map[string]any{"plan_type": " Free "}},
+			{ID: 2, Platform: PlatformOpenAI, Type: AccountTypeSetupToken, Status: AccountStatusInactive, Credentials: map[string]any{"plan_type": "free"}},
+			{ID: 3, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"plan_type": "plus"}},
+			{ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: AccountStatusInactive, Schedulable: true, Credentials: map[string]any{"plan_type": "free_workspace"}},
+			{ID: 5, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: AccountStatusInactive, Credentials: map[string]any{"plan_type": "free"}},
+			{ID: 6, Platform: PlatformGrok, Type: AccountTypeOAuth, Status: AccountStatusInactive, Credentials: map[string]any{"plan_type": "free"}},
+		},
+	}
+	svc := &adminServiceImpl{
+		accountRepo: repo,
+		groupRepo:   &groupRepoStubForAdmin{getByID: &Group{ID: 10}},
+	}
+	ids := []int64{1, 2, 3, 4, 5, 6}
+	groupIDs := []int64{10}
+	schedulable := true
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs:            ids,
+		Name:                  "Updated name",
+		GroupIDs:              &groupIDs,
+		Schedulable:           &schedulable,
+		SkipMixedChannelCheck: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 4, 5, 6}, result.SuccessIDs)
+	require.Equal(t, []int64{1, 2}, result.FailedIDs)
+	require.Equal(t, 4, result.Success)
+	require.Equal(t, 2, result.Failed)
+	require.False(t, result.Results[0].Success)
+	require.Equal(t, "OpenAI account remains disabled", result.Results[0].Error)
+	require.False(t, result.Results[1].Success)
+	require.Equal(t, "OpenAI account remains disabled", result.Results[1].Error)
+	require.Equal(t, ids, repo.getByIDsIDs)
+	require.Equal(t, ids, repo.bindGroupsCalls)
+	require.Equal(t, "Updated name", *repo.lastBulkUpdate.Name)
+}
+
+func TestAdminService_BulkUpdateAccounts_ReportsBlockedOpenAIActivation(t *testing.T) {
+	schedulable := true
+	for _, tt := range []struct {
+		name  string
+		plan  string
+		input BulkUpdateAccountsInput
+	}{
+		{name: "status only while Free", plan: "free", input: BulkUpdateAccountsInput{Status: StatusActive}},
+		{
+			name: "schedule in the same edit as a paid upgrade",
+			plan: "plus",
+			input: BulkUpdateAccountsInput{
+				Schedulable: &schedulable,
+				Credentials: map[string]any{"plan_type": "plus"},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := &accountRepoStubForBulkUpdate{getByIDsAccounts: []*Account{{
+				ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: AccountStatusInactive,
+				Credentials: map[string]any{"plan_type": tt.plan},
+			}}}
+			svc := &adminServiceImpl{accountRepo: repo}
+			tt.input.AccountIDs = []int64{1}
+			result, err := svc.BulkUpdateAccounts(context.Background(), &tt.input)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1}, result.FailedIDs)
+			require.Empty(t, result.SuccessIDs)
+			require.Equal(t, []BulkUpdateAccountResult{{AccountID: 1, Error: "OpenAI account remains disabled"}}, result.Results)
+		})
+	}
+}
+
+func TestAdminService_BulkUpdateAccounts_PreservesGroupEditsWhenSchedulingReadFails(t *testing.T) {
+	readErr := errors.New("account read failed")
+	repo := &accountRepoStubForBulkUpdate{getByIDsErr: readErr}
+	svc := &adminServiceImpl{
+		accountRepo: repo,
+		groupRepo:   &groupRepoStubForAdmin{getByID: &Group{ID: 10}},
+	}
+	ids := []int64{1, 2}
+	groupIDs := []int64{10}
+	schedulable := true
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs:            ids,
+		GroupIDs:              &groupIDs,
+		Schedulable:           &schedulable,
+		SkipMixedChannelCheck: true,
+	})
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, result)
+	require.Equal(t, ids, repo.bulkUpdateIDs)
+	require.Equal(t, ids, repo.bindGroupsCalls)
+}
+
 func TestAdminService_BulkUpdateAccounts_RejectsRateChangeForSyncedAccounts(t *testing.T) {
 	repo := &accountRepoStubForBulkUpdate{
 		getByIDsAccounts: []*Account{

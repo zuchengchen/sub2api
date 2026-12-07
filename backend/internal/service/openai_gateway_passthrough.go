@@ -2066,6 +2066,18 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	headers http.Header,
 	canonicalModel ...string,
 ) (int, bool) {
+	return s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payload, message, nil, headers, canonicalModel...)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForResponse(
+	c *gin.Context,
+	account *Account,
+	payload []byte,
+	message string,
+	response *http.Response,
+	headers http.Header,
+	canonicalModel ...string,
+) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
 	if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI) {
 		return statusCode, false
@@ -2087,6 +2099,13 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 		}
 		accountHeaders := headers
 		if statusCode == http.StatusTooManyRequests {
+			if response != nil && account.IsOpenAIOAuthLike() && openAIReportsFreePlan(statusCode, payload) {
+				// A semantic failure in the stream belongs to the bearer sent for this response.
+				if attempt, tracked := openAIInferenceHTTPAttempt(response); tracked {
+					s.recordOpenAIFreePlan(ctx, attempt.account)
+				}
+				return statusCode, true
+			}
 			// 流式 429 不能继承外层 HTTP 200 的全局 quota 快照。
 			accountHeaders = openAIWSSemantic429Headers(account, model, headers)
 		}
@@ -2180,9 +2199,9 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 	upstreamRequestID string,
 	payload []byte,
 	message string,
-	responseHeaders ...http.Header,
+	responses ...*http.Response,
 ) *UpstreamFailoverError {
-	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, "", responseHeaders...)
+	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, "", responses...)
 }
 
 func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
@@ -2193,9 +2212,9 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModel(
 	payload []byte,
 	message string,
 	canonicalModel string,
-	responseHeaders ...http.Header,
+	responses ...*http.Response,
 ) *UpstreamFailoverError {
-	return s.newOpenAIStreamFailoverErrorWithModelAndReplayBoundary(c, account, passthrough, upstreamRequestID, payload, message, canonicalModel, nil, responseHeaders...)
+	return s.newOpenAIStreamFailoverErrorWithModelAndReplayBoundary(c, account, passthrough, upstreamRequestID, payload, message, canonicalModel, nil, responses...)
 }
 
 func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelAndReplayBoundary(
@@ -2207,17 +2226,19 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelAndReplayBou
 	message string,
 	canonicalModel string,
 	replayBoundary []OpsReplayBoundary,
-	responseHeaders ...http.Header,
+	responses ...*http.Response,
 ) *UpstreamFailoverError {
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
 		message = "OpenAI stream disconnected before completion"
 	}
+	var response *http.Response
 	var headers http.Header
-	if len(responseHeaders) > 0 && responseHeaders[0] != nil {
-		headers = responseHeaders[0].Clone()
+	if len(responses) != 0 && responses[0] != nil {
+		response = responses[0]
+		headers = response.Header.Clone()
 	}
-	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payload, message, headers, canonicalModel)
+	statusCode, shouldDisable := s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payload, message, response, headers, canonicalModel)
 	// 流内 failed 事件承载于 HTTP 200；使用事件的语义状态更新账号健康，
 	// 再由 failover 引擎按 StatusCode/RetryableOnSameAccount 决定恢复策略。
 	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, message, replayBoundary...)
@@ -2303,13 +2324,11 @@ func (s *OpenAIGatewayService) nonStreamingTerminalFailureFailover(
 	if !shouldFailover {
 		return nil
 	}
-	var headers http.Header
 	upstreamRequestID := ""
 	if resp != nil {
-		headers = resp.Header
 		upstreamRequestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 	}
-	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), headers)
+	return s.newOpenAIStreamFailoverErrorWithModel(c, account, passthrough, upstreamRequestID, payload, message, firstNonEmpty(canonicalModel...), resp)
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
@@ -2453,7 +2472,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			return
 		}
 		if bareErrorAccountSideEffectsPending {
-			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, bareErrorPayload, failedMessage, resp.Header, mappedModel)
+			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, bareErrorPayload, failedMessage, resp, resp.Header, mappedModel)
 			bareErrorAccountSideEffectsPending = false
 		}
 		if clientDisconnected || !writePendingLines() {
@@ -2614,12 +2633,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					}
 				}
 				if (outputStarted || !replayGuard.CanReplay(c)) && !cyberHit {
-					if codexFailureTerminal && eventType == "error" {
+					if codexFailureTerminal && eventType == "error" && !openAIReportsFreePlan(http.StatusTooManyRequests, dataBytes) {
 						// Wait for the authoritative response.failed before mutating
 						// account health; EOF synthesis applies the pending effect.
 						bareErrorAccountSideEffectsPending = true
 					} else {
-						s.handleOpenAIStreamTerminalAccountSideEffects(c, account, dataBytes, failedMessage, resp.Header, mappedModel)
+						s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, dataBytes, failedMessage, resp, resp.Header, mappedModel)
 						bareErrorAccountSideEffectsPending = false
 					}
 					if eventType == "response.failed" {
@@ -2640,7 +2659,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					}
 					if shouldFailover && replayGuard.CanReplay(c) {
 						return resultWithUsage(),
-							s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp.Header)
+							s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp)
 					}
 					if !cyberHit && !sawBareError {
 						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage); matched {

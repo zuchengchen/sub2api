@@ -51,6 +51,32 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('shows an inactive OpenAI account even if previous cooldowns are still present', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: {
+        account: makeAccount({
+          platform: 'openai',
+          status: 'inactive',
+          schedulable: false,
+          rate_limit_reset_at: '2099-07-11T13:00:00Z',
+          overload_until: '2099-07-11T13:00:00Z',
+          temp_unschedulable_until: '2099-07-11T13:00:00Z',
+          extra: {
+            model_rate_limits: {
+              'gpt-6-luna': {
+                rate_limited_at: '2026-07-11T12:00:00Z',
+                rate_limit_reset_at: '2099-07-11T13:00:00Z'
+              }
+            }
+          }
+        })
+      },
+      global: { stubs: { Icon: true } }
+    })
+
+    expect(wrapper.text()).toBe('admin.accounts.status.inactive')
+  })
+
   it.each([
     { cooldown: { rate_limit_reset_at: '2099-07-11T13:00:00Z' }, cooldownStatus: 'rateLimited' },
     { cooldown: { overload_until: '2099-07-11T13:00:00Z' }, cooldownStatus: 'overloaded' }

@@ -135,6 +135,10 @@ func (p *OpenAITokenProvider) ensureMetrics() {
 
 // GetAccessToken returns a valid access_token.
 func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Account) (string, error) {
+	return p.getAccessToken(ctx, account, false)
+}
+
+func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Account, inference bool) (string, error) {
 	p.ensureMetrics()
 	if account == nil {
 		return "", errors.New("account is nil")
@@ -142,12 +146,18 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	if account.Platform != PlatformOpenAI || account.Type != AccountTypeOAuth {
 		return "", errors.New("not an openai oauth account")
 	}
+	if inference && openAIInferenceAccountDisabled(account) {
+		return "", errOpenAIInferenceAccountDisabled
+	}
 	if p.refreshAPI != nil {
 		if _, rejected := p.refreshAPI.openAIFailures.Load(account.ID); rejected {
 			if p.accountRepo == nil {
 				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
 			latest, err := p.accountRepo.GetByID(ctx, account.ID)
+			if inference && openAIInferenceAccountDisabled(latest) {
+				return "", errOpenAIInferenceAccountDisabled
+			}
 			if err != nil || latest == nil || !sameOpenAIOAuthOwner(account, latest) || !latest.IsActive() {
 				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
@@ -171,6 +181,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	// 1) Try cache first.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && openAICachedAccessTokenMatchesAccount(account, token) {
+			if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+				return "", err
+			}
 			slog.Debug("openai_token_cache_hit", "account_id", account.ID)
 			return token, nil
 		} else if err != nil {
@@ -229,6 +242,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 					return "", waitErr
 				}
 				if strings.TrimSpace(token) != "" {
+					if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+						return "", err
+					}
 					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
 					return token, nil
 				}
@@ -260,12 +276,18 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 				return "", waitErr
 			}
 			if strings.TrimSpace(token) != "" {
+				if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+					return "", err
+				}
 				slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
 				return token, nil
 			}
 		}
 	}
 
+	if inference && openAIInferenceAccountDisabled(account) {
+		return "", errOpenAIInferenceAccountDisabled
+	}
 	accessToken := account.GetCredential("access_token")
 	if strings.TrimSpace(accessToken) == "" {
 		return "", errors.New("access_token not found in credentials")
@@ -274,6 +296,9 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	// 3) Populate cache with TTL.
 	if p.tokenCache != nil {
 		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
+		if inference && openAIInferenceAccountDisabled(latestAccount) {
+			return "", errOpenAIInferenceAccountDisabled
+		}
 		if latestAccount != nil && !sameOpenAIOAuthOwner(account, latestAccount) {
 			return "", errors.New("OpenAI OAuth credential owner changed")
 		}
@@ -317,6 +342,19 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *Accou
 	}
 
 	return accessToken, nil
+}
+
+func (p *OpenAITokenProvider) checkCachedInferenceAccount(ctx context.Context, account *Account, token string, inference bool) error {
+	if !inference || token == account.GetOpenAIAccessToken() || p.accountRepo == nil {
+		return nil
+	}
+	// An already-selected account can pick up a rotated token from shared
+	// cache after a quota check or refresh disabled it.
+	current, err := p.accountRepo.GetByID(ctx, account.ID)
+	if err == nil && openAIInferenceAccountDisabled(current) {
+		return errOpenAIInferenceAccountDisabled
+	}
+	return nil
 }
 
 // disableAccountMissingRefreshToken 在请求路径上发现 OpenAI OAuth 账号

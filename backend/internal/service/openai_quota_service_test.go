@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +61,27 @@ func (r *stubQuotaAccountRepo) UpdateExtra(_ context.Context, id int64, updates 
 	}
 	r.extraUpdates[id] = updates
 	return nil
+}
+
+type quotaFreePlanRecorder struct {
+	*stubQuotaAccountRepo
+	attempts    []*Account
+	beforeApply func()
+}
+
+func (r *quotaFreePlanRecorder) ApplyOpenAIFreePlanIfUnchanged(_ context.Context, attempted *Account) (bool, error) {
+	r.attempts = append(r.attempts, attempted)
+	if r.beforeApply != nil {
+		r.beforeApply()
+	}
+	account := r.accounts[attempted.ID]
+	if !sameOpenAIAccessProbeSnapshot(attempted, account) {
+		return false, nil
+	}
+	account.Credentials = mergeMap(account.Credentials, map[string]any{"plan_type": "free"})
+	account.Status = AccountStatusInactive
+	account.Schedulable = false
+	return true, nil
 }
 
 // stubQuotaTokenCache 实现 OpenAITokenCache，返回预设静态 token。
@@ -339,6 +361,121 @@ func TestQueryUsageAgentIdentityUsesAssertionWithoutOAuthToken(t *testing.T) {
 	require.True(t, strings.HasPrefix(authorization, "AgentAssertion "))
 	require.Equal(t, "account-quota", accountHeader)
 	require.Equal(t, "true", fedrampHeader)
+}
+
+func TestRefreshQuotaSnapshotsFreePlanObservation(t *testing.T) {
+	const workspaceID = "quota-workspace"
+	for _, tt := range []struct {
+		name            string
+		plan            string
+		responseAccount string
+		legacyWorkspace bool
+		readOnly        bool
+		redirected      bool
+		agentIdentity   bool
+		replaceBefore   bool
+		proxyChanged    bool
+		replaceAtWrite  bool
+		wantAttempt     bool
+		wantInactive    bool
+	}{
+		{name: "matching Free plan", plan: " FrEe ", responseAccount: workspaceID, wantAttempt: true, wantInactive: true},
+		{name: "free workspace", plan: "free_workspace", responseAccount: workspaceID},
+		{name: "missing plan", responseAccount: workspaceID},
+		{name: "missing response account", plan: "free", wantAttempt: true, wantInactive: true},
+		{name: "missing response account with legacy workspace", plan: "free", legacyWorkspace: true},
+		{name: "different response account", plan: "free", responseAccount: "other-workspace"},
+		{name: "read-only query", plan: "free", responseAccount: workspaceID, readOnly: true},
+		{name: "redirected response", plan: "free", responseAccount: workspaceID, redirected: true},
+		{name: "agent assertion", plan: "free", responseAccount: workspaceID, agentIdentity: true},
+		{name: "token replaced before attribution", plan: "free", responseAccount: workspaceID, replaceBefore: true},
+		{name: "proxy changed before attribution", plan: "free", responseAccount: workspaceID, proxyChanged: true},
+		{name: "token replaced before write", plan: "free", responseAccount: workspaceID, replaceAtWrite: true, wantAttempt: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			account := &Account{ID: 412, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+				Credentials: map[string]any{"access_token": "usage-token", "chatgpt_account_id": workspaceID, "plan_type": "pro500"}}
+			if tt.legacyWorkspace {
+				delete(account.Credentials, "chatgpt_account_id")
+				account.Credentials["organization_id"] = workspaceID
+			}
+			if tt.agentIdentity {
+				_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+				require.NoError(t, err)
+				der, err := x509.MarshalPKCS8PrivateKey(privateKey)
+				require.NoError(t, err)
+				account.Credentials = map[string]any{
+					"auth_mode": OpenAIAuthModeAgentIdentity, "agent_runtime_id": "quota-runtime", "task_id": "quota-task",
+					"agent_private_key": base64.StdEncoding.EncodeToString(der), "chatgpt_account_id": workspaceID, "plan_type": "pro500",
+				}
+			}
+			repo := &quotaFreePlanRecorder{stubQuotaAccountRepo: &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}}
+			replaceCredential := func() {
+				account.Credentials = mergeMap(account.Credentials, map[string]any{"access_token": "replacement-token"})
+			}
+			if tt.replaceAtWrite {
+				repo.beforeApply = replaceCredential
+			}
+			tokens := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "usage-token"}}
+			var detailCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/backend-api/wham/rate-limit-reset-credits":
+					detailCalls.Add(1)
+					_, _ = w.Write([]byte(`{"available_count":0,"credits":[]}`))
+				case "/backend-api/wham/usage", "/redirected-usage":
+					if tt.redirected && r.URL.Path != "/redirected-usage" {
+						http.Redirect(w, r, "/redirected-usage", http.StatusTemporaryRedirect)
+						return
+					}
+					_ = json.NewEncoder(w).Encode(OpenAIQuotaUsage{UserID: "quota-user", AccountID: tt.responseAccount, PlanType: tt.plan})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			redirectToServer := newQuotaRedirectingFactory(srv)
+			factory := func(proxyURL string) (*req.Client, error) {
+				if tt.replaceBefore {
+					replaceCredential()
+				}
+				if tt.proxyChanged {
+					proxyID := int64(22)
+					account.ProxyID = &proxyID
+				}
+				return redirectToServer(proxyURL)
+			}
+			svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokens, nil), factory, nil)
+			ctx := context.Background()
+			if tt.readOnly {
+				usage, err := svc.QueryUsage(ctx, account.ID)
+				require.NoError(t, err)
+				require.Equal(t, "free", usage.PlanType)
+				require.Zero(t, repo.extraUpdateCalls)
+			} else {
+				require.NoError(t, svc.RefreshQuotaSnapshots(ctx, account.ID))
+			}
+			if tt.wantAttempt {
+				require.Len(t, repo.attempts, 1)
+				require.Equal(t, "usage-token", repo.attempts[0].GetOpenAIAccessToken())
+				require.Zero(t, detailCalls.Load())
+				require.Zero(t, repo.extraUpdateCalls)
+			} else {
+				require.Empty(t, repo.attempts)
+				require.EqualValues(t, 1, detailCalls.Load())
+			}
+			if tt.wantInactive {
+				require.Equal(t, AccountStatusInactive, account.Status)
+				require.Equal(t, "free", account.GetCredential("plan_type"))
+				require.False(t, account.Schedulable)
+			} else {
+				require.Equal(t, StatusActive, account.Status)
+				require.Equal(t, "pro500", account.GetCredential("plan_type"))
+				require.True(t, account.Schedulable)
+			}
+		})
+	}
 }
 
 func TestQueryUsageAgentIdentityRecoversInvalidTaskOnce(t *testing.T) {

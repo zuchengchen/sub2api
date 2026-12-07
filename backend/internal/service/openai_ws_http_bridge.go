@@ -923,7 +923,7 @@ retryHTTPBridge:
 			return partial, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)
 		}
 		if !inference401 && account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
-			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, actualModel)
+			s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, actualModel)
 		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
@@ -1029,12 +1029,19 @@ retryHTTPBridge:
 	defer putSSEScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
+	handleFailureAccountSideEffects := func(payload []byte) bool {
+		if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(http.StatusTooManyRequests, payload) {
+			_, handled := s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payload, extractOpenAISSEErrorMessage(payload), resp, resp.Header, mappedModel)
+			return handled
+		}
+		return s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, payload)
+	}
 	finalizeBareError := func() error {
 		if !bareErrorPending {
 			return nil
 		}
 		if !failureAccountSideEffectsApplied {
-			failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, bareErrorPayload)
+			failureAccountSideEffectsApplied = handleFailureAccountSideEffects(bareErrorPayload)
 		}
 		upstreamTerminalEvent = "response.failed"
 		if isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
@@ -1192,11 +1199,12 @@ retryHTTPBridge:
 				if account.Platform == PlatformGrok {
 					return nil, newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 				}
-				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), upstreamMessage, errMessage, mappedModel, resp.Header)
+				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), upstreamMessage, errMessage, mappedModel, resp)
 			}
 			if account.Platform != PlatformGrok && !failureAccountSideEffectsApplied {
-				if eventType == "response.failed" || (!officialOpenAIResponses && shouldFailover && !requestScopedCapacity) {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, mappedModel, resp.Header, upstreamMessage)
+				if eventType == "response.failed" || (!officialOpenAIResponses && shouldFailover && !requestScopedCapacity) ||
+					(account.IsOpenAIOAuthLike() && openAIReportsFreePlan(statusCode, upstreamMessage)) {
+					failureAccountSideEffectsApplied = handleFailureAccountSideEffects(upstreamMessage)
 				}
 			}
 			if wroteDownstream && requestScopedCapacity && !capacityFailoverSuppressedLogged {
@@ -1243,7 +1251,7 @@ retryHTTPBridge:
 						resp.Header.Get("x-request-id"),
 						nil,
 						"OpenAI WS HTTP bridge first-output staging limit exceeded",
-						resp.Header,
+						resp,
 					)
 				}
 				pendingClientMessages = append(pendingClientMessages, append([]byte(nil), clientMessage...))
@@ -1335,7 +1343,7 @@ retryHTTPBridge:
 		bareStatus := openAIStreamFailureStatus(bareErrorPayload, bareErrorMessage)
 		if scanner.Err() == nil && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) &&
 			openAIStreamErrorEventShouldFailover(bareErrorPayload, bareErrorMessage) && (turn == 1 || bareStatus == http.StatusTooManyRequests) {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), bareErrorPayload, bareErrorMessage, mappedModel, resp.Header)
+			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), bareErrorPayload, bareErrorMessage, mappedModel, resp)
 		}
 		if finalizeErr := finalizeBareError(); finalizeErr != nil {
 			return resultWithUsage(), finalizeErr

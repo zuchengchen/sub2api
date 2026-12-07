@@ -23,9 +23,10 @@ import (
 // --- shared test helpers ---
 
 type queuedHTTPUpstream struct {
-	responses []*http.Response
-	requests  []*http.Request
-	tlsFlags  []bool
+	responses     []*http.Response
+	requests      []*http.Request
+	tlsFlags      []bool
+	attachRequest bool
 }
 
 func (u *queuedHTTPUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
@@ -40,6 +41,9 @@ func (u *queuedHTTPUpstream) DoWithTLS(req *http.Request, _ string, _ int64, _ i
 	}
 	resp := u.responses[0]
 	u.responses = u.responses[1:]
+	if u.attachRequest {
+		resp.Request = req
+	}
 	return resp, nil
 }
 
@@ -66,6 +70,7 @@ type openAIAccountTestRepo struct {
 	updatedExtra       map[string]any
 	bulkUpdatedIDs     []int64
 	bulkUpdatedPayload AccountBulkUpdate
+	freePlanAttempt    *Account
 	rateLimitedID      int64
 	rateLimitedAt      *time.Time
 	clearedErrorID     int64
@@ -82,6 +87,11 @@ func (r *openAIAccountTestRepo) BulkUpdate(_ context.Context, ids []int64, updat
 	r.bulkUpdatedIDs = append([]int64(nil), ids...)
 	r.bulkUpdatedPayload = updates
 	return int64(len(ids)), nil
+}
+
+func (r *openAIAccountTestRepo) ApplyOpenAIFreePlanIfUnchanged(_ context.Context, attempted *Account) (bool, error) {
+	r.freePlanAttempt = attempted
+	return true, nil
 }
 
 func (r *openAIAccountTestRepo) SetRateLimited(_ context.Context, id int64, resetAt time.Time) error {
@@ -362,31 +372,30 @@ func TestAccountTestService_OpenAI429BodyOnlyPersistsRateLimitAndClearsStaleErro
 	require.Empty(t, repo.updatedExtra)
 }
 
-func TestAccountTestService_OpenAI429SyncsObservedPlanType(t *testing.T) {
+func TestAccountTestService_OpenAI429DisablesObservedFreePlan(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
 	resp := newJSONResponse(http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
 
 	repo := &openAIAccountTestRepo{}
-	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}, attachRequest: true}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
 	account := &Account{
 		ID:          81,
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,
-		Status:      StatusActive,
+		Status:      StatusError,
 		Concurrency: 1,
 		Credentials: map[string]any{"access_token": "test-token", "plan_type": "plus"},
 	}
 
 	err := svc.testOpenAIAccountConnection(ctx, account, "gpt-5.4", "", "")
 	require.Error(t, err)
-	require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
-	require.Equal(t, "free", repo.bulkUpdatedPayload.Credentials["plan_type"])
-	require.Equal(t, "free", account.Credentials["plan_type"])
-	require.Equal(t, account.ID, repo.rateLimitedID)
-	require.NotNil(t, account.RateLimitResetAt)
+	require.Same(t, account, repo.freePlanAttempt)
+	require.Empty(t, repo.bulkUpdatedIDs)
+	require.Zero(t, repo.rateLimitedID)
+	require.Zero(t, repo.clearedErrorID)
 }
 
 func TestAccountTestService_OpenAI429ActiveAccountDoesNotClearError(t *testing.T) {

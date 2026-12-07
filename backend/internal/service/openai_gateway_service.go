@@ -1309,6 +1309,13 @@ func hashSensitiveValueForLog(raw string) string {
 
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
+	return s.getAccessToken(ctx, account, true)
+}
+
+func (s *OpenAIGatewayService) getAccessToken(ctx context.Context, account *Account, inference bool) (string, string, error) {
+	if inference && openAIInferenceAccountDisabled(account) {
+		return "", "", errOpenAIInferenceAccountDisabled
+	}
 	switch account.Type {
 	case AccountTypeOAuth:
 		if account.IsOpenAIAgentIdentity() {
@@ -1330,7 +1337,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		}
 		// 使用 TokenProvider 获取缓存的 token
 		if s.openAITokenProvider != nil {
-			accessToken, err := s.openAITokenProvider.GetAccessToken(ctx, account)
+			accessToken, err := s.openAITokenProvider.getAccessToken(ctx, account, inference)
 			if err != nil {
 				return "", "", err
 			}

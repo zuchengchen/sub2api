@@ -103,7 +103,7 @@ func (s *OpenAIGatewayService) refreshOpenAIWSAuthHeaders(ctx context.Context, a
 		owner = latest
 	}
 	ctx = withCodexSourceBuildAuthIdentity(ctx, owner, headers)
-	token, err := s.openAITokenProvider.GetAccessToken(ctx, owner)
+	token, err := s.openAITokenProvider.getAccessToken(ctx, owner, true)
 	if err != nil {
 		return nil, nil, err
 	}

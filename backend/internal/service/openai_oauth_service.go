@@ -355,15 +355,16 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *Ope
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
 		// workspace billing plan names such as self_serve_business_usage_based.
-		appliedAccountInfoPlanType := shouldApplyChatGPTAccountInfoPlanType(tokenInfo.PlanType, info.PlanType)
+		appliedAccountInfoPlanType := shouldApplyChatGPTAccountInfoPlanType(tokenInfo.PlanType, info.PlanType) &&
+			(!isOpenAIFreePlanType(info.PlanType) || chatGPTAccountInfoBelongsToTokenAccount(tokenInfo, info))
 		if appliedAccountInfoPlanType {
 			tokenInfo.PlanType = info.PlanType
 		} else if tokenInfo.ChatGPTAccountID != "" && strings.EqualFold(tokenInfo.ChatGPTAccountID, info.AccountID) {
 			// A confirmed personal account may have renewed onto a different plan.
 			// Keep specific Pro tiers when the web endpoint only reports generic Pro.
 			family := func(plan string) string {
-				switch strings.ToLower(strings.TrimSpace(plan)) {
-				case "pro", "chatgptpro", "prolite", "promax":
+				switch NormalizeAccountPlanType(plan) {
+				case "pro", "chatgptpro", "prolite", "promax", "pro500":
 					return "pro"
 				case "plus":
 					return "plus"

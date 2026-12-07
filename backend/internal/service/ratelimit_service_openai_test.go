@@ -180,6 +180,12 @@ type openAI429SnapshotRepo struct {
 	updatedExtra       map[string]any
 	bulkUpdatedIDs     []int64
 	bulkUpdatedPayload AccountBulkUpdate
+	freePlanAttempt    *Account
+}
+
+func (r *openAI429SnapshotRepo) ApplyOpenAIFreePlanIfUnchanged(_ context.Context, attempted *Account) (bool, error) {
+	r.freePlanAttempt = attempted
+	return true, nil
 }
 
 func (r *openAI429SnapshotRepo) SetRateLimited(_ context.Context, id int64, _ time.Time) error {
@@ -227,7 +233,7 @@ func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 	}
 }
 
-func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
+func TestHandle429_OpenAISyncsObservedPaidPlanType(t *testing.T) {
 	repo := &openAI429SnapshotRepo{}
 	svc := NewRateLimitService(repo, nil, nil, nil)
 	account := &Account{
@@ -236,18 +242,34 @@ func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
 		Type:        AccountTypeOAuth,
 		Credentials: map[string]any{"plan_type": "plus", "subscription_expires_at": "2026-11-28T00:00:00Z", "subscription_is_delinquent": true},
 	}
-	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
+	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"pro","resets_at":1777283883}}`)
 
 	svc.handle429(context.Background(), account, http.Header{}, body)
 
 	require.Equal(t, []int64{account.ID}, repo.bulkUpdatedIDs)
-	require.Equal(t, "free", repo.bulkUpdatedPayload.Credentials["plan_type"])
-	require.Equal(t, "free", account.Credentials["plan_type"])
+	require.Equal(t, "pro", repo.bulkUpdatedPayload.Credentials["plan_type"])
+	require.Equal(t, "pro", account.Credentials["plan_type"])
 	require.Empty(t, repo.bulkUpdatedPayload.Credentials["subscription_expires_at"])
 	require.Nil(t, repo.bulkUpdatedPayload.Credentials["subscription_is_delinquent"])
 	require.Empty(t, account.Credentials["subscription_expires_at"])
 	require.Nil(t, account.Credentials["subscription_is_delinquent"])
 	require.Equal(t, account.ID, repo.rateLimitedID)
+}
+
+func TestHandleUpstreamError_OpenAIFreeDisablesBeforeCooldown(t *testing.T) {
+	repo := &openAI429SnapshotRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil)
+	account := &Account{
+		ID: 126, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true,
+		Credentials: map[string]any{"plan_type": "plus", "disable_429_cooling": true},
+	}
+	body := []byte(`{"error":{"type":"rate_limit_exceeded","plan_type":"Free"}}`)
+
+	require.True(t, svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, nil, body))
+	require.Same(t, account, repo.freePlanAttempt)
+	require.Zero(t, repo.rateLimitedID)
+	require.Empty(t, repo.bulkUpdatedIDs)
+	require.Equal(t, "plus", account.GetCredential("plan_type"))
 }
 
 func TestHandle429_OpenAIOAuthRateLimited(t *testing.T) {
