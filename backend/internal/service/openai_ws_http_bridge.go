@@ -735,6 +735,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		body, clientToolMapping, err = adaptResponsesClientToolsForFunctionUpstreamWithMapping(
 			body,
 			openAIWSHTTPBridgeToolUpstreamName(account),
+			account.Platform == PlatformGrok,
 			inheritedState.ClientMapping,
 			inheritedLoweredTools,
 		)

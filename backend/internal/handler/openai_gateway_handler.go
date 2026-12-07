@@ -1856,7 +1856,11 @@ func (h *OpenAIGatewayHandler) ensureAnthropicErrorResponse(c *gin.Context, stre
 }
 
 func (h *OpenAIGatewayHandler) validateFunctionCallOutputRequest(c *gin.Context, body []byte, reqLog *zap.Logger) bool {
-	if err := service.ValidateOpenAIContinuationInput(body); err != nil {
+	validate := service.ValidateOpenAIContinuationInput
+	if key, ok := middleware2.GetAPIKeyFromContext(c); ok && openAICompatibleRequestPlatform(c.Request.Context(), key) == service.PlatformGrok {
+		validate = service.ValidateGrokResponsesContinuationInput
+	}
+	if err := validate(body); err != nil {
 		reqLog.Warn("openai.request_validation_failed", zap.String("reason", "continuation_context_missing"))
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "code": "continuation_context_missing", "param": "input", "message": err.Error()}})
 		return false

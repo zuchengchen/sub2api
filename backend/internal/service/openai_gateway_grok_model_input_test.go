@@ -168,6 +168,61 @@ func TestSanitizeGrokResponsesModelInputMapsAllItemAliasesAndRejectsConflicts(t 
 	require.NotEqual(t, thirdCallID, ambiguousOutputID)
 }
 
+func TestGrokReplayReusedCallIDsRespectExistingIDsAndStoredContext(t *testing.T) {
+	const history = `{"input":[
+		{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"same","output":"first"},
+		{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"same","output":"second"},
+		{"type":"function_call","call_id":"grok_replay_call_1","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"grok_replay_call_1","output":"third"}`
+	for _, tc := range []struct {
+		name, suffix string
+		stateless    bool
+	}{
+		{"inline", `]}`, true},
+		{"previous response", `],"previous_response_id":"resp_original"}`, false},
+		{"conversation", `],"conversation":{"id":"conv_original"}}`, false},
+		{"item reference", `,{"type":"item_reference","id":"fc_stored"}]}`, false},
+		{"implicit item reference", `,{"id":"fc_stored"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(history + tc.suffix)
+			require.NoError(t, ValidateGrokResponsesContinuationInput(body))
+			patched, err := sanitizeGrokResponsesModelInput(body)
+			require.NoError(t, err)
+			input := gjson.GetBytes(patched, "input")
+			require.Equal(t, "same", input.Get("0.call_id").Str)
+			require.Equal(t, "same", input.Get("1.call_id").Str)
+			secondID := input.Get("2.call_id").Str
+			require.Equal(t, secondID, input.Get("3.call_id").Str)
+			if tc.stateless {
+				require.NotEmpty(t, secondID)
+				require.NotEqual(t, "same", secondID)
+				require.NotEqual(t, "grok_replay_call_1", secondID)
+				require.Error(t, ValidateOpenAIContinuationInput(body))
+				require.False(t, OpenAIContinuationMaySwitchAccount(body))
+			} else {
+				require.Equal(t, "same", secondID)
+			}
+			require.Equal(t, "grok_replay_call_1", input.Get("4.call_id").Str)
+			require.Equal(t, "grok_replay_call_1", input.Get("5.call_id").Str)
+		})
+	}
+}
+
+func TestGrokReplayReusedCallIDWithPendingAndRepeatedResults(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"same","name":"lookup","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"same","output":"done"}`
+	const start = `{"input":[` + call + "," + result + "," + call
+	pending := []byte(start + `]}`)
+	require.NoError(t, ValidateGrokResponsesContinuationInput(pending))
+	patched, err := sanitizeGrokResponsesModelInput(pending)
+	require.NoError(t, err)
+	require.NotEqual(t, "same", gjson.GetBytes(patched, "input.2.call_id").Str)
+	require.Error(t, ValidateGrokResponsesContinuationInput([]byte(start+","+result+","+result+`]}`)))
+}
+
 func TestSanitizeGrokResponsesModelInputPreservesGrokShellOutputImages(t *testing.T) {
 	body := []byte(`{"input":[
 		{"type":"function_call","call_id":"call_a","name":"read_file","arguments":"{}"},

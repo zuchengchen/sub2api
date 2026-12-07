@@ -16,17 +16,10 @@ import (
 
 const grokResponsesClientToolMappingContextKey = "grok_responses_client_tool_mapping"
 
-func adaptResponsesClientToolsForFunctionUpstream(body []byte, upstream string) ([]byte, apicompat.ResponsesClientToolMapping, error) {
-	return adaptResponsesClientToolsForFunctionUpstreamWithMapping(
-		body,
-		upstream,
-		apicompat.ResponsesClientToolMapping{},
-	)
-}
-
 func adaptResponsesClientToolsForFunctionUpstreamWithMapping(
 	body []byte,
 	upstream string,
+	xaiServerSideSearch bool,
 	inherited apicompat.ResponsesClientToolMapping,
 	inheritedLoweredTools ...[]any,
 ) ([]byte, apicompat.ResponsesClientToolMapping, error) {
@@ -37,7 +30,7 @@ func adaptResponsesClientToolsForFunctionUpstreamWithMapping(
 		return body, apicompat.ResponsesClientToolMapping{}, fmt.Errorf("decode %s Responses client tools: %w", upstream, err)
 	}
 
-	mapping, changed, err := apicompat.AdaptResponsesClientToolsWithInheritedMapping(requestBody, inherited, inheritedLoweredTools...)
+	mapping, changed, err := apicompat.AdaptResponsesClientToolsForUpstream(requestBody, inherited, xaiServerSideSearch, inheritedLoweredTools...)
 	if err != nil {
 		return body, apicompat.ResponsesClientToolMapping{}, err
 	}
@@ -52,7 +45,7 @@ func adaptResponsesClientToolsForFunctionUpstreamWithMapping(
 }
 
 func adaptGrokResponsesClientTools(body []byte) ([]byte, apicompat.ResponsesClientToolMapping, error) {
-	return adaptResponsesClientToolsForFunctionUpstream(body, "Grok")
+	return adaptResponsesClientToolsForFunctionUpstreamWithMapping(body, "Grok", true, apicompat.ResponsesClientToolMapping{})
 }
 
 func hasResponsesClientToolMapping(mapping apicompat.ResponsesClientToolMapping) bool {

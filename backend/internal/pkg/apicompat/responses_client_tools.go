@@ -20,6 +20,10 @@ type ResponsesClientToolMapping struct {
 // ordinary function tools. It mutates req and returns the mapping required to
 // restore the upstream response.
 func AdaptResponsesClientTools(req map[string]any) (ResponsesClientToolMapping, bool, error) {
+	return adaptDeclaredResponsesClientTools(req, false)
+}
+
+func adaptDeclaredResponsesClientTools(req map[string]any, xaiServerSideSearch bool) (ResponsesClientToolMapping, bool, error) {
 	if req == nil {
 		return ResponsesClientToolMapping{}, false, nil
 	}
@@ -125,7 +129,7 @@ func AdaptResponsesClientTools(req map[string]any) (ResponsesClientToolMapping, 
 	if changed {
 		req["tools"] = lowered
 	}
-	historyChanged, err := rewriteClientToolHistory(req["input"], &adapter)
+	historyChanged, err := rewriteClientToolHistory(req["input"], &adapter, xaiServerSideSearch)
 	if err != nil {
 		return ResponsesClientToolMapping{}, false, err
 	}
@@ -174,21 +178,32 @@ func AdaptResponsesClientToolsWithInheritedMapping(
 	inherited ResponsesClientToolMapping,
 	inheritedLoweredTools ...[]any,
 ) (ResponsesClientToolMapping, bool, error) {
+	return AdaptResponsesClientToolsForUpstream(req, inherited, false, inheritedLoweredTools...)
+}
+
+// AdaptResponsesClientToolsForUpstream preserves native xAI search calls when
+// the target supports them, including when a client tool has the same name.
+func AdaptResponsesClientToolsForUpstream(
+	req map[string]any,
+	inherited ResponsesClientToolMapping,
+	xaiServerSideSearch bool,
+	inheritedLoweredTools ...[]any,
+) (ResponsesClientToolMapping, bool, error) {
 	if req == nil {
 		return ResponsesClientToolMapping{}, false, nil
 	}
 	if _, toolsPresent := req["tools"]; toolsPresent {
-		return AdaptResponsesClientTools(req)
+		return adaptDeclaredResponsesClientTools(req, xaiServerSideSearch)
 	}
 	if len(inherited.CustomTools) == 0 && !inherited.ToolSearch && len(inherited.NamespaceTools) == 0 {
 		return ResponsesClientToolMapping{}, false, nil
 	}
 	if len(inheritedLoweredTools) > 0 && len(inheritedLoweredTools[0]) > 0 {
 		req["tools"] = restoreInheritedResponsesClientToolDeclarations(inheritedLoweredTools[0], inherited)
-		return AdaptResponsesClientTools(req)
+		return adaptDeclaredResponsesClientTools(req, xaiServerSideSearch)
 	}
 
-	changed, err := rewriteClientToolHistory(req["input"], &inherited)
+	changed, err := rewriteClientToolHistory(req["input"], &inherited, xaiServerSideSearch)
 	if err != nil {
 		return ResponsesClientToolMapping{}, false, err
 	}
@@ -216,7 +231,7 @@ func copyClientTool(tool map[string]any) map[string]any {
 	return copy
 }
 
-func rewriteClientToolHistory(value any, adapter *ResponsesClientToolMapping) (bool, error) {
+func rewriteClientToolHistory(value any, adapter *ResponsesClientToolMapping, xaiServerSideSearch bool) (bool, error) {
 	changed := false
 	var visit func(any) error
 	visit = func(value any) error {
@@ -231,6 +246,10 @@ func rewriteClientToolHistory(value any, adapter *ResponsesClientToolMapping) (b
 			typ := strings.TrimSpace(stringValue(typed["type"]))
 			switch typ {
 			case "custom_tool_call":
+				if xaiServerSideSearch && IsServerSideSearchCall(typ, stringValue(typed["call_id"])) {
+					// xAI executed this call even if the client declared a tool with the same name.
+					return nil
+				}
 				if adapter.CustomTools[strings.TrimSpace(stringValue(typed["name"]))] {
 					typed["type"] = "function_call"
 					typed["arguments"] = customToolCallArguments(stringValue(typed["input"]))
