@@ -62,7 +62,19 @@ func AnalyzeOpenAIContinuationReplayProof(body []byte) OpenAIContinuationReplayP
 	return analyzeOpenAIContinuationReplayProof(body, false)
 }
 
+// Provider-specific input validation can resolve a tool's wire identities.
+// Account switching and replay proofs always use the original identities.
+type responsesContinuationInputIDs struct {
+	skipItem       func(kind, callID string) bool
+	callIDs        map[int]string
+	aliasedItemIDs map[int]bool
+}
+
 func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAIContinuationReplayProof {
+	return analyzeResponsesContinuationReplayProof(body, sameOwner, responsesContinuationInputIDs{})
+}
+
+func analyzeResponsesContinuationReplayProof(body []byte, sameOwner bool, wire responsesContinuationInputIDs) OpenAIContinuationReplayProof {
 	proof := OpenAIContinuationReplayProof{Verdict: OpenAIContinuationProofUnproven}
 	if len(body) > openAIContinuationProofMaxBytes {
 		proof.Reason = "analysis_limit"
@@ -129,6 +141,7 @@ func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAICon
 		declineReplay(reason)
 	}
 	analyze := func(item gjson.Result) bool {
+		index := items
 		items++
 		if items > openAIContinuationProofMaxItems {
 			decline("analysis_limit")
@@ -147,6 +160,9 @@ func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAICon
 		if kind == "" && item.Get("role").Type == gjson.String {
 			kind = "message"
 		}
+		if wire.skipItem != nil && wire.skipItem(kind, item.Get("call_id").Str) {
+			return true
+		}
 		// The public Responses ItemReference discriminator is optional.
 		if kind == "item_reference" || (kind == "" && item.Get("id").Exists()) {
 			proof.HasItemReference = true
@@ -163,7 +179,7 @@ func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAICon
 				declineReplay("credential_or_hosted_state")
 			}
 		}
-		if id := item.Get("id"); id.Exists() && id.Type != gjson.Null {
+		if id := item.Get("id"); id.Exists() && id.Type != gjson.Null && !wire.aliasedItemIDs[index] {
 			if !openAIContinuationProofString(id, true) {
 				decline("invalid_item_id")
 			} else if _, duplicate := itemIDs[id.String()]; duplicate {
@@ -223,6 +239,9 @@ func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAICon
 		// Named function outputs without call_id are native Codex delegation
 		// inputs. Preserve them as standalone data, not as invented call IDs.
 		callID := item.Get("call_id")
+		if resolved, ok := wire.callIDs[index]; ok {
+			callID = gjson.Result{Type: gjson.String, Str: resolved}
+		}
 		if kind == "function_call_output" && (!callID.Exists() || callID.Type == gjson.Null) &&
 			openAIContinuationProofString(item.Get("name"), true) && openAIContinuationProofOutput(item, kind) {
 			coveragePossible = false
@@ -280,12 +299,9 @@ func analyzeOpenAIContinuationReplayProof(body []byte, sameOwner bool) OpenAICon
 			decline("tool_family_mismatch")
 			return true
 		}
-		for key, expected := range map[string]string{"name": call.name, "namespace": call.namespace} {
-			if actual := item.Get(key); actual.Exists() && actual.Type != gjson.Null &&
-				(actual.Type != gjson.String || actual.String() != expected) {
-				decline("tool_identity_mismatch")
-				return true
-			}
+		if !openAIContinuationProofMatchesToolIdentity(item, call.name, call.namespace) {
+			decline("tool_identity_mismatch")
+			return true
 		}
 		if call.acceptsNotifications && isCodexExecNotificationOutput(item) {
 			// Notifications may arrive before or after the ordinary result and
@@ -423,6 +439,14 @@ func openAIContinuationProofMatchingKinds(call, output string) bool {
 	default:
 		return output == call+"_output"
 	}
+}
+
+func openAIContinuationProofMatchesToolIdentity(output gjson.Result, name, namespace string) bool {
+	matches := func(field, expected string) bool {
+		value := output.Get(field)
+		return value.Type == gjson.Null || (value.Type == gjson.String && value.Str == expected)
+	}
+	return matches("name", name) && matches("namespace", namespace)
 }
 
 func openAIContinuationProofString(value gjson.Result, identity bool) bool {
