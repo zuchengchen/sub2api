@@ -261,6 +261,9 @@ func (p *OpenAITokenProvider) RefreshAfterUnauthorized(ctx context.Context, acco
 	if !sameOpenAIOAuthOwner(account, result.Account) {
 		return "", errors.New("OpenAI OAuth credential owner changed")
 	}
+	if openAIInferenceAccountDisabled(result.Account) {
+		return "", errOpenAIInferenceAccountDisabled
+	}
 	token := result.Account.GetOpenAIAccessToken()
 	if strings.TrimSpace(token) == "" {
 		return "", errors.New("OpenAI OAuth refresh returned no access token")

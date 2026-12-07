@@ -135,6 +135,65 @@ func TestResponsesStreamAccessStateFailoverPrecedesPassthroughRule(t *testing.T)
 	}
 }
 
+func TestResponsesStreamFreePlanUsesSentCredential(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	failure := `data: {"type":"response.failed","response":{"status":"failed","error":{"type":"usage_limit_reached","plan_type":"free"}}}` + "\n\n"
+	for _, tc := range []struct {
+		name        string
+		passthrough bool
+		redirected  bool
+		outputSent  bool
+	}{
+		{name: "native"},
+		{name: "passthrough", passthrough: true},
+		{name: "redirected", redirected: true},
+		{name: "after output", outputSent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 126, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Credentials: map[string]any{"plan_type": "plus", "access_token": "selected"}}
+			attempted := snapshotOAuthRefreshAccount(account)
+			attempted.Credentials["access_token"] = "sent"
+			request := httptest.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", nil)
+			request.Header.Set("Authorization", "Bearer sent")
+			responseRequest := request
+			if tc.redirected {
+				responseRequest = httptest.NewRequest(http.MethodPost, "https://chatgpt.com/redirected", nil)
+				responseRequest.Header = request.Header.Clone()
+			}
+			stream := failure
+			if tc.outputSent {
+				stream = `data: {"type":"response.output_text.delta","delta":"First output"}` + "\n\n" + stream
+			}
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(stream)),
+				Request:    responseRequest,
+			}
+			markOpenAIInferenceAuthAttempt(resp, request, attempted)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			repo := &openAI429SnapshotRepo{}
+			svc := &OpenAIGatewayService{accountRepo: repo, cfg: &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}}}
+			var err error
+			if tc.passthrough {
+				_, err = svc.handleStreamingResponsePassthrough(c.Request.Context(), resp, c, account, time.Now(), "gpt-5", "gpt-5")
+			} else {
+				_, err = svc.handleStreamingResponse(c.Request.Context(), resp, c, account, time.Now(), "gpt-5", "gpt-5")
+			}
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.Equal(t, !tc.outputSent, errors.As(err, &failover))
+			if tc.redirected {
+				require.Nil(t, repo.freePlanAttempt)
+			} else {
+				require.Same(t, attempted, repo.freePlanAttempt)
+			}
+		})
+	}
+}
+
 func TestResponsesStreamCyberPolicyPrecedesPassthroughRule(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	stream := "event: error\n" +

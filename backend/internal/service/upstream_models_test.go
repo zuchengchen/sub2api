@@ -175,6 +175,27 @@ func TestBuildV1ModelsURL(t *testing.T) {
 	require.Equal(t, "https://gateway.example.com/antigravity/v1/models", buildV1ModelsURL("https://gateway.example.com/antigravity/"))
 }
 
+func TestBuildOpenAIOAuthModelSyncRequestForDisabledAccount(t *testing.T) {
+	account := &Account{
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Status:   AccountStatusInactive,
+		Credentials: map[string]any{
+			"access_token":       "stored-access-token",
+			"chatgpt_account_id": "workspace-id",
+			"plan_type":          "free",
+		},
+	}
+	gateway := &OpenAIGatewayService{openAITokenProvider: &OpenAITokenProvider{}}
+	service := &AccountTestService{openaiGatewayService: gateway}
+	_, _, err := gateway.GetAccessToken(t.Context(), account)
+	require.ErrorIs(t, err, errOpenAIInferenceAccountDisabled)
+	request, err := service.buildOpenAIOAuthUpstreamModelsRequest(t.Context(), account)
+	require.NoError(t, err)
+	require.Equal(t, "Bearer stored-access-token", request.Header.Get("Authorization"))
+	require.Equal(t, "workspace-id", request.Header.Get("chatgpt-account-id"))
+}
+
 func TestBuildOpenAIModelsURL(t *testing.T) {
 	t.Parallel()
 

@@ -1122,7 +1122,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
 		}
 		if replayGuard.CanReplay(c) && shouldFailover {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
@@ -1235,11 +1235,7 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 			"message": message,
 		},
 	})
-	var responseHeaders http.Header
-	if resp != nil {
-		responseHeaders = resp.Header
-	}
-	failoverErr := s.newOpenAIStreamFailoverErrorWithModelAndReplayBoundary(c, account, false, requestID, payload, message, "", replayBoundary, responseHeaders)
+	failoverErr := s.newOpenAIStreamFailoverErrorWithModelAndReplayBoundary(c, account, false, requestID, payload, message, "", replayBoundary, resp)
 	// 保留稳定错误码，确保重试耗尽后客户端和错误透传规则仍能识别传输故障。
 	failoverErr.ResponseBody = payload
 	return failoverErr
@@ -1507,10 +1503,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 			}
 			if !clientOutputStarted && shouldFailover && replayGuard.CanReplay(c) {
-				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp)
 				return true
 			}
-			s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 				if !clientDisconnected {

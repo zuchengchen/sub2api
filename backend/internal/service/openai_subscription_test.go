@@ -147,6 +147,7 @@ func TestEnrichTokenInfo_DelinquencySnapshotAndRenewal(t *testing.T) {
 func TestEnrichTokenInfo_PersonalPlanChangeKeepsSubscriptionTogether(t *testing.T) {
 	for _, tc := range []struct{ current, upstream, want string }{
 		{"pro", "plus", "plus"}, {"plus", "pro", "pro"}, {"prolite", "pro", "prolite"}, {"promax", "pro", "promax"},
+		{"promax", "free", "free"}, {"pro_500", "free", "free"}, {"pro_500", "pro", "pro_500"},
 	} {
 		t.Run(tc.current+"/"+tc.upstream, func(t *testing.T) {
 			expiry := time.Now().Add(30 * 24 * time.Hour).UTC().Format(time.RFC3339)
@@ -166,6 +167,19 @@ func TestEnrichTokenInfo_PersonalPlanChangeKeepsSubscriptionTogether(t *testing.
 			require.False(t, *info.SubscriptionIsDelinquent)
 		})
 	}
+}
+
+func TestEnrichTokenInfoDoesNotBorrowAnotherAccountsFreePlan(t *testing.T) {
+	server := newChatGPTBackendTestServer(t, chatGPTBackendTestServerConfig{accountsCheck: map[string]any{
+		"accounts": map[string]any{"another": map[string]any{
+			"account": map[string]any{"account_id": "another", "plan_type": "free", "is_default": true},
+		}},
+	}})
+	defer server.Close()
+	info := &OpenAITokenInfo{AccessToken: "at", ChatGPTAccountID: "personal"}
+	svc := &OpenAIOAuthService{privacyClientFactory: newTestPrivacyClientFactory()}
+	svc.enrichTokenInfo(context.Background(), info, "")
+	require.Empty(t, info.PlanType)
 }
 
 func TestFetchChatGPTAccountInfo_SkipsExpiredWorkspaceCandidate(t *testing.T) {

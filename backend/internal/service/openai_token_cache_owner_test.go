@@ -162,6 +162,30 @@ func TestCodexOAuthTokenCacheMismatchDoesNotDeleteNewOwnerEntry(t *testing.T) {
 	require.Equal(t, newOwner.GetOpenAIAccessToken(), cache.tokens[OpenAITokenCacheKey(account)], "stale reader must not evict the new owner's valid cache")
 }
 
+func TestOpenAIInferenceRejectsRotatedTokenForDisabledAccount(t *testing.T) {
+	ctx := context.Background()
+	account := codexOAuthOwnerAccount(t, "user-a")
+	current := snapshotOAuthRefreshAccount(account)
+	current.Credentials["access_token"] = codexOAuthOwnerJWT(t, map[string]any{
+		"chatgpt_account_id": "workspace-a", "chatgpt_user_id": "user-a",
+	}, "rotated")
+	current.Credentials["plan_type"] = "free"
+	current.Status = AccountStatusInactive
+
+	cache := newOpenAITokenCacheStub()
+	cache.tokens[OpenAITokenCacheKey(account)] = current.GetOpenAIAccessToken()
+	repo := &openAIAccountRepoStub{account: current}
+	provider := NewOpenAITokenProvider(&codexOAuthOwnerRepo{stub: repo}, cache, nil)
+	token, err := provider.getAccessToken(ctx, account, true)
+	require.ErrorIs(t, err, errOpenAIInferenceAccountDisabled)
+	require.Empty(t, token)
+	require.EqualValues(t, 1, atomic.LoadInt32(&repo.getCalled))
+
+	token, err = provider.GetAccessToken(ctx, current)
+	require.NoError(t, err)
+	require.Equal(t, current.GetOpenAIAccessToken(), token)
+}
+
 type codexOAuthOwnerWaitCache struct {
 	TokenCache
 	token  string

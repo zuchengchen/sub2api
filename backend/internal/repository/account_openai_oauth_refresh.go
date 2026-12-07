@@ -13,6 +13,7 @@ import (
 var _ service.OpenAIOAuthRefreshSuccessRepository = (*accountRepository)(nil)
 var _ service.OpenAIOAuthRefreshErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIInferenceAuthErrorRepository = (*accountRepository)(nil)
+var _ service.OpenAIFreePlanRepository = (*accountRepository)(nil)
 
 // Error accounts are excluded from the ordinary background refresh pager.
 func (r *accountRepository) ListOpenAIOAuthRefreshErrors(ctx context.Context, afterID int64, limit int, message string) ([]service.Account, error) {
@@ -51,6 +52,19 @@ func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.
 		UPDATE accounts AS a
 		SET credentials = $1::jsonb, updated_at = NOW()` + openAIRefreshAccountMatch + openAIRefreshAccountChangedOutbox
 	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, string(credentialsJSON))
+}
+
+func (r *accountRepository) ApplyOpenAIFreePlanIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
+	if !attempted.IsOpenAIOAuthLike() {
+		return false, nil
+	}
+	const query = `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET credentials = a.credentials || '{"plan_type":"free","subscription_expires_at":"","subscription_is_delinquent":null}'::jsonb,
+			status = $1, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
+			AND (a.status <> $1 OR a.schedulable OR a.credentials ->> 'plan_type' IS DISTINCT FROM 'free')` + openAIRefreshAccountChangedOutbox
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Type, attempted.Credentials, attempted.ProxyID, query, service.AccountStatusInactive)
 }
 
 func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
