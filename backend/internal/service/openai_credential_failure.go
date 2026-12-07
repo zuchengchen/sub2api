@@ -18,11 +18,24 @@ const (
 // enter the same bounded account failover loop as an upstream auth failure,
 // without attributing the token endpoint's status or proxy to inference.
 func openAICredentialFailoverError(ctx context.Context, c *gin.Context, account *Account, err error) error {
-	if err == nil || account == nil || !account.IsOpenAIOAuth() {
+	if err == nil || !account.IsOpenAIOAuthLike() {
 		return err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if errors.Is(err, errOpenAIInferenceAccountDisabled) {
+		return &UpstreamFailoverError{
+			Stage:             GatewayFailureStageAccountAuth,
+			Scope:             GatewayFailureScopeAccount,
+			Reason:            OpenAIUpstreamAccessStateReason,
+			NextAccountAction: NextAccountRetry,
+			ClientStatusCode:  http.StatusServiceUnavailable,
+			ClientMessage:     OpenAICredentialUnavailableClientMessage,
+		}
+	}
+	if !account.IsOpenAIOAuth() {
+		return err
 	}
 	var rejection *openai.RefreshTokenError
 	if !errors.As(err, &rejection) || !rejection.Permanent {

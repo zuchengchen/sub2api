@@ -1142,7 +1142,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 			return s.testOpenAIAccountConnection(c, account, modelID, prompt, mode, opts...)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests {
-			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+			s.reconcileOpenAI429State(ctx, account, req, resp, body)
 		}
 		// 401 Unauthorized: 标记账号为永久错误
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
@@ -2406,7 +2406,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode == http.StatusTooManyRequests {
-			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+			s.reconcileOpenAI429State(ctx, account, req, resp, body)
 		}
 		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
 			errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
@@ -2571,7 +2571,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 		}
 		// 探测如返回 429,主动同步限流状态,避免后续短时间内继续选中。
 		if resp.StatusCode == http.StatusTooManyRequests {
-			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+			s.reconcileOpenAI429State(ctx, account, req, resp, body)
 		}
 	}
 
@@ -2592,15 +2592,24 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	return nil
 }
 
-func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, account *Account, headers http.Header, body []byte) {
+func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, account *Account, request *http.Request, response *http.Response, body []byte) {
 	if s == nil || s.accountRepo == nil || account == nil {
+		return
+	}
+	if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(http.StatusTooManyRequests, body) {
+		authorization := request.Header.Get("Authorization")
+		if intelligentContext(ctx) == nil && sentOpenAIAccessTokenMatches(account, authorization) &&
+			sameOpenAIResponsesAuthAttempt(request, response.Request, authorization) &&
+			openAIInferenceBearerMatches(account, response.Request.Header) {
+			recordOpenAIFreePlan(ctx, s.accountRepo, account)
+		}
 		return
 	}
 
 	persistOpenAI429PlanType(ctx, s.accountRepo, account, body)
 
 	var resetAt *time.Time
-	if calculated := calculateOpenAI429ResetTime(headers); calculated != nil {
+	if calculated := calculateOpenAI429ResetTime(response.Header); calculated != nil {
 		resetAt = calculated
 	} else if unixTs := parseOpenAIRateLimitResetTime(body); unixTs != nil {
 		t := time.Unix(*unixTs, 0)

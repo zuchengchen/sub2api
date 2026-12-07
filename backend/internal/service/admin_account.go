@@ -1178,25 +1178,42 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		return nil, err
 	}
 
-	// Handle group bindings per account (requires individual operations).
-	for _, accountID := range input.AccountIDs {
-		entry := BulkUpdateAccountResult{AccountID: accountID}
-
-		if input.GroupIDs != nil {
-			if err := s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs); err != nil {
-				entry.Success = false
-				entry.Error = err.Error()
-				result.Failed++
-				result.FailedIDs = append(result.FailedIDs, accountID)
-				result.Results = append(result.Results, entry)
-				continue
+	var openAIAccountsStillDisabled map[int64]bool
+	var schedulingReadErr error
+	if input.Status == StatusActive || (input.Schedulable != nil && *input.Schedulable) {
+		var updatedAccounts []*Account
+		updatedAccounts, schedulingReadErr = s.accountRepo.GetByIDs(ctx, input.AccountIDs)
+		openAIAccountsStillDisabled = make(map[int64]bool)
+		for _, account := range updatedAccounts {
+			if account.IsOpenAIOAuthLike() && account.Status == AccountStatusInactive && !account.Schedulable {
+				openAIAccountsStillDisabled[account.ID] = true
 			}
 		}
+	}
 
-		entry.Success = true
-		result.Success++
-		result.SuccessIDs = append(result.SuccessIDs, accountID)
+	// Handle group bindings per account (requires individual operations).
+	for _, accountID := range input.AccountIDs {
+		var updateErr error
+		if input.GroupIDs != nil {
+			updateErr = s.accountRepo.BindGroups(ctx, accountID, *input.GroupIDs)
+		}
+		if updateErr == nil && openAIAccountsStillDisabled[accountID] {
+			updateErr = errors.New("OpenAI account remains disabled")
+		}
+
+		entry := BulkUpdateAccountResult{AccountID: accountID, Success: updateErr == nil}
+		if updateErr == nil {
+			result.Success++
+			result.SuccessIDs = append(result.SuccessIDs, accountID)
+		} else {
+			entry.Error = updateErr.Error()
+			result.Failed++
+			result.FailedIDs = append(result.FailedIDs, accountID)
+		}
 		result.Results = append(result.Results, entry)
+	}
+	if schedulingReadErr != nil {
+		return nil, fmt.Errorf("verify scheduling after bulk update: %w", schedulingReadErr)
 	}
 
 	return result, nil

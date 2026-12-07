@@ -12,6 +12,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (s *AccountRepoSuite) TestOpenAIFreePlanObservationCAS() {
+	for _, mode := range []string{"downgrade", "rotated credential", "changed proxy"} {
+		s.Run(mode, func() {
+			account := &service.Account{
+				Name: "observed-free-plan", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{
+					"access_token": "observed", "refresh_token": "original",
+					"plan_type": "plus", "subscription_expires_at": "2026-12-10T00:00:00Z", "subscription_is_delinquent": true,
+				},
+			}
+			s.Require().NoError(s.repo.Create(s.ctx, account))
+			observed, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			switch mode {
+			case "rotated credential":
+				s.Require().NoError(s.repo.UpdateCredentials(s.ctx, account.ID,
+					map[string]any{"access_token": "observed", "refresh_token": "rotated", "plan_type": "plus"}))
+			case "changed proxy":
+				proxy, err := s.client.Proxy.Create().SetName("observed-free-proxy").SetProtocol("http").
+					SetHost("127.0.0.1").SetPort(12346).SetStatus(service.StatusActive).Save(s.ctx)
+				s.Require().NoError(err)
+				_, err = s.repo.sql.ExecContext(s.ctx, "UPDATE accounts SET proxy_id = $1 WHERE id = $2", proxy.ID, account.ID)
+				s.Require().NoError(err)
+			}
+			cache := &schedulerCacheRecorder{}
+			s.repo.schedulerCache = cache
+			applied, err := s.repo.ApplyOpenAIFreePlanIfUnchanged(s.ctx, observed)
+			s.Require().NoError(err)
+			current, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+
+			if mode != "downgrade" {
+				s.Require().False(applied)
+				s.Require().True(current.IsSchedulable())
+				s.Require().Equal("plus", current.GetCredential("plan_type"))
+				s.Require().Empty(cache.setAccounts)
+				return
+			}
+			s.Require().True(applied)
+			s.Require().True(current.IsOpenAIFreePlan())
+			s.Require().Equal(service.AccountStatusInactive, current.Status)
+			s.Require().False(current.Schedulable)
+			s.Require().Equal("original", current.GetCredential("refresh_token"))
+			s.Require().Empty(current.GetCredential("subscription_expires_at"))
+			s.Require().Nil(current.Credentials["subscription_is_delinquent"])
+			s.Require().Len(cache.setAccounts, 1)
+			s.Require().False(cache.setAccounts[0].IsSchedulable())
+			applied, err = s.repo.ApplyOpenAIFreePlanIfUnchanged(s.ctx, current)
+			s.Require().NoError(err)
+			s.Require().False(applied)
+			s.Require().Len(cache.setAccounts, 1)
+		})
+	}
+}
+
 func (s *AccountRepoSuite) TestOpenAIOAuthSuccessCAS_RefreshOrConcurrentEdit() {
 	for _, mode := range []string{"success", "same_owner_reauthorization", "different_owner", "proxy"} {
 		s.Run(mode, func() {

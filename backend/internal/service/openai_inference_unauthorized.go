@@ -15,32 +15,44 @@ type OpenAIInferenceAuthErrorRepository interface {
 	SetOpenAIInferenceAuthErrorIfUnchanged(ctx context.Context, attempted *Account, message string) (bool, error)
 }
 
-type openAIInferenceUnauthorizedAttemptKey struct{}
+type openAIInferenceAttemptKey struct{}
 
-type openAIInferenceUnauthorizedAttempt struct {
+type openAIInferenceAttempt struct {
 	account *Account
 }
 
-// Associate the final HTTP response with its sent credential, after any
-// recovery. Keep redirected 401s on the inference error path, but they and
-// re-authenticated responses are not evidence against the original credential.
+// Associate account-state evidence with the credential actually sent, after
+// any recovery. A successful HTTP stream can carry a later account-level error.
 func markOpenAIInferenceAuthAttempt(response *http.Response, attempt *http.Request, account *Account) {
-	if response == nil || response.StatusCode != http.StatusUnauthorized || response.Request == nil {
+	if response == nil || response.Request == nil {
 		return
 	}
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusUnauthorized, http.StatusTooManyRequests:
+	default:
+		return
+	}
+	// A redirect cannot establish which credential was rejected.
 	if account != nil && (attempt == nil || !sameOpenAIResponsesAuthAttempt(attempt, response.Request, attempt.Header.Get("Authorization"))) {
 		account = nil
 	}
 	response.Request = response.Request.WithContext(context.WithValue(response.Request.Context(),
-		openAIInferenceUnauthorizedAttemptKey{}, openAIInferenceUnauthorizedAttempt{account: account}))
+		openAIInferenceAttemptKey{}, openAIInferenceAttempt{account: account}))
 }
 
-func openAIInferenceUnauthorizedHTTPAttempt(response *http.Response) (openAIInferenceUnauthorizedAttempt, bool) {
-	if response == nil || response.StatusCode != http.StatusUnauthorized || response.Request == nil {
-		return openAIInferenceUnauthorizedAttempt{}, false
+func openAIInferenceHTTPAttempt(response *http.Response) (openAIInferenceAttempt, bool) {
+	if response == nil || response.Request == nil {
+		return openAIInferenceAttempt{}, false
 	}
-	attempt, tracked := response.Request.Context().Value(openAIInferenceUnauthorizedAttemptKey{}).(openAIInferenceUnauthorizedAttempt)
+	attempt, tracked := response.Request.Context().Value(openAIInferenceAttemptKey{}).(openAIInferenceAttempt)
 	return attempt, tracked
+}
+
+func openAIInferenceUnauthorizedHTTPAttempt(response *http.Response) (openAIInferenceAttempt, bool) {
+	if response == nil || response.StatusCode != http.StatusUnauthorized {
+		return openAIInferenceAttempt{}, false
+	}
+	return openAIInferenceHTTPAttempt(response)
 }
 
 // The result says whether this was an inference 401, not whether its account
@@ -59,7 +71,7 @@ func (s *OpenAIGatewayService) handleOpenAIInferenceHTTPError(ctx context.Contex
 	if s.recordOpenAIInferenceHTTPUnauthorized(ctx, response, body) {
 		return true
 	}
-	return s.handleOpenAIAccountUpstreamError(ctx, account, response.StatusCode, response.Header, body, canonicalModel...)
+	return s.handleOpenAIHTTPAccountUpstreamError(ctx, account, response, body, canonicalModel...)
 }
 
 func (s *OpenAIGatewayService) openAIInferenceAccountRepository() OpenAIInferenceAuthErrorRepository {

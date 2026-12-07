@@ -1148,7 +1148,7 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 	} else {
 		accessToken := strings.TrimSpace(account.GetOpenAIAccessToken())
 		if s.openaiGatewayService != nil {
-			accessToken, _, err = s.openaiGatewayService.GetAccessToken(ctx, account)
+			accessToken, _, err = s.openaiGatewayService.getAccessToken(ctx, account, false)
 			if err != nil {
 				return nil, newUpstreamModelSyncUpstreamError("Failed to resolve OpenAI access token", err)
 			}

@@ -752,10 +752,7 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 }
 
 func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {
-	if len(canonicalModel) > 0 {
-		return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody, canonicalModel[0])
-	}
-	return s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, responseBody)
+	return s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, responseBody, canonicalModel...)
 }
 
 func (s *OpenAIGatewayService) handleErrorResponse(
@@ -951,7 +948,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := inference401 || s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, reqModel)
+	shouldDisable := inference401 || s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, reqModel)
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -1183,8 +1180,8 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		modelForCooldown = requestedModel[0]
 	}
 	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp) // already handled in the shared CC pipeline
-	shouldDisable := !inference401 && s.handleOpenAIAccountUpstreamError(
-		c.Request.Context(), account, resp.StatusCode, resp.Header, body, modelForCooldown,
+	shouldDisable := !inference401 && s.handleOpenAIHTTPAccountUpstreamError(
+		c.Request.Context(), account, resp, body, modelForCooldown,
 	)
 	kind := "http_error"
 	if shouldDisable {

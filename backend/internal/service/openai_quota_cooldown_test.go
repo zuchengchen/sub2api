@@ -190,3 +190,55 @@ func TestOpenAIQuotaRecoveryInvalidatesOldWebSocketAndReplicaCooldown(t *testing
 	replica.extendLocalOpenAIQuota(stale.ID, resetAt, now.Add(time.Second))
 	require.Error(t, checkWSTurn())
 }
+
+func TestOpenAIWebSocketTurnRechecksAccountAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		platform    string
+		accountType string
+		plan        string
+		status      string
+		unavailable bool
+	}{
+		{"Free OAuth", PlatformOpenAI, AccountTypeOAuth, " Free ", AccountStatusInactive, true},
+		{"Free setup token", PlatformOpenAI, AccountTypeSetupToken, "free", StatusActive, true},
+		{"paid but still inactive", PlatformOpenAI, AccountTypeOAuth, "plus", AccountStatusInactive, true},
+		{"active paid OAuth", PlatformOpenAI, AccountTypeOAuth, "plus", StatusActive, false},
+		{"OpenAI API key", PlatformOpenAI, AccountTypeAPIKey, "free", StatusActive, false},
+		{"Grok OAuth", PlatformGrok, AccountTypeOAuth, "free", StatusActive, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stale := &Account{ID: 42, Platform: tc.platform, Type: tc.accountType, Status: StatusActive,
+				Schedulable: true, Credentials: map[string]any{"plan_type": "plus"}}
+			cache := &quotaRecoverySnapshotCache{account: stale}
+			gateway := &OpenAIGatewayService{schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
+			turn := []byte(`{"type":"response.create","model":"gpt-5.2","input":"second turn"}`)
+			require.NoError(t, gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2"))
+
+			latest := *stale
+			latest.Status = tc.status
+			latest.Schedulable = tc.status == StatusActive
+			latest.Credentials = map[string]any{"plan_type": tc.plan}
+			cache.account = &latest
+			err := gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2")
+			if !tc.unavailable {
+				require.NoError(t, err)
+				return
+			}
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.Equal(t, http.StatusServiceUnavailable, failure.StatusCode)
+			require.Equal(t, OpenAIUpstreamAccessStateReason, failure.Reason)
+			require.False(t, failure.RetryableOnSameAccount)
+			require.True(t, failure.ShouldRetryNextAccount())
+			retry, wrapped := OpenAIWSCurrentTurnRetryPayload(err)
+			require.True(t, wrapped)
+			require.Equal(t, turn, retry)
+
+			boundTurn := []byte(`{"type":"response.create","model":"gpt-5.2","input":"next","previous_response_id":"resp_bound"}`)
+			retry, wrapped = OpenAIWSCurrentTurnRetryPayload(gateway.quotaFailureForWSTurn(t.Context(), stale, boundTurn, "gpt-5.2"))
+			require.True(t, wrapped)
+			require.Empty(t, retry)
+		})
+	}
+}

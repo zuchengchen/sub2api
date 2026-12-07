@@ -155,6 +155,10 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 		return service.ErrAccountNilInput
 	}
 
+	status, schedulable := account.Status, account.Schedulable
+	if account.IsOpenAIFreePlan() {
+		status, schedulable = service.AccountStatusInactive, false
+	}
 	builder := client.Account.Create().
 		SetName(account.Name).
 		SetNillableNotes(account.Notes).
@@ -164,9 +168,9 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 		SetExtra(normalizeJSONMap(account.Extra)).
 		SetConcurrency(account.Concurrency).
 		SetPriority(account.Priority).
-		SetStatus(account.Status).
+		SetStatus(status).
 		SetErrorMessage(account.ErrorMessage).
-		SetSchedulable(account.Schedulable).
+		SetSchedulable(schedulable).
 		SetAutoPauseOnExpired(account.AutoPauseOnExpired)
 
 	if account.RateMultiplier != nil {
@@ -212,6 +216,8 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *ser
 	account.ID = created.ID
 	account.CreatedAt = created.CreatedAt
 	account.UpdatedAt = created.UpdatedAt
+	account.Status = created.Status
+	account.Schedulable = created.Schedulable
 	return nil
 }
 
@@ -512,6 +518,10 @@ func (r *accountRepository) updateAccount(
 	}
 
 	account.UpdatedAt = updated.UpdatedAt
+	if account.IsOpenAIOAuthLike() && updated.Status == service.AccountStatusInactive {
+		account.Status = updated.Status
+		account.Schedulable = updated.Schedulable
+	}
 	// 普通账号编辑（如 model_mapping / credentials）也需要立即刷新单账号快照，
 	// 否则网关在 outbox worker 延迟或异常时仍可能读到旧配置。
 	if contextTx == nil {
@@ -3659,14 +3669,10 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	if rows > 0 && contextTx == nil {
-		shouldSync := false
-		if updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled) {
-			shouldSync = true
-		}
-		if updates.Schedulable != nil && !*updates.Schedulable {
-			shouldSync = true
-		}
-		if shouldSync {
+		planType, _ := updates.Credentials["plan_type"].(string)
+		if (updates.Status != nil && (*updates.Status == service.StatusError || *updates.Status == service.StatusDisabled || *updates.Status == service.AccountStatusInactive)) ||
+			(updates.Schedulable != nil && !*updates.Schedulable) ||
+			service.NormalizeAccountPlanType(planType) == "free" {
 			r.syncSchedulerAccountSnapshots(baseCtx, ids)
 		}
 	}

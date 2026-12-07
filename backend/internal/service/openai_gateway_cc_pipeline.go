@@ -169,7 +169,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	})
 	shouldDisable := tempUnscheduled || inference401
 	if account.Platform != PlatformGrok && !shouldDisable {
-		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, upstreamModel)
+		shouldDisable = s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, upstreamModel)
 	}
 	return s.newOpenAIAccountFailoverError(
 		account,

@@ -187,6 +187,7 @@ func (r *autoResetTestAccountRepo) UpdateExtra(_ context.Context, id int64, upda
 type autoResetTestQuota struct {
 	usage        *OpenAIQuotaUsage
 	queryCalls   atomic.Int32
+	refreshCalls atomic.Int32
 	onQuery      func()
 	queryErr     error
 	resetResult  *OpenAIQuotaResetResult
@@ -209,6 +210,11 @@ func (q *autoResetTestQuota) QueryUsage(context.Context, int64) (*OpenAIQuotaUsa
 	}
 	copy := *q.usage
 	return &copy, nil
+}
+
+func (q *autoResetTestQuota) queryUsageForRefresh(ctx context.Context, accountID int64) (*OpenAIQuotaUsage, error) {
+	q.refreshCalls.Add(1)
+	return q.QueryUsage(ctx, accountID)
 }
 
 func (q *autoResetTestQuota) CacheResetCreditsSnapshot(context.Context, int64, *OpenAIRateLimitResetCredits) error {
@@ -438,6 +444,20 @@ func TestOpenAIQuotaAutoResetService_UsesLiveUsageBeforeConsuming(t *testing.T) 
 	state := openAIAutoResetStateFromExtra(repo.account.Extra)
 	require.Equal(t, OpenAIAutoResetStatusAvailable, state.Status)
 	require.Equal(t, 20.0, repo.account.Extra["codex_5h_used_percent"])
+}
+
+func TestOpenAIQuotaAutoResetService_SkipsObservedFreePlan(t *testing.T) {
+	svc, repo, quota := newAutoResetEvaluationTest()
+	defer svc.Stop()
+	quota.usage.PlanType = "free"
+	quota.usage.freePlanObserved = true
+	storedUsedPercent := repo.account.Extra["codex_5h_used_percent"]
+	quota.usage.RateLimit.PrimaryWindow.UsedPercent = 99
+
+	require.NoError(t, svc.evaluateAccount(context.Background(), repo.account.ID))
+	require.EqualValues(t, 1, quota.refreshCalls.Load())
+	require.Zero(t, quota.resetCalls.Load())
+	require.Equal(t, storedUsedPercent, repo.account.Extra["codex_5h_used_percent"])
 }
 
 func TestOpenAIQuotaAutoResetService_NoCreditAndFailedReadsDoNotConsume(t *testing.T) {

@@ -834,7 +834,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
 		}
 		if replayGuard.CanReplay(c) && shouldFailover {
-			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
+			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
@@ -1467,10 +1467,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					}
 				}
 				if !clientOutputStarted && shouldFailover && replayGuard.CanReplay(c) {
-					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
+					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp)
 					return true
 				}
-				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
+				s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 					if !clientDisconnected {
