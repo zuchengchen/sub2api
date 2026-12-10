@@ -42,7 +42,7 @@ func TestCodexExecNotificationContinuationProof(t *testing.T) {
 			original := bytes.Clone(body)
 			proof := AnalyzeOpenAIContinuationReplayProof(body)
 			require.True(t, proof.HasCodexExecNotification)
-			require.True(t, proof.CodexExecNotificationContextCovered, "%+v", proof)
+			require.True(t, proof.ToolOutputContextCovered, "%+v", proof)
 			require.False(t, proof.ToolContextUnproven)
 			require.Equal(t, tc.outputs, proof.Outputs)
 			require.NoError(t, ValidateOpenAIContinuationInput(body))
@@ -55,7 +55,7 @@ func TestCodexExecNotificationContinuationProof(t *testing.T) {
 		namespaced := strings.Replace(call, `"name"`, `"namespace":`+scope+`,"name"`, 1)
 		t.Run("default_namespace_"+scope, func(t *testing.T) {
 			require.True(t, isCodexExecNotificationCall(gjson.Parse(namespaced)))
-			require.True(t, AnalyzeOpenAIContinuationReplayProof(request(namespaced, notice1, result)).CodexExecNotificationContextCovered)
+			require.True(t, AnalyzeOpenAIContinuationReplayProof(request(namespaced, notice1, result)).ToolOutputContextCovered)
 		})
 	}
 	t.Run("ordinary_one_to_one", func(t *testing.T) {
@@ -89,7 +89,7 @@ func TestCodexExecNotificationContinuationProof(t *testing.T) {
 			body := request(items...)
 			proof := AnalyzeOpenAIContinuationReplayProof(body)
 			require.True(t, proof.ToolContextUnproven, "%+v", proof)
-			require.False(t, proof.CodexExecNotificationContextCovered)
+			require.False(t, proof.ToolOutputContextCovered)
 			require.Error(t, ValidateOpenAIContinuationInput(body))
 			require.False(t, openAIContinuationProofPermitsReplay(proof))
 		})
@@ -109,8 +109,30 @@ func TestCodexExecNotificationContinuationProof(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			proof := AnalyzeOpenAIContinuationReplayProof(body)
-			require.False(t, proof.CodexExecNotificationContextCovered)
+			require.False(t, proof.ToolOutputContextCovered)
 			require.NoError(t, ValidateOpenAIContinuationInput(body))
+			require.False(t, OpenAIContinuationMaySwitchAccount(body))
+		})
+	}
+}
+
+func TestEncryptedReasoningToolOutputCoverage(t *testing.T) {
+	const reasoning = `{"type":"reasoning","summary":[],"encrypted_content":"synthetic"}`
+	const call = `{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}`
+	const result = `{"type":"function_call_output","call_id":"c","output":"done"}`
+	for _, tc := range []struct {
+		name    string
+		input   []string
+		covered bool
+	}{
+		{"paired", []string{reasoning, call, result}, true},
+		{"missing_call", []string{reasoning, result}, false},
+		{"duplicate_result", []string{reasoning, call, result, result}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"input":[` + strings.Join(tc.input, ",") + `]}`)
+			proof := AnalyzeOpenAIContinuationReplayProof(body)
+			require.Equal(t, tc.covered, openAIInputCoversToolOutputs(proof))
 			require.False(t, OpenAIContinuationMaySwitchAccount(body))
 		})
 	}

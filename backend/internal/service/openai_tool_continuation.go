@@ -206,7 +206,7 @@ type ToolCallOutputContextCoverage struct {
 }
 
 func openAIInputCoversToolOutputs(proof OpenAIContinuationReplayProof) bool {
-	return proof.HasToolOutput && (proof.Verdict == OpenAIContinuationProofInline || proof.CodexExecNotificationContextCovered)
+	return proof.HasToolOutput && (proof.Verdict == OpenAIContinuationProofInline || proof.ToolOutputContextCovered)
 }
 
 // AnalyzeToolCallOutputContextCoverageBytes matches each result to a preceding

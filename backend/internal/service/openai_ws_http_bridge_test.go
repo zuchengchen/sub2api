@@ -768,7 +768,7 @@ func TestOpenAIWSHTTPBridgeFullCustomToolHistoryWithoutPreviousResponseIDDoesNot
 
 	writeAndRead(`{"type":"response.create","model":"gpt-5.1","input":"run pwd"}`)
 	writeAndRead(`{"type":"response.create","model":"gpt-5.1","previous_response_id":"resp_1","input":[{"type":"custom_tool_call_output","call_id":"call_1","output":"first result"}]}`)
-	fullContext := `{"type":"response.create","model":"gpt-5.1","input":[{"type":"custom_tool_call","id":"item_1","call_id":"call_1","name":"exec","input":"pwd"},{"type":"custom_tool_call_output","call_id":"call_1","output":"/tmp"},{"role":"user","content":"continue"}]}`
+	fullContext := `{"type":"response.create","model":"gpt-5.1","input":[{"type":"custom_tool_call","id":"item_1","call_id":"call_1","name":"exec","input":"pwd"},{"type":"custom_tool_call_output","call_id":"call_1","output":"/tmp"},{"type":"reasoning","summary":[],"encrypted_content":"synthetic"},{"role":"user","content":"continue"}]}`
 	writeAndRead(fullContext)
 	writeAndRead(fullContext)
 
@@ -790,7 +790,8 @@ func TestOpenAIWSHTTPBridgeFullCustomToolHistoryWithoutPreviousResponseIDDoesNot
 	require.Equal(t, "first result", continuedInput[2].Get("output").String())
 	for _, body := range upstream.bodies[2:] {
 		input := gjson.GetBytes(body, "input").Array()
-		require.Len(t, input, 3)
+		require.Len(t, input, 4)
+		require.Equal(t, "synthetic", input[2].Get("encrypted_content").String())
 		require.Equal(t, "custom_tool_call", input[0].Get("type").String())
 		require.Equal(t, "call_1", input[0].Get("call_id").String())
 		require.Equal(t, "custom_tool_call_output", input[1].Get("type").String())
