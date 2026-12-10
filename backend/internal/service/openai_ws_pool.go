@@ -314,6 +314,7 @@ type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
 
+	modelAttemptVersion    [32]byte
 	handshakeHeaders       http.Header
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
 	routingAffinity        string
@@ -2773,6 +2774,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	edgeLease.Finish(nil, time.Now())
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
+	pooledConn.modelAttemptVersion = openAIWSModelAttemptVersion(req.Account, credentialOwner, headers, conn)
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)

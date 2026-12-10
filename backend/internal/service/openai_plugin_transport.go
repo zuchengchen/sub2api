@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,24 +20,30 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false)
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false, false)
 }
 
 func (s *OpenAIGatewayService) doOpenAIInferenceUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, account != nil && account.IsOpenAI())
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, account != nil && account.IsOpenAI(), account.IsOpenAICompatible())
 }
 
-func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference bool) (response *http.Response, err error) {
+// Tool endpoints can return the model rejection without establishing an inference 401.
+func (s *OpenAIGatewayService) doOpenAIModelUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false, account.IsOpenAICompatible())
+}
+
+func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference, modelRequest bool) (response *http.Response, err error) {
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err
 	}
 	probeRoute, cooldownProbe := request.Context().Value(openAICooldownAuthProbeKey{}).(openAIAuthProbeProxy)
 	attempt := request
 	var attemptedAccount *Account
-	if inference {
+	if inference || modelRequest {
 		attemptedAccount = s.openAIInferenceAuthAttemptAccount(request.Context(), account, request.Header)
 		defer func() {
-			if err == nil {
+			if err == nil && response != nil && (inference || response.StatusCode == http.StatusOK ||
+				response.StatusCode == http.StatusBadRequest || response.StatusCode == http.StatusBadGateway) {
 				markOpenAIInferenceAuthAttempt(response, attempt, attemptedAccount)
 			}
 		}()
@@ -100,11 +107,11 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	}
 	retry.Header = reloadedHeaders
 	sentAuthorization = reloadedHeaders.Get("Authorization")
-	if inference {
+	if inference || modelRequest {
 		attempt = retry
 		attemptedAccount = nil
 		if valueOrZero(reloadedOwner.ProxyID) == valueOrZero(account.ProxyID) && openAIInferenceBearerMatches(reloadedOwner, retry.Header) {
-			attemptedAccount = snapshotOAuthRefreshAccount(reloadedOwner)
+			attemptedAccount = snapshotOpenAIModelAttemptAccount(reloadedOwner)
 		}
 	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
@@ -144,7 +151,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		_ = response.Body.Close()
 	}
 	retry.Header.Set("Authorization", "Bearer "+token)
-	if inference || responses {
+	if inference || modelRequest || responses {
 		attempt = retry
 		attemptedAccount = nil
 		if valueOrZero(credentialAccount.ProxyID) == valueOrZero(account.ProxyID) {
@@ -272,15 +279,20 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxy
 	if s.pluginManager != nil {
 		response, handled, err := s.pluginManager.RoundTripOpenAIOAuth(request.Context(), request, proxyURL, account)
 		if handled {
-			if response != nil && response.Request == nil {
-				response.Request = request
+			if response != nil {
+				final := response.Request
+				if final == nil {
+					final = request
+				}
+				// Plugins report the input request, not their actual authenticated hop.
+				response.Request = final.WithContext(context.WithValue(final.Context(), openAIModelUnverifiedResponseKey{}, true))
 			}
 			return response, err
 		}
 	}
 	response, err := s.doOpenAIHTTPTransport(request, proxyURL, account, account)
 	if response != nil && response.Request == nil {
-		response.Request = request
+		response.Request = request.WithContext(context.WithValue(request.Context(), openAIModelUnverifiedResponseKey{}, true))
 	}
 	return response, err
 }

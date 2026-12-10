@@ -78,6 +78,10 @@ func (m *openAITokenRuntimeMetricsStore) touchNow() {
 // OpenAITokenCache token cache interface.
 type OpenAITokenCache = TokenCache
 
+type openAICachedInferenceAccountReader interface {
+	GetOpenAICachedInferenceAccount(context.Context, int64) (*Account, error)
+}
+
 // OpenAITokenProvider manages access_token for OpenAI OAuth accounts.
 type OpenAITokenProvider struct {
 	accountRepo        AccountRepository
@@ -189,7 +193,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 	// 1) Try cache first.
 	if p.tokenCache != nil {
 		if token, err := p.tokenCache.GetAccessToken(ctx, cacheKey); err == nil && openAICachedAccessTokenMatchesAccount(account, token) {
-			if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+			if err := p.checkCachedInferenceAccount(ctx, account, inference); err != nil {
 				return "", err
 			}
 			slog.Debug("openai_token_cache_hit", "account_id", account.ID)
@@ -253,7 +257,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 					return "", waitErr
 				}
 				if strings.TrimSpace(token) != "" {
-					if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+					if err := p.checkCachedInferenceAccount(ctx, account, inference); err != nil {
 						return "", err
 					}
 					slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
@@ -287,7 +291,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 				return "", waitErr
 			}
 			if strings.TrimSpace(token) != "" {
-				if err := p.checkCachedInferenceAccount(ctx, account, token, inference); err != nil {
+				if err := p.checkCachedInferenceAccount(ctx, account, inference); err != nil {
 					return "", err
 				}
 				slog.Debug("openai_token_cache_hit_after_wait", "account_id", account.ID)
@@ -355,17 +359,27 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 	return accessToken, nil
 }
 
-func (p *OpenAITokenProvider) checkCachedInferenceAccount(ctx context.Context, account *Account, token string, inference bool) error {
-	if !inference || token == account.GetOpenAIAccessToken() || p.accountRepo == nil {
+func (p *OpenAITokenProvider) checkCachedInferenceAccount(ctx context.Context, account *Account, inference bool) error {
+	if !inference || p.accountRepo == nil {
 		return nil
 	}
-	// An already-selected account can pick up a rotated token from shared
-	// cache after a quota check or refresh disabled it.
-	current, err := p.accountRepo.GetByID(ctx, account.ID)
-	if err == nil && openAIInferenceAccountDisabled(current) {
-		if !sameOpenAIOAuthOwner(account, current) {
-			return errors.New("OpenAI OAuth credential owner changed")
+	// Selection can precede a slot wait. The same bearer may still be
+	// cached when a concurrent request has disabled its account.
+	readAccount := p.accountRepo.GetByID
+	if repo, ok := p.accountRepo.(openAICachedInferenceAccountReader); ok {
+		readAccount = repo.GetOpenAICachedInferenceAccount
+	}
+	current, err := readAccount(ctx, account.ID)
+	if err != nil || current == nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		return errors.New("OpenAI OAuth credential state is unavailable")
+	}
+	if !sameOpenAIOAuthOwner(account, current) {
+		return errors.New("OpenAI OAuth credential owner changed")
+	}
+	if openAIInferenceAccountDisabled(current) {
 		return withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, current)
 	}
 	return nil

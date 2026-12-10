@@ -131,6 +131,99 @@ func (s *AccountRepoSuite) TestDisableOpenAICredentialIfUnchangedSkipsStaleOrUnr
 	}
 }
 
+func (s *AccountRepoSuite) TestOpenAICachedInferenceAccountReadsCommittedIdentity() {
+	proxy := mustCreateProxy(s.T(), s.client, &service.Proxy{Name: "cached inference proxy"})
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "cached inference", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "pro", "access_token": "selected"}, ProxyID: &proxy.ID,
+	})
+	check := func(schedulable bool) {
+		current, err := s.repo.GetOpenAICachedInferenceAccount(s.ctx, account.ID)
+		s.Require().NoError(err)
+		s.Require().Equal(account.ID, current.ID)
+		s.Require().Equal(account.Platform, current.Platform)
+		s.Require().Equal(account.Type, current.Type)
+		s.Require().Equal(account.Credentials, current.Credentials)
+		s.Require().Equal(account.ProxyID, current.ProxyID)
+		s.Require().Equal(schedulable, current.Schedulable)
+		s.Require().Equal(schedulable, current.IsActive())
+	}
+	check(true)
+	s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetStatus(service.AccountStatusInactive).SetSchedulable(false).Exec(s.ctx))
+	check(false)
+	s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetDeletedAt(time.Now()).Exec(s.ctx))
+	_, err := s.repo.GetOpenAICachedInferenceAccount(s.ctx, account.ID)
+	s.Require().ErrorIs(err, service.ErrAccountNotFound)
+}
+
+func (s *AccountRepoSuite) TestDisableOpenAIModelUnavailableAccount() {
+	for _, tc := range []struct {
+		name, platform, accountType string
+		wantDisabled                bool
+	}{
+		{"OAuth", service.PlatformOpenAI, service.AccountTypeOAuth, true},
+		{"OpenAI API key", service.PlatformOpenAI, service.AccountTypeAPIKey, true},
+		{"compatible API key", service.PlatformDeepseek, service.AccountTypeAPIKey, true},
+		{"changed passthrough", service.PlatformOpenAI, service.AccountTypeOAuth, false},
+		{"changed model filter", service.PlatformOpenAI, service.AccountTypeOAuth, false},
+		{"changed mapping", service.PlatformDeepseek, service.AccountTypeAPIKey, false},
+		{"other gateway", service.PlatformAnthropic, service.AccountTypeAPIKey, false},
+	} {
+		s.Run(tc.name, func() {
+			credentials := map[string]any{"model_mapping": map[string]any{"requested": "served"}}
+			makeAccount := func(name string) *service.Account {
+				return mustCreateAccount(s.T(), s.client, &service.Account{
+					Name: name, Platform: tc.platform, Type: tc.accountType,
+					Credentials: credentials, Extra: map[string]any{"openai_passthrough": true},
+				})
+			}
+			account, peer := makeAccount("model unavailable"), makeAccount("healthy peer")
+			attempt, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			update := s.client.Account.UpdateOneID(account.ID)
+			switch tc.name {
+			case "changed passthrough":
+				update.SetExtra(map[string]any{"openai_passthrough": false})
+			case "changed model filter":
+				update.SetExtra(map[string]any{"openai_passthrough": true, "openai_passthrough_model_filter": true})
+			case "changed mapping":
+				update.SetCredentials(map[string]any{"model_mapping": map[string]any{"requested": "replacement"}})
+			default:
+				update.SetExtra(map[string]any{"openai_passthrough": true, "usage_updated": true})
+			}
+			s.Require().NoError(update.Exec(s.ctx))
+			_, err = s.repo.sql.ExecContext(s.ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+			s.Require().NoError(err)
+			cache := &schedulerCacheRecorder{}
+			s.repo.schedulerCache = cache
+			applied, err := s.repo.DisableOpenAIModelUnavailableIfUnchanged(s.ctx, attempt)
+			s.Require().NoError(err)
+			s.Require().Equal(tc.wantDisabled, applied)
+			applied, err = s.repo.DisableOpenAIModelUnavailableIfUnchanged(s.ctx, attempt)
+			s.Require().NoError(err)
+			s.Require().False(applied)
+			stored, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			s.Require().Equal(!tc.wantDisabled, stored.Schedulable)
+			var events int
+			s.Require().NoError(scanSingleRow(s.ctx, s.repo.sql, "SELECT COUNT(*) FROM scheduler_outbox WHERE account_id = $1 AND event_type = $2",
+				[]any{account.ID, service.SchedulerOutboxEventAccountChanged}, &events))
+			if tc.wantDisabled {
+				s.Require().Equal(service.AccountStatusInactive, stored.Status)
+				s.Require().Equal(1, events)
+				s.Require().Len(cache.setAccounts, 1)
+			} else {
+				s.Require().Equal(service.StatusActive, stored.Status)
+				s.Require().Zero(events)
+				s.Require().Empty(cache.setAccounts)
+			}
+			other, err := s.repo.GetByID(s.ctx, peer.ID)
+			s.Require().NoError(err)
+			s.Require().True(other.IsSchedulable())
+		})
+	}
+}
+
 func (s *AccountRepoSuite) TestOpenAIFreePlanObservationCAS() {
 	for _, mode := range []string{"downgrade", "rotated credential", "changed proxy"} {
 		s.Run(mode, func() {

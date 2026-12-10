@@ -254,7 +254,11 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	upstreamMsg string,
 	upstreamBody []byte,
 	alreadyRetried bool,
+	responses ...*http.Response,
 ) ([]byte, string, bool) {
+	if len(responses) > 0 && s.observeOpenAIHTTPModelUnavailable(responses[0], statusCode, upstreamBody) {
+		return currentBody, "", false
+	}
 	if alreadyRetried || !isExplicitOpenAICompactRequest(c, currentBody) ||
 		!isOpenAICompactModelFailure(statusCode, upstreamMsg, upstreamBody) {
 		return currentBody, "", false
@@ -285,7 +289,7 @@ func (s *OpenAIGatewayService) applyOpenAIPassthroughCompactFallbackFromSignal(
 		return body, "", false
 	}
 	retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried,
+		c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, alreadyRetried, resp,
 	)
 	if !retry {
 		return body, "", false
