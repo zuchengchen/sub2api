@@ -1314,7 +1314,7 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 
 func (s *OpenAIGatewayService) getAccessToken(ctx context.Context, account *Account, inference bool) (string, string, error) {
 	if inference && openAIInferenceAccountDisabled(account) {
-		return "", "", errOpenAIInferenceAccountDisabled
+		return "", "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
 	}
 	switch account.Type {
 	case AccountTypeOAuth:

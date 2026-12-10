@@ -12,6 +12,125 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (s *AccountRepoSuite) TestDisableOpenAICredentialIfUnchanged() {
+	for _, mode := range []string{"pro", "setup token without plan", "background refresh error", "inactive but schedulable"} {
+		s.Run(mode, func() {
+			account := &service.Account{
+				Name: "rejected-credential", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Status: service.StatusActive, Schedulable: true, ErrorMessage: "saved diagnosis",
+				Credentials: map[string]any{"access_token": "observed", "plan_type": "pro", "subscription_expires_at": "2027-01-10T00:00:00Z"},
+			}
+			switch mode {
+			case "setup token without plan":
+				account.Type = service.AccountTypeSetupToken
+				delete(account.Credentials, "plan_type")
+			case "inactive but schedulable":
+				account.Status = service.AccountStatusInactive
+			}
+			mustCreateAccount(s.T(), s.client, account)
+			observed, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			peer := mustCreateAccount(s.T(), s.client, &service.Account{
+				Name: "healthy-peer", Platform: observed.Platform, Type: observed.Type, Credentials: observed.Credentials,
+			})
+			expectedMessage := observed.ErrorMessage
+			if mode == "background refresh error" {
+				expectedMessage = "refresh rejected"
+				applied, err := s.repo.SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(s.ctx, account.ID, observed.Credentials, observed.ProxyID, expectedMessage)
+				s.Require().NoError(err)
+				s.Require().True(applied)
+			}
+			_, err = s.repo.sql.ExecContext(s.ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+			s.Require().NoError(err)
+			cache := &schedulerCacheRecorder{}
+			s.repo.schedulerCache = cache
+			applied, err := s.repo.DisableOpenAICredentialIfUnchanged(s.ctx, observed)
+			s.Require().NoError(err)
+			s.Require().True(applied)
+			stored, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			s.Require().Equal(service.AccountStatusInactive, stored.Status)
+			s.Require().False(stored.Schedulable)
+			s.Require().Equal(observed.Credentials, stored.Credentials)
+			s.Require().Equal(expectedMessage, stored.ErrorMessage)
+			peer, err = s.repo.GetByID(s.ctx, peer.ID)
+			s.Require().NoError(err)
+			s.Require().True(peer.IsSchedulable())
+
+			applied, err = s.repo.DisableOpenAICredentialIfUnchanged(s.ctx, observed)
+			s.Require().NoError(err)
+			s.Require().False(applied)
+			s.Require().Len(cache.setAccounts, 1)
+			s.Require().Equal(account.ID, cache.setAccounts[0].ID)
+			s.Require().Equal(service.AccountStatusInactive, cache.setAccounts[0].Status)
+			s.Require().False(cache.setAccounts[0].Schedulable)
+			var events int
+			s.Require().NoError(scanSingleRow(s.ctx, s.repo.sql,
+				"SELECT COUNT(*) FROM scheduler_outbox WHERE event_type = $1 AND account_id = $2",
+				[]any{service.SchedulerOutboxEventAccountChanged, account.ID}, &events))
+			s.Require().Equal(1, events)
+		})
+	}
+}
+
+func (s *AccountRepoSuite) TestDisableOpenAICredentialIfUnchangedSkipsStaleOrUnrelatedAccounts() {
+	for _, mode := range []string{"credential metadata changed", "proxy changed", "reactivated", "type changed", "platform changed", "deleted", "API key", "other platform"} {
+		s.Run(mode, func() {
+			account := &service.Account{
+				Name: "preserved-credential", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+				Status: service.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"access_token": "same", "plan_type": "pro"},
+			}
+			switch mode {
+			case "reactivated":
+				account.Status = service.AccountStatusInactive
+			case "API key":
+				account.Type = service.AccountTypeAPIKey
+			case "other platform":
+				account.Platform = service.PlatformAnthropic
+			}
+			mustCreateAccount(s.T(), s.client, account)
+			if mode == "reactivated" {
+				s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetSchedulable(false).Exec(s.ctx))
+			}
+			observed, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
+			update := s.client.Account.UpdateOneID(account.ID)
+			switch mode {
+			case "credential metadata changed":
+				s.Require().NoError(update.SetCredentials(map[string]any{"access_token": "same", "plan_type": "plus"}).Exec(s.ctx))
+			case "proxy changed":
+				proxy := mustCreateProxy(s.T(), s.client, &service.Proxy{Name: "replacement-proxy"})
+				s.Require().NoError(update.SetProxyID(proxy.ID).Exec(s.ctx))
+			case "reactivated":
+				s.Require().NoError(update.SetStatus(service.StatusActive).SetSchedulable(true).Exec(s.ctx))
+			case "type changed":
+				s.Require().NoError(update.SetType(service.AccountTypeSetupToken).Exec(s.ctx))
+			case "platform changed":
+				s.Require().NoError(update.SetPlatform(service.PlatformAnthropic).Exec(s.ctx))
+			case "deleted":
+				s.Require().NoError(update.SetDeletedAt(time.Now()).Exec(s.ctx))
+			}
+
+			cache := &schedulerCacheRecorder{}
+			s.repo.schedulerCache = cache
+			applied, err := s.repo.DisableOpenAICredentialIfUnchanged(s.ctx, observed)
+			s.Require().NoError(err)
+			s.Require().False(applied)
+			s.Require().Empty(cache.setAccounts)
+			var status string
+			var schedulable bool
+			var events int
+			s.Require().NoError(scanSingleRow(s.ctx, s.repo.sql,
+				"SELECT status, schedulable, (SELECT COUNT(*) FROM scheduler_outbox WHERE account_id = $1) FROM accounts WHERE id = $1",
+				[]any{account.ID}, &status, &schedulable, &events))
+			s.Require().Equal(service.StatusActive, status)
+			s.Require().True(schedulable)
+			s.Require().Zero(events)
+		})
+	}
+}
+
 func (s *AccountRepoSuite) TestOpenAIFreePlanObservationCAS() {
 	for _, mode := range []string{"downgrade", "rotated credential", "changed proxy"} {
 		s.Run(mode, func() {

@@ -147,7 +147,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 		return "", errors.New("not an openai oauth account")
 	}
 	if inference && openAIInferenceAccountDisabled(account) {
-		return "", errOpenAIInferenceAccountDisabled
+		return "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
 	}
 	if p.refreshAPI != nil {
 		if _, rejected := p.refreshAPI.openAIFailures.Load(account.ID); rejected {
@@ -155,10 +155,13 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
 			latest, err := p.accountRepo.GetByID(ctx, account.ID)
-			if inference && openAIInferenceAccountDisabled(latest) {
-				return "", errOpenAIInferenceAccountDisabled
+			if err != nil || !sameOpenAIOAuthOwner(account, latest) {
+				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
-			if err != nil || latest == nil || !sameOpenAIOAuthOwner(account, latest) || !latest.IsActive() {
+			if inference && openAIInferenceAccountDisabled(latest) {
+				return "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, latest)
+			}
+			if !latest.IsActive() {
 				return "", errors.New("OpenAI OAuth credential state is unavailable")
 			}
 			if failure := p.refreshAPI.openAIRejectionForAccount(latest); failure != nil {
@@ -167,7 +170,12 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 					// remains rejected, including inside the proactive refresh window.
 					return latest.GetOpenAIAccessToken(), nil
 				}
-				return "", failure.err
+				if !inference {
+					return "", failure.err
+				}
+				if failure.matchesInferenceAccount(latest) {
+					return "", withOpenAICredentialFailureAccount(failure.err, latest)
+				}
 			}
 			account = latest
 			if p.tokenCache != nil {
@@ -213,10 +221,13 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 		p.metrics.refreshRequests.Add(1)
 		p.metrics.touchNow()
 
-		result, err := p.refreshAPI.RefreshIfNeeded(withOAuthRefreshRequestPath(ctx), account, p.executor, openAITokenRefreshSkew)
+		result, err := p.refreshAPI.refreshIfNeeded(withOAuthRefreshRequestPath(ctx), account, p.executor, openAITokenRefreshSkew, inference)
 		if err != nil {
 			var rejection *openai.RefreshTokenError
 			if errors.As(err, &rejection) && rejection.Permanent {
+				if inference && result != nil {
+					return "", withOpenAICredentialFailureAccount(rejection, result.Account)
+				}
 				return "", rejection
 			}
 			var stateUnavailable *oauthRefreshStateUnavailableError
@@ -286,7 +297,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 	}
 
 	if inference && openAIInferenceAccountDisabled(account) {
-		return "", errOpenAIInferenceAccountDisabled
+		return "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
 	}
 	accessToken := account.GetCredential("access_token")
 	if strings.TrimSpace(accessToken) == "" {
@@ -296,11 +307,11 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 	// 3) Populate cache with TTL.
 	if p.tokenCache != nil {
 		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
-		if inference && openAIInferenceAccountDisabled(latestAccount) {
-			return "", errOpenAIInferenceAccountDisabled
-		}
 		if latestAccount != nil && !sameOpenAIOAuthOwner(account, latestAccount) {
 			return "", errors.New("OpenAI OAuth credential owner changed")
+		}
+		if inference && openAIInferenceAccountDisabled(latestAccount) {
+			return "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, latestAccount)
 		}
 		if isStale && latestAccount != nil {
 			slog.Debug("openai_token_version_stale_use_latest", "account_id", account.ID)
@@ -352,7 +363,10 @@ func (p *OpenAITokenProvider) checkCachedInferenceAccount(ctx context.Context, a
 	// cache after a quota check or refresh disabled it.
 	current, err := p.accountRepo.GetByID(ctx, account.ID)
 	if err == nil && openAIInferenceAccountDisabled(current) {
-		return errOpenAIInferenceAccountDisabled
+		if !sameOpenAIOAuthOwner(account, current) {
+			return errors.New("OpenAI OAuth credential owner changed")
+		}
+		return withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, current)
 	}
 	return nil
 }
