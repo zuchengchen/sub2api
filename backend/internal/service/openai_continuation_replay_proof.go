@@ -28,10 +28,10 @@ type OpenAIContinuationReplayProof struct {
 	HasPreviousResponseID bool
 	HasConversation       bool
 	// Codex exec can send named notifications in addition to its tool result.
-	// Coverage means each tool result can be traced to a call in this input.
-	// It never authorizes a replay, an account switch or removing an anchor.
-	HasCodexExecNotification            bool
-	CodexExecNotificationContextCovered bool
+	HasCodexExecNotification bool
+	// An unanchored turn can supply all of its tool calls even when encrypted
+	// reasoning prevents replaying its history on a different credential.
+	ToolOutputContextCovered bool
 	// A local call/result contradiction is separate from opaque state, which
 	// may be valid on its owning credential but cannot prove portability.
 	ToolContextUnproven bool
@@ -340,9 +340,9 @@ func analyzeResponsesContinuationReplayProof(body []byte, sameOwner bool, wire r
 		if unmatchedOutputAfterAgentMessage {
 			decline("missing_preceding_call")
 		}
-		proof.CodexExecNotificationContextCovered = coveragePossible
 		declineReplay("codex_exec_notification")
 	}
+	proof.ToolOutputContextCovered = proof.HasToolOutput && coveragePossible
 	if proof.Reason != "" {
 		return proof
 	}
