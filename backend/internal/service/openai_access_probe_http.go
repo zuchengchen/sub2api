@@ -68,7 +68,7 @@ func (s *AccountTestService) probeRejectedOpenAIAccess(ctx context.Context, acco
 	if !sentOpenAIAccessTokenMatches(account, authorization) {
 		return openAIAccessProbeResult{outcome: openAIAccessProbeSkipped}
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
+	if isOpenAIHTTPAuthRejection(resp) {
 		return openAIAccessProbeResult{outcome: openAIAccessProbeUnauthorized, authorization: authorization}
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {

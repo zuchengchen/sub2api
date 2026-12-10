@@ -263,6 +263,8 @@ type OpenAIWSIngressHooks struct {
 	TurnStarted             func(turn int, startedAt time.Time)
 	BeforeTurn              func(turn int) error
 	BeforeRequest           func(turn int, payload []byte, originalModel string) error
+	// CheckFrameModel validates client model fields before parser conflicts or model mapping.
+	CheckFrameModel func(turn int, payload []byte) error
 	// ObserveClientTurn receives an admitted turn and the model chosen by
 	// this transport. The handler retains the client frame across retries.
 	ObserveClientTurn func(turn int, raw []byte, upstreamModel string)

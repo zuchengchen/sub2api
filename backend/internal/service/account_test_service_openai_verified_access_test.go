@@ -128,20 +128,32 @@ func TestAccountTestService_OpenAIVerifiesAccessAfterRejectedRefresh(t *testing.
 	}
 }
 
-func TestAccountTestService_OpenAIUnauthorizedRevokesVerifiedAccess(t *testing.T) {
-	account, repo, _, provider := newOpenAIRecoveryFixture()
-	api := provider.refreshAPI
-	api.recordOpenAIRefreshFailure(account, &openai.RefreshTokenError{Permanent: true})
-	api.verifyOpenAIAccessAfterTest(context.Background(), account, api.openAIRejectionForAccount(account), "Bearer "+account.GetOpenAIAccessToken(), nil)
-	gateway := &OpenAIGatewayService{openAITokenProvider: provider}
-	require.False(t, gateway.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-6.2-astra", false))
-	upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
-		resp := newJSONResponse(http.StatusUnauthorized, "{}")
-		resp.Request = req
-		return resp, nil
-	}}
-	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, openaiGatewayService: gateway}
-	ctx, _ := newTestContext()
-	require.Error(t, svc.TestAccountConnection(ctx, account.ID, "gpt-6.2-astra", "", AccountTestModeDefault))
-	require.True(t, gateway.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-6.2-astra", false))
+func TestAccountTestService_OpenAIUnauthorizedRevokesOnlyRejectedCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		body               string
+		credentialRejected bool
+	}{
+		{"credential unauthorized", "{}", true},
+		{"model permission denied", `{"error":{"type":"permission_error","code":"model_access_denied","param":"model"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account, repo, _, provider := newOpenAIRecoveryFixture()
+			api := provider.refreshAPI
+			api.recordOpenAIRefreshFailure(account, &openai.RefreshTokenError{Permanent: true})
+			api.verifyOpenAIAccessAfterTest(context.Background(), account, api.openAIRejectionForAccount(account), "Bearer "+account.GetOpenAIAccessToken(), nil)
+			gateway := &OpenAIGatewayService{openAITokenProvider: provider}
+			require.False(t, gateway.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-6.2-astra", false))
+			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				resp := newJSONResponse(http.StatusUnauthorized, tc.body)
+				resp.Request = req
+				return resp, nil
+			}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, openaiGatewayService: gateway}
+			ctx, _ := newTestContext()
+			require.Error(t, svc.TestAccountConnection(ctx, account.ID, "gpt-6.2-astra", "", AccountTestModeDefault))
+			require.Equal(t, tc.credentialRejected, gateway.isOpenAIAccountRequestRuntimeBlocked(account, "gpt-6.2-astra", false))
+			require.Equal(t, tc.credentialRejected, repo.setError > 0)
+		})
+	}
 }

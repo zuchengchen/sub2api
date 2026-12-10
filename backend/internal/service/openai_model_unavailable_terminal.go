@@ -91,6 +91,7 @@ func writeOpenAIModelUnavailableTerminal(c *gin.Context, actualStatus int, proto
 	if c == nil || c.Writer == nil {
 		return
 	}
+	MarkOpenAIRequestModelRejection(c)
 	turnValue, _ := c.Get(OpsStreamTurnKey)
 	turn, _ := turnValue.(int)
 	if previous, written := c.Get(openAIModelErrorWrittenTurn); written && previous == turn {

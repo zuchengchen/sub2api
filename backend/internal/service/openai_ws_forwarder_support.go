@@ -296,7 +296,8 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if openAIWSMessageShouldParseUsage(eventType, message) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, &observedUsage)
 		}
-		knownParameter := (eventType == "error" || eventType == "response.failed") && openAIWSKnownParameterError(message)
+		knownParameter := (eventType == "error" || eventType == "response.failed") &&
+			(openAIWSKnownParameterError(message) || isOpenAIRequestScopedModelError(http.StatusBadRequest, message))
 		if eventType == "error" && (knownParameter || len(pendingParameterError) > 0) {
 			// Once settlement starts, later bare errors are not an invitation to
 			// replay. Read their authoritative terminal and retain its actual usage.
@@ -482,6 +483,9 @@ func markOpenAIWSClientVisibleFailure(c *gin.Context, eventType string, payload 
 	}
 	code, errType, message := parseOpenAIWSErrorEventFields(payload)
 	status := openAIStreamFailureStatus(payload, message)
+	if isOpenAIRequestScopedModelError(status, payload) {
+		MarkOpenAIRequestModelRejection(c)
+	}
 	if isOpenAIModelUnavailableTerminalEvent(payload) {
 		code, errType, message, status = "model_not_found", "invalid_request_error", OpenAIModelUnavailableClientMessage, http.StatusBadRequest
 	}
@@ -610,6 +614,9 @@ func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx cont
 func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) bool {
 	message := extractOpenAISSEErrorMessage(payload)
 	status := openAIStreamFailureStatus(payload, message)
+	if isOpenAIRequestScopedModelError(status, payload) {
+		return false
+	}
 	switch status {
 	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
 		s.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload, message, headers, canonicalModel)

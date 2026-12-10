@@ -7,9 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -53,7 +59,7 @@ func TestOAuthReliabilityModelUnavailablePassthroughPoolCannotReplayProgress(t *
 	}
 }
 
-func TestOAuthReliabilityModelUnavailablePassthroughZeroUsageKeepsExistingBudget(t *testing.T) {
+func TestOAuthReliabilityModelUnavailablePassthroughZeroUsageStopsReplay(t *testing.T) {
 	for _, extra := range []string{"", `,"usage":{"input_tokens":0,"output_tokens":0}`, `,"output":[]`, `,"metadata":{"usage_estimate":999}`} {
 		for _, status := range []int{400, 502} {
 			t.Run(fmt.Sprintf("status=%d/%s", status, extra), func(t *testing.T) {
@@ -62,12 +68,10 @@ func TestOAuthReliabilityModelUnavailablePassthroughZeroUsageKeepsExistingBudget
 				result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4-mini","instructions":"test","input":"fixture","stream":false}`))
 				require.Nil(t, result)
 				var failover *UpstreamFailoverError
-				require.ErrorAs(t, err, &failover)
-				require.True(t, IsOpenAIModelUnavailableFailover(failover))
-				require.False(t, failover.RetryableOnSameAccount)
-				require.True(t, failover.ShouldRetryNextAccount())
+				require.Error(t, err)
+				require.False(t, errors.As(err, &failover))
 				require.Len(t, upstream.bodies, 1)
-				require.False(t, c.Writer.Written())
+				require.Equal(t, http.StatusBadRequest, c.Writer.Status())
 			})
 		}
 	}
@@ -103,7 +107,7 @@ func TestOAuthReliabilityModelUnavailableStreamProgressRemainsTerminal(t *testin
 	}
 }
 
-func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
+func TestOpenAIModelUnavailableNativeWebSocketPreservesAccount(t *testing.T) {
 	for _, usage := range []string{"", oauthReliabilityModelUsage} {
 		t.Run(fmt.Sprintf("metered=%t", usage != ""), func(t *testing.T) {
 			account := newOpenAIOAuthNamespaceTestAccount()
@@ -112,9 +116,7 @@ func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
 			result, err, dials := oauthReliabilityNativeBoundaryTurnWithAccount(t, []openAIWSClientConn{conn}, false, nil, account, repo)
 			require.Error(t, err)
 			require.Equal(t, 1, dials)
-			require.Len(t, repo.attempts, 1)
-			require.Equal(t, account.ID, repo.attempts[0].ID)
-			require.False(t, repo.accounts[0].IsSchedulable())
+			require.True(t, repo.accounts[0].IsSchedulable())
 			var closeErr *OpenAIWSClientCloseError
 			require.ErrorAs(t, err, &closeErr, "the native client has already received its terminal")
 			require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())
@@ -124,6 +126,93 @@ func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
 			} else {
 				require.Equal(t, 11, result.Usage.InputTokens)
 			}
+		})
+	}
+}
+
+func TestOpenAIModelUnavailableSessionUpdateRejectsRawModelBeforeForward(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	groupKey := &APIKey{Group: &Group{Platform: PlatformOpenAI}}
+	account := passthroughLifecycleAccount()
+	server, serverErr := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(*gin.Context) *OpenAIWSIngressHooks {
+		return &OpenAIWSIngressHooks{CheckFrameModel: func(_ int, payload []byte) error {
+			for _, model := range requestmodel.FromBodyCandidates("/v1/realtime/client_secrets", "application/json", payload) {
+				if IsOpenAIGroupClaudeRequest(groupKey, model) {
+					return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIGroupClaudeRequestMessage(model), nil)
+				}
+			}
+			return nil
+		}}
+	})
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer client.CloseNow()
+	require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+	upstream.Send(`{"type":"response.completed","response":{"id":"resp_1","model":"gpt-5.1","status":"completed","output":[]}}`)
+	_, err := readPassthroughLifecycleFrame(t, client, time.Second)
+	require.NoError(t, err)
+	allowed := `{"type":"session.update","session":{"model":"gpt-5.1"}}`
+	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(allowed)))
+	require.JSONEq(t, allowed, string(requirePassthroughUpstreamWrite(t, upstream, time.Second)))
+
+	denied := `{"type":"session.update","session":{"model":"gpt-5.1","MODEL":"claude-sonnet-4"}}`
+	require.NoError(t, client.Write(ctx, coderws.MessageBinary, []byte(denied)))
+	_, err = readPassthroughLifecycleFrame(t, client, time.Second)
+	var closed coderws.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, coderws.StatusPolicyViolation, closed.Code)
+	require.Equal(t, OpenAIGroupClaudeRequestMessage("claude-sonnet-4"), closed.Reason)
+	select {
+	case err := <-serverErr:
+		var closeErr *OpenAIWSClientCloseError
+		require.ErrorAs(t, err, &closeErr)
+	case <-ctx.Done():
+		t.Fatal("websocket relay did not finish")
+	}
+	require.Empty(t, upstream.writes)
+	require.True(t, account.IsSchedulable())
+}
+
+func TestOpenAIModelUnavailableWebSocketHandshakeStopsRetryAndPreservesOAuth(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"type":"permission_error","param":"model","code":"model_access_denied"}}`))
+			}))
+			t.Cleanup(upstream.Close)
+			account, stored, executor, provider := newOpenAIRecoveryFixture()
+			repo := &openAIWSRecoveryAccountRepo{openAIRecoveryRepo: stored}
+			account.Extra = map[string]any{"responses_websockets_v2_enabled": true, "openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool}
+			cfg := passthroughLifecycleConfig()
+			cfg.Gateway.OpenAIWS.OAuthEnabled = true
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(&openAIRecoveryLocalDialer{url: "ws" + strings.TrimPrefix(upstream.URL, "http") + "/responses"})
+			t.Cleanup(pool.Close)
+			httpCalls := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openAITokenProvider: provider, openaiWSPool: pool,
+				openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), httpUpstream: httpCalls, tiboRouteDisabled: true}
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			c, _ := newOpenAIUpstreamErrorTestContext(t)
+			result, err := svc.Forward(ctx, c, account, []byte(`{"model":"gpt-6.2-sol","stream":false,"input":"hi"}`))
+			require.Nil(t, result)
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.True(t, IsOpenAIModelUnavailableFailover(failure))
+			require.False(t, failure.ShouldRetryNextAccount())
+			require.Empty(t, httpCalls.requests)
+			require.EqualValues(t, 1, calls.Load())
+			require.Zero(t, executor.calls.Load())
+			require.Zero(t, stored.setError)
+			require.True(t, stored.account.IsSchedulable())
 		})
 	}
 }

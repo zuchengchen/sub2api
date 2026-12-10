@@ -1,6 +1,8 @@
 package routes
 
 import (
+	"bytes"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,42 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIGroupRejectsIncomingClaudeBeforeGatewayDispatch(t *testing.T) {
+	router := newGatewayRoutesTestRouterWithGroup(allowlistGroup(service.PlatformOpenAI, true, "*"))
+	const model = "AnThRoPiC/ClAuDe-Opus-5.5"
+	for _, path := range []string{
+		"/v1/chat/completions", "/chat/completions", "/v1/messages", "/v1/messages/count_tokens",
+		"/v1/responses", "/responses", "/v1/responses/compact", "/v1/responses/input_tokens",
+		"/backend-api/codex/responses", "/backend-api/codex/responses/compact",
+		"/v1/embeddings", "/v1/alpha/search", "/v1/images/generations", "/v1/images/generations/async",
+		"/v1/live", "/backend-api/codex/realtime/calls",
+	} {
+		t.Run(path, func(t *testing.T) {
+			body := `{"model":"gpt-example","Model":"` + model + `"}`
+			if strings.Contains(path, "live") || strings.Contains(path, "realtime") {
+				body = `{"session":{"model":"` + model + `"}}`
+			}
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), model)
+			require.Contains(t, w.Body.String(), "invalid_request_error")
+		})
+	}
+	var form bytes.Buffer
+	writer := multipart.NewWriter(&form)
+	require.NoError(t, writer.WriteField("model", "claude-opus-5.5"))
+	require.NoError(t, writer.Close())
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &form)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "claude-opus-5.5")
+}
 
 func newGatewayRoutesTestRouterWithGroup(group *service.Group) *gin.Engine {
 	gin.SetMode(gin.TestMode)

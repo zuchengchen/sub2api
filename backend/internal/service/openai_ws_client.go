@@ -198,7 +198,6 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	if resp != nil {
 		respHeaders = cloneHeader(resp.Header)
 	}
-	wrapped.authAttemptChanged = !openAIWSHandshakeMatchesRequest(targetURL, headers, resp)
 	wrapped.conn = conn
 	return wrapped, 0, respHeaders, nil
 }
@@ -339,9 +338,8 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
-	authAttemptChanged bool
-	conn               *coderws.Conn
-	upstreamPings      atomic.Int64
+	conn          *coderws.Conn
+	upstreamPings atomic.Int64
 }
 
 func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {

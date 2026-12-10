@@ -285,8 +285,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if !gjson.ValidBytes(trimmed) {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
 		}
+		if hooks != nil && hooks.CheckFrameModel != nil {
+			if err := hooks.CheckFrameModel(turn, trimmed); err != nil {
+				return openAIWSClientPayload{}, err
+			}
+		}
 		// 帧内重复字段会让这里 gjson 读到的首个值与后续重编码/上游读到的值分叉
-		// （GHSA-p3r4-jcm3-2hph），在读取任何字段之前拒绝。
+		// （GHSA-p3r4-jcm3-2hph），在解析或改写上游请求之前拒绝。
 		if field, conflict := requestmodel.ConflictingField("application/json", trimmed); conflict {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
 		}
@@ -1087,6 +1092,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return acquireTurnLease(turn, preferred, forcePreferredConn, forceNewConn)
 		}
 		if acquireErr != nil {
+			var modelDialErr *openAIWSDialError
+			if errors.As(acquireErr, &modelDialErr) && modelDialErr != nil && isOpenAIRequestScopedModelError(modelDialErr.StatusCode, modelDialErr.ResponseBody) {
+				recordOpenAIWSDialRejected(c, account, acquireErr)
+				return nil, newOpenAIUpstreamFailoverError(modelDialErr.StatusCode, modelDialErr.ResponseHeaders, modelDialErr.ResponseBody, acquireErr.Error(), false)
+			}
 			if cookieWS {
 				acquireErr = openAICookieWSUnavailableFailover(acquireErr)
 			}
@@ -1720,7 +1730,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				if turnInterrupt.ready() {
 					if isOpenAIModelUnavailableTerminalEvent(upstreamMessage) {
-						s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
+						MarkOpenAIRequestModelRejection(c)
 						lease.MarkBroken()
 						setOpsUpstreamError(c, http.StatusSwitchingProtocols, OpenAIModelUnavailableClientMessage, "")
 						return settledTerminal(), NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)

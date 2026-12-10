@@ -458,6 +458,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			}
 			return nil, &agentIdentityTaskRecoveredError{}
 		}
+		var dialErr *openAIWSDialError
+		if errors.As(err, &dialErr) && dialErr != nil && isOpenAIRequestScopedModelError(dialErr.StatusCode, dialErr.ResponseBody) {
+			recordOpenAIWSDialRejected(c, account, err)
+			return nil, newOpenAIUpstreamFailoverError(dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, err.Error(), false)
+		}
 		s.handleOpenAIWSDialTransientFailure(ctx, account, mappedModel, err)
 		recordOpenAIWSDialRejected(c, account, err)
 		dialStatus, dialClass, dialCloseStatus, dialCloseReason, dialRespServer, dialRespVia, dialRespCFRay, dialRespReqID := summarizeOpenAIWSDialError(err)
@@ -482,8 +487,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			wsPath,
 			proxyURL != "",
 		)
-		var dialErr *openAIWSDialError
-		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
+		if dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 			s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, dialErr.ResponseHeaders, dialErr.ResponseBody, mappedModel)
 			if _, ok := openAIQuotaSignal(account, dialErr.StatusCode, dialErr.ResponseBody); ok {
 				return nil, s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, err.Error(), true, false)
@@ -648,7 +652,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				}
 				switch {
 				case isOpenAIModelUnavailableTerminalEvent(safePayload):
-					s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
 					writeOpenAIModelUnavailableTerminal(c, http.StatusSwitchingProtocols, openAIModelErrorResponses)
 				case isOpenAIContextWindowError(message, safePayload):
 					WriteOpenAIResponsesContextLengthExceeded(c, message)
@@ -1352,7 +1355,7 @@ readLoop:
 		parameterErrorCode, parameterErrorType, parameterErrorMessage := parseOpenAIWSErrorEventFields(message)
 		parameterFallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(parameterErrorCode, parameterErrorType, parameterErrorMessage)
 		if eventType == "error" && len(message) <= maxOpenAIErrorNormalizationBytes &&
-			openAIStreamFailureStatus(message, parameterErrorMessage) == http.StatusBadRequest &&
+			(openAIStreamFailureStatus(message, parameterErrorMessage) == http.StatusBadRequest || isOpenAIRequestScopedModelError(http.StatusBadRequest, message)) &&
 			parameterFallbackReason != "previous_response_not_found" && parameterFallbackReason != openAIWSFallbackReasonInvalidEncryptedContent &&
 			!isOpenAIContextWindowError(parameterErrorMessage, message) && GetOpsCyberPolicy(c) == nil {
 			// Keep parameter errors private until their authoritative terminal:
@@ -1614,7 +1617,7 @@ readLoop:
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
 			if isOpenAIModelUnavailableTerminalEvent(message) {
-				s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
+				MarkOpenAIRequestModelRejection(c)
 				upstreamTerminalEvent = "response.failed"
 				lease.MarkBroken()
 				if !clientDisconnected {

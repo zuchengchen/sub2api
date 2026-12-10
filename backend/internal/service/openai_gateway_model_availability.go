@@ -23,6 +23,14 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 	requestedModel string,
 	platform string,
 ) ModelAvailabilityDiagnosis {
+	return s.diagnoseOpenAIModelAvailability(ctx, groupID, requestedModel, platform, false)
+}
+
+func (s *OpenAIGatewayService) DiagnoseCompactModelAvailabilityForPlatform(ctx context.Context, groupID *int64, requestedModel, platform string) ModelAvailabilityDiagnosis {
+	return s.diagnoseOpenAIModelAvailability(ctx, groupID, requestedModel, platform, true)
+}
+
+func (s *OpenAIGatewayService) diagnoseOpenAIModelAvailability(ctx context.Context, groupID *int64, requestedModel, platform string, requireCompact bool) ModelAvailabilityDiagnosis {
 	if s == nil {
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
@@ -62,14 +70,19 @@ func (s *OpenAIGatewayService) DiagnoseModelAvailabilityForPlatform(
 			!accountSupportsOpenAICapabilities(ctx, &accounts[i], "", OpenAIImagesCapabilityBasic, requestedModel) {
 			continue
 		}
-		if isRetiredOpenAISubscriptionModel(&accounts[i], resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, false)) {
+		target := resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, requireCompact)
+		if accounts[i].RejectsOpenAICodexModel(target) {
+			diag.UnsupportedCodexModel = target
+			continue
+		}
+		if isRetiredOpenAISubscriptionModel(&accounts[i], target) {
 			diag.HasRetiredSubscriptionModel = true
 		}
 		// Mirrors the per-candidate filter used during account selection
 		// (openai_account_scheduler.isAccountRequestCompatible): empty
 		// model_mapping accepts everything; otherwise the explicit / wildcard
 		// mapping must match.
-		if accounts[i].IsModelSupported(requestedModel) {
+		if supportsOpenAIRequestModel(&accounts[i], requestedModel, requireCompact) {
 			diag.HasModelSupport = true
 			return diag
 		}

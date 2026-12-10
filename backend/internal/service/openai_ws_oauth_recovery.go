@@ -125,7 +125,7 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	}
 	lease, err := pool.Acquire(ctx, initial)
 	var dialErr *openAIWSDialError
-	if err == nil || !errors.As(err, &dialErr) || dialErr.StatusCode != http.StatusUnauthorized || ctx.Err() != nil {
+	if err == nil || !errors.As(err, &dialErr) || !isOpenAIUnauthorizedError(dialErr.StatusCode, dialErr.ResponseBody) || ctx.Err() != nil {
 		return lease, err
 	}
 	headers, owner, recovered := s.reloadOpenAIOAuthHeaders(ctx, request.Account, request.Headers)
@@ -139,7 +139,7 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	retry.Headers = headers
 	retry.ForceNewConn = true
 	lease, err = pool.Acquire(ctx, retry)
-	if err == nil || !errors.As(err, &dialErr) || dialErr.StatusCode != http.StatusUnauthorized || ctx.Err() != nil {
+	if err == nil || !errors.As(err, &dialErr) || !isOpenAIUnauthorizedError(dialErr.StatusCode, dialErr.ResponseBody) || ctx.Err() != nil {
 		return lease, err
 	}
 	headers, owner, recovered = s.recoverOpenAIOAuthHeaders(ctx, owner, headers)
@@ -149,7 +149,7 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	request.Headers = headers
 	retry.Headers = headers
 	lease, err = pool.Acquire(ctx, retry)
-	if err != nil && errors.As(err, &dialErr) && dialErr.StatusCode == http.StatusUnauthorized && openAIWSDialAuthAttemptUnchanged(dialErr) {
+	if err != nil && errors.As(err, &dialErr) && isOpenAIUnauthorizedError(dialErr.StatusCode, dialErr.ResponseBody) && openAIWSDialAuthAttemptUnchanged(dialErr) {
 		rejected := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")
 		if capture := retry.captureUnauthorizedAttempt; capture != nil {
 			if capture.rejected != nil {

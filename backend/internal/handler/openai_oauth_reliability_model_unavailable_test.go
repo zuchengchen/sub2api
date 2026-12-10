@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -87,17 +86,24 @@ type oauthReliabilityModelAccountRepo struct {
 	disableCalls []int64
 }
 
-func (r *oauthReliabilityModelAccountRepo) DisableOpenAIModelUnavailableIfUnchanged(_ context.Context, attempted *service.Account) (bool, error) {
-	r.disableCalls = append(r.disableCalls, attempted.ID)
-	for i := range r.accounts {
-		account := &r.accounts[i]
-		if account.ID == attempted.ID && account.Schedulable && account.Type == attempted.Type &&
-			account.Platform == attempted.Platform && reflect.DeepEqual(account.Credentials, attempted.Credentials) && reflect.DeepEqual(account.ProxyID, attempted.ProxyID) {
-			account.Status, account.Schedulable = service.AccountStatusInactive, false
-			return true, nil
-		}
+func (r *oauthReliabilityModelAccountRepo) SetSchedulable(_ context.Context, id int64, schedulable bool) error {
+	if !schedulable {
+		r.disableCalls = append(r.disableCalls, id)
 	}
-	return false, nil
+	return nil
+}
+
+func (r *oauthReliabilityModelAccountRepo) SetError(_ context.Context, id int64, _ string) error {
+	r.disableCalls = append(r.disableCalls, id)
+	return nil
+}
+
+func (r *oauthReliabilityModelAccountRepo) requireHealthy(t *testing.T) {
+	t.Helper()
+	require.Empty(t, r.disableCalls)
+	for _, account := range r.accounts {
+		require.True(t, account.IsSchedulable(), "account %d", account.ID)
+	}
 }
 
 func oauthReliabilityModelHandler(t *testing.T, upstream service.HTTPUpstream, passthrough, ws bool) (*OpenAIGatewayHandler, *openAIWSUsageHandlerUsageLogRepoStub) {
@@ -149,6 +155,11 @@ func oauthReliabilityModelHandlerWithAccounts(t *testing.T, upstream service.HTT
 
 func oauthReliabilityModelRequest(t *testing.T, route string, stream bool, ctx context.Context) (*gin.Context, *httptest.ResponseRecorder) {
 	t.Helper()
+	return oauthReliabilityModelRequestForModel(t, route, "gpt-5.6-sol", stream, ctx)
+}
+
+func oauthReliabilityModelRequestForModel(t *testing.T, route, model string, stream bool, ctx context.Context) (*gin.Context, *httptest.ResponseRecorder) {
+	t.Helper()
 	c, recorder := newOpenAIResponsesFailoverTestContext(t, ctx)
 	key, _ := middleware2.GetAPIKeyFromContext(c)
 	key.Group.AllowMessagesDispatch = true
@@ -158,7 +169,7 @@ func oauthReliabilityModelRequest(t *testing.T, route string, stream bool, ctx c
 	} else if route == "messages" {
 		path, input = "/v1/messages", `"max_tokens":32,"messages":[{"role":"user","content":"synthetic request"}]`
 	}
-	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":"gpt-5.6-sol","stream":%t,%s}`, stream, input))).WithContext(ctx)
+	c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":%q,"stream":%t,%s}`, model, stream, input))).WithContext(ctx)
 	c.Request.Header.Set("Content-Type", "application/json")
 	return c, recorder
 }
@@ -174,58 +185,108 @@ func oauthReliabilityRunModelHandler(h *OpenAIGatewayHandler, c *gin.Context, ro
 	}
 }
 
-func TestOAuthReliabilityModelUnavailableHandlerRoutesAndExhaustion(t *testing.T) {
+func TestOAuthReliabilityModelUnavailableHandlerRoutesStopWithHealthyAccounts(t *testing.T) {
 	for _, route := range []string{"responses", "passthrough", "chat", "messages"} {
 		for _, status := range []int{400, 502} {
 			for _, stream := range []bool{false, true} {
-				for _, scenario := range []string{"next_account_success", "all_accounts_reject", "zero_switch_budget"} {
-					t.Run(fmt.Sprintf("%s/%d/stream=%t/%s", route, status, stream, scenario), func(t *testing.T) {
-						upstream := &oauthReliabilityModelHandlerUpstream{status: status, body: oauthReliabilityHandlerModelDetail, succeedSecond: scenario == "next_account_success"}
-						h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, route == "passthrough", false)
-						if scenario == "zero_switch_budget" {
-							h.maxAccountSwitches = 0
-						}
-						c, recorder := oauthReliabilityModelRequest(t, route, stream, context.Background())
-						oauthReliabilityRunModelHandler(h, c, route)
-						ids, models := upstream.calls()
-						if scenario == "zero_switch_budget" {
-							require.Equal(t, []int64{1}, ids)
-						} else {
-							require.Equal(t, []int64{1, 2}, ids, "one attempt per credential, including pool-mode API key")
-						}
-						for _, model := range models {
-							require.Equal(t, "gpt-5.6-sol", model, "account failover never substitutes the requested model")
-						}
-						wantDisabled := []int64{1}
-						if scenario == "all_accounts_reject" {
-							wantDisabled = []int64{1, 2}
-						}
-						require.Equal(t, wantDisabled, repo.disableCalls, "disable each rejected attempt once before failover")
-						require.False(t, repo.accounts[0].IsSchedulable())
-						require.Equal(t, scenario != "all_accounts_reject", repo.accounts[1].IsSchedulable())
-						if scenario == "next_account_success" {
-							require.Equal(t, http.StatusOK, recorder.Code)
-							require.Contains(t, recorder.Body.String(), "model available on the next credential")
-							require.NotContains(t, recorder.Body.String(), "model_not_found")
-							require.Len(t, usage.created, 1, "only the successful attempt records usage")
-							log := <-usage.created
-							require.Equal(t, int64(2), log.AccountID)
-							require.Equal(t, 7, log.InputTokens+log.CacheReadTokens)
-							require.Equal(t, 2, log.OutputTokens)
-						} else {
-							require.Equal(t, http.StatusBadRequest, recorder.Code)
-							require.True(t, json.Valid(recorder.Body.Bytes()))
-							require.Equal(t, "model_not_found", gjson.Get(recorder.Body.String(), "error.code").String())
-							require.Equal(t, "model", gjson.Get(recorder.Body.String(), "error.param").String())
-							require.Equal(t, "invalid_request_error", gjson.Get(recorder.Body.String(), "error.type").String())
-							require.Equal(t, status, c.GetInt(service.OpsUpstreamStatusCodeKey))
-							require.Empty(t, usage.created, "rejected attempts without usage do not create bills")
-						}
-					})
-				}
+				t.Run(fmt.Sprintf("%s/%d/stream=%t", route, status, stream), func(t *testing.T) {
+					upstream := &oauthReliabilityModelHandlerUpstream{status: status, body: oauthReliabilityHandlerModelDetail, succeedSecond: true}
+					h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, route == "passthrough", false)
+					c, recorder := oauthReliabilityModelRequest(t, route, stream, context.Background())
+					oauthReliabilityRunModelHandler(h, c, route)
+					ids, models := upstream.calls()
+					require.Equal(t, []int64{1}, ids)
+					require.Equal(t, []string{"gpt-5.6-sol"}, models)
+					repo.requireHealthy(t)
+					require.Equal(t, http.StatusBadRequest, recorder.Code)
+					require.Equal(t, "model_not_found", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
+					require.Equal(t, "model", gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
+					require.Equal(t, "invalid_request_error", gjson.GetBytes(recorder.Body.Bytes(), "error.type").String())
+					require.Equal(t, status, c.GetInt(service.OpsUpstreamStatusCodeKey))
+					require.Empty(t, usage.created)
+				})
 			}
 		}
 	}
+}
+
+func TestCodexForeignModelEligibilityAtHTTPEntry(t *testing.T) {
+	const model = "claude-opus-5.5"
+	for _, route := range []string{"responses", "passthrough", "chat", "messages"} {
+		for _, compatibleKey := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/compatible_key=%t", route, compatibleKey), func(t *testing.T) {
+				upstream := &oauthReliabilityModelHandlerUpstream{succeedSecond: true}
+				h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, route == "passthrough", false)
+				if !compatibleKey {
+					repo.accounts[1].Type = service.AccountTypeSetupToken
+				}
+				c, recorder := oauthReliabilityModelRequestForModel(t, route, model, false, context.Background())
+				key, _ := middleware2.GetAPIKeyFromContext(c)
+				// Messages normally maps the Opus family to GPT. A configured
+				// literal foreign target must receive the same Codex validation.
+				key.Group.MessagesDispatchModelConfig.ExactModelMappings = map[string]string{model: model}
+				oauthReliabilityRunModelHandler(h, c, route)
+				ids, models := upstream.calls()
+				repo.requireHealthy(t)
+				require.Empty(t, models)
+				require.Empty(t, ids)
+				require.Empty(t, usage.created)
+				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+				require.Equal(t, "model_not_found", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
+				require.Equal(t, "model", gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
+				require.Contains(t, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String(), model)
+				require.Zero(t, c.GetInt(service.OpsUpstreamStatusCodeKey))
+			})
+		}
+	}
+}
+
+func TestCodexForeignModelChannelMapping(t *testing.T) {
+	const foreign = "claude-opus-5.5"
+	for _, route := range []string{"responses", "passthrough", "chat"} {
+		t.Run(route, func(t *testing.T) {
+			denied := oauthReliabilityRunLiteChannelMappedHandler(t, route, "team-alias", foreign, false, false, false)
+			require.Equal(t, http.StatusBadRequest, denied.recorder.Code, denied.diagnostic())
+			require.Empty(t, denied.upstream.bodies)
+			require.Contains(t, denied.recorder.Body.String(), foreign)
+			allowed := oauthReliabilityRunLiteChannelMappedHandler(t, route, foreign, "gpt-5.6-sol", false, false, false)
+			require.Equal(t, http.StatusBadRequest, allowed.recorder.Code, allowed.diagnostic())
+			require.Empty(t, allowed.upstream.bodies)
+			require.Contains(t, allowed.recorder.Body.String(), foreign)
+			gpt := oauthReliabilityRunLiteChannelMappedHandler(t, route, "team-alias", "gpt-5.6-sol", false, false, false)
+			require.Equal(t, http.StatusOK, gpt.recorder.Code, gpt.diagnostic())
+			require.Len(t, gpt.upstream.bodies, 1)
+		})
+	}
+}
+
+func TestCompositeGroupAcceptsClaudeOnCompatibleUpstream(t *testing.T) {
+	const model = "claude-opus-5.5"
+	upstream := &oauthReliabilityModelHandlerUpstream{succeedSecond: true}
+	h, _, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, false)
+	ctx := service.WithResolvedTargetPlatform(context.Background(), service.PlatformOpenAI)
+	c, recorder := oauthReliabilityModelRequestForModel(t, "responses", model, false, ctx)
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.Platform = service.PlatformComposite
+	h.Responses(c)
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	ids, models := upstream.calls()
+	require.Equal(t, []int64{2}, ids)
+	require.Equal(t, []string{model}, models)
+	repo.requireHealthy(t)
+}
+
+func TestOpenAIGroupRejectsClaudeBeforeMessagesDispatch(t *testing.T) {
+	upstream := &oauthReliabilityModelHandlerUpstream{status: http.StatusOK, body: "data: " + oauthReliabilityHandlerModelSuccess + "\n\n"}
+	h, _, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, false)
+	c, recorder := oauthReliabilityModelRequestForModel(t, "messages", "claude-opus-5.5", false, context.Background())
+	key, _ := middleware2.GetAPIKeyFromContext(c)
+	key.Group.MessagesDispatchModelConfig.OpusMappedModel = "gpt-5.6-sol"
+	h.Messages(c)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	ids, _ := upstream.calls()
+	require.Empty(t, ids)
+	repo.requireHealthy(t)
 }
 
 func TestOAuthReliabilityModelUnavailableHandlerUnknownAndCanceledControls(t *testing.T) {
@@ -255,19 +316,19 @@ func TestOAuthReliabilityModelUnavailableHandlerUnknownAndCanceledControls(t *te
 	}
 }
 
-func TestOpenAIModelUnavailableSkipsDisabledAccountOnNextRequest(t *testing.T) {
+func TestOpenAIModelUnavailableAccountServesNextRequest(t *testing.T) {
 	upstream := &oauthReliabilityModelHandlerUpstream{status: http.StatusBadRequest, body: oauthReliabilityHandlerModelError, succeedSecond: true}
 	h, _, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, false)
-	for range 2 {
-		c, recorder := oauthReliabilityModelRequest(t, "responses", false, context.Background())
-		h.Responses(c)
-		require.Equal(t, http.StatusOK, recorder.Code)
-	}
+	c, first := oauthReliabilityModelRequest(t, "responses", false, context.Background())
+	h.Responses(c)
+	require.Equal(t, http.StatusBadRequest, first.Code)
+	upstream.status, upstream.body = http.StatusOK, "data: "+oauthReliabilityHandlerModelSuccess+"\n\n"
+	c, second := oauthReliabilityModelRequestForModel(t, "responses", "gpt-6.2-sol", false, context.Background())
+	h.Responses(c)
+	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
 	ids, _ := upstream.calls()
-	require.Equal(t, []int64{1, 2, 2}, ids)
-	require.Equal(t, []int64{1}, repo.disableCalls)
-	require.False(t, repo.accounts[0].IsSchedulable())
-	require.True(t, repo.accounts[1].IsSchedulable())
+	require.Equal(t, []int64{1, 1}, ids)
+	repo.requireHealthy(t)
 }
 
 func TestOpenAIModelUnavailableWithoutSelectedAccount(t *testing.T) {
@@ -291,7 +352,7 @@ func TestOpenAIModelUnavailableInsideHTTP200JSON(t *testing.T) {
 			h.Responses(c)
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Equal(t, service.OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
-			require.Equal(t, []int64{1}, repo.disableCalls)
+			repo.requireHealthy(t)
 			require.True(t, repo.accounts[1].IsSchedulable())
 		})
 	}
@@ -330,12 +391,7 @@ func TestOpenAIModelUnavailablePreservesReplacementAndUnattributedAccounts(t *te
 			h.Responses(c)
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Equal(t, service.OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
-			for _, account := range repo.accounts {
-				require.True(t, account.IsSchedulable())
-			}
-			if upstream.responseRequest != nil {
-				require.Empty(t, repo.disableCalls)
-			}
+			repo.requireHealthy(t)
 		})
 	}
 }
@@ -413,7 +469,7 @@ func TestOAuthReliabilityModelUnavailableFullHandlerAfterHeadersDoesNotReplay(t 
 				oauthReliabilityRunModelHandler(h, c, route)
 				ids, _ := upstream.calls()
 				require.Equal(t, []int64{1}, ids, "a committed downstream response cannot switch credentials")
-				require.Equal(t, []int64{1}, repo.disableCalls)
+				repo.requireHealthy(t)
 				require.Equal(t, http.StatusOK, recorder.Code)
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), `"param":"model"`))
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), `"code":"model_not_found"`))
@@ -437,7 +493,7 @@ func TestOAuthReliabilityModelUnavailableHTTPHandlerNeverReplaysMeteredFailure(t
 				oauthReliabilityRunModelHandler(h, c, route)
 				ids, _ := upstream.calls()
 				require.Equal(t, []int64{1}, ids)
-				require.Equal(t, []int64{1}, repo.disableCalls)
+				repo.requireHealthy(t)
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), "model_not_found"), "one authoritative terminal")
 				require.Len(t, usage.created, 1, "metered failure settles once")
 				log := <-usage.created
@@ -449,29 +505,96 @@ func TestOAuthReliabilityModelUnavailableHTTPHandlerNeverReplaysMeteredFailure(t
 	}
 }
 
-func TestOAuthReliabilityModelUnavailableNativeWSHandlerExhaustion(t *testing.T) {
-	for _, status := range []int{400, 502} {
-		for _, succeeds := range []bool{false, true} {
-			t.Run(fmt.Sprintf("status=%d/second_succeeds=%t", status, succeeds), func(t *testing.T) {
-				upstream := &oauthReliabilityModelHandlerUpstream{status: status, body: oauthReliabilityHandlerModelError, succeedSecond: succeeds}
-				h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, true)
-				seed, _ := oauthReliabilityModelRequest(t, "responses", true, context.Background())
-				key, _ := middleware2.GetAPIKeyFromContext(seed)
-				done := make(chan *gin.Context, 1)
-				router := gin.New()
-				router.GET("/v1/responses", func(c *gin.Context) {
-					c.Set(string(middleware2.ContextKeyAPIKey), key)
-					c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: key.User.ID, Concurrency: 0})
-					h.ResponsesWebSocket(c)
-					done <- c
-				})
-				server := httptest.NewServer(router)
-				t.Cleanup(server.Close)
-				client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+func dialOAuthReliabilityModelWS(t *testing.T, h *OpenAIGatewayHandler) (*websocket.Conn, <-chan *gin.Context) {
+	t.Helper()
+	seed, _ := oauthReliabilityModelRequest(t, "responses", true, context.Background())
+	key, _ := middleware2.GetAPIKeyFromContext(seed)
+	done := make(chan *gin.Context, 1)
+	router := gin.New()
+	router.GET("/v1/responses", func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyAPIKey), key)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: key.User.ID, Concurrency: 0})
+		h.ResponsesWebSocket(c)
+		done <- c
+	})
+	server := httptest.NewServer(router)
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(8*time.Second)))
+	return client, done
+}
+
+func TestOpenAIGroupRejectsClaudeWSSessionUpdateBeforeUpstream(t *testing.T) {
+	const model = "anthropic/claude-opus-5.5"
+	for _, payload := range []string{
+		`{"type":"session.update","model":"gpt-5.4","session":{"model":"anthropic/claude-opus-5.5"}}`,
+		`{"type":"session.update","session":{"model":"gpt-5.4","Model":"anthropic/claude-opus-5.5"}}`,
+	} {
+		t.Run(payload, func(t *testing.T) {
+			runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
+				firstPayload: `{"type":"response.create","model":"gpt-5.4","stream":false}`,
+				midPayload:   payload, group: wsAllowlistGroup(false),
+				ingressMode: service.OpenAIWSIngressModePassthrough, midFrameCloseExpected: true,
+				midRejectedModel: model, closeReason: "requested model unavailable",
+			})
+		})
+	}
+}
+
+func TestOpenAIGroupRejectsSubsequentClaudeWSTurnBeforeUpstream(t *testing.T) {
+	const claude = "eu.anthropic.claude-sonnet-5-5"
+	for _, payload := range []string{
+		`{"type":"response.create","model":"eu.anthropic.claude-sonnet-5-5","input":"two"}`,
+		`{"type":"response.create","model":"gpt-5.6-sol","Model":"eu.anthropic.claude-sonnet-5-5","input":"two"}`,
+	} {
+		t.Run(payload, func(t *testing.T) {
+			upstream := &oauthReliabilityModelHandlerUpstream{status: http.StatusOK, body: "data: " + oauthReliabilityHandlerModelSuccess + "\n\n"}
+			h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, true)
+			client, done := dialOAuthReliabilityModelWS(t, h)
+			require.NoError(t, client.WriteJSON(map[string]any{"type": "response.create", "model": "gpt-5.6-sol", "input": "one"}))
+			for {
+				_, frame, err := client.ReadMessage()
 				require.NoError(t, err)
-				t.Cleanup(func() { _ = client.Close() })
-				require.NoError(t, client.SetReadDeadline(time.Now().Add(8*time.Second)))
-				require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-5.6-sol","input":"synthetic request"}`)))
+				if gjson.GetBytes(frame, "type").String() == "response.completed" {
+					break
+				}
+			}
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(payload)))
+			_, frame, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, int(gjson.GetBytes(frame, "status").Int()), string(frame))
+			require.Equal(t, "model", gjson.GetBytes(frame, "error.param").String())
+			require.Contains(t, gjson.GetBytes(frame, "error.message").String(), claude)
+			_, _, err = client.ReadMessage()
+			require.True(t, websocket.IsCloseError(err, websocket.ClosePolicyViolation), "%v", err)
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Fatal("WebSocket handler did not finish")
+			}
+			ids, _ := upstream.calls()
+			require.Equal(t, []int64{1}, ids)
+			require.Len(t, usage.created, 1, "the first successful turn is settled once")
+			repo.requireHealthy(t)
+		})
+	}
+}
+
+func TestOAuthReliabilityModelUnavailableNativeWSHandlerStops(t *testing.T) {
+	for _, status := range []int{400, 502} {
+		for _, local := range []bool{false, true} {
+			t.Run(fmt.Sprintf("status=%d/local=%t", status, local), func(t *testing.T) {
+				upstream := &oauthReliabilityModelHandlerUpstream{status: status, body: oauthReliabilityHandlerModelError, succeedSecond: true}
+				h, usage, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, true)
+				model := "gpt-5.6-sol"
+				if local {
+					model = "claude-opus-5.5"
+					repo.accounts[1].Type = service.AccountTypeSetupToken
+				}
+				client, done := dialOAuthReliabilityModelWS(t, h)
+				require.NoError(t, client.WriteJSON(map[string]any{"type": "response.create", "model": model, "input": "synthetic request"}))
 				var frames [][]byte
 				var terminalErr error
 				for {
@@ -494,24 +617,26 @@ func TestOAuthReliabilityModelUnavailableNativeWSHandlerExhaustion(t *testing.T)
 					t.Fatal("native WS handler did not stop")
 				}
 				ids, models := upstream.calls()
-				require.Equal(t, []int64{1, 2}, ids)
-				require.Equal(t, []string{"gpt-5.6-sol", "gpt-5.6-sol"}, models)
 				require.Len(t, frames, 1)
-				if succeeds {
-					require.Equal(t, []int64{1}, repo.disableCalls)
-					require.Equal(t, "response.completed", gjson.GetBytes(frames[0], "type").String())
-					require.Len(t, usage.created, 1)
+				repo.requireHealthy(t)
+				require.True(t, websocket.IsCloseError(terminalErr, websocket.ClosePolicyViolation), "error=%v", terminalErr)
+				require.Equal(t, 400, int(gjson.GetBytes(frames[0], "status").Int()))
+				require.Equal(t, "model_not_found", gjson.GetBytes(frames[0], "error.code").String())
+				require.Equal(t, "model", gjson.GetBytes(frames[0], "error.param").String())
+				streamErr, ok := service.GetOpsStreamError(c)
+				require.True(t, ok)
+				require.Equal(t, 400, streamErr.IntendedStatus)
+				require.Empty(t, usage.created)
+				if local {
+					require.Empty(t, ids)
+					require.Contains(t, gjson.GetBytes(frames[0], "error.message").String(), model)
+					require.Zero(t, streamErr.UpstreamStatus)
+					require.True(t, streamErr.RequestScoped)
+					require.False(t, streamErr.CountTowardsSLA)
 				} else {
-					require.Equal(t, []int64{1, 2}, repo.disableCalls)
-					require.True(t, websocket.IsCloseError(terminalErr, websocket.ClosePolicyViolation), "error=%v", terminalErr)
-					require.Equal(t, 400, int(gjson.GetBytes(frames[0], "status").Int()))
-					require.Equal(t, "model_not_found", gjson.GetBytes(frames[0], "error.code").String())
-					require.Equal(t, "model", gjson.GetBytes(frames[0], "error.param").String())
-					streamErr, ok := service.GetOpsStreamError(c)
-					require.True(t, ok)
-					require.Equal(t, 400, streamErr.IntendedStatus)
+					require.Equal(t, []int64{1}, ids)
+					require.Equal(t, []string{model}, models)
 					require.Equal(t, status, streamErr.UpstreamStatus)
-					require.Empty(t, usage.created)
 				}
 			})
 		}
@@ -563,7 +688,7 @@ func TestOAuthReliabilityModelUnavailableHTTPStatusUsageSettlesOnce(t *testing.T
 						oauthReliabilityRunModelHandler(h, c, route)
 						ids, _ := upstream.calls()
 						require.Equal(t, []int64{1}, ids, "provider-metered model rejection cannot authorize a second execution")
-						require.Equal(t, []int64{1}, repo.disableCalls)
+						repo.requireHealthy(t)
 						require.Equal(t, http.StatusBadRequest, recorder.Code)
 						require.Equal(t, "model_not_found", gjson.Get(recorder.Body.String(), "error.code").String())
 						require.Equal(t, "model", gjson.Get(recorder.Body.String(), "error.param").String())

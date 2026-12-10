@@ -124,37 +124,26 @@ func TestOAuthReliabilityModelUnavailablePolicyCannotRestoreReplay(t *testing.T)
 						c, recorder := oauthReliabilityModelRequest(t, route, stream, ctx)
 						oauthReliabilityRunModelHandler(h, c, route)
 						ids, _ := upstream.calls()
-						if evidence == "no_progress" {
-							require.Equal(t, []int64{1, 2}, ids, "configured policy retains safe account failover")
-							require.Equal(t, http.StatusOK, recorder.Code)
-						} else {
-							require.Equal(t, []int64{1}, ids, "policy state cannot override execution or cancellation evidence")
-							if !strings.HasPrefix(evidence, "canceled_") {
-								require.Equal(t, http.StatusBadRequest, recorder.Code)
-								require.Equal(t, "model_not_found", gjson.Get(recorder.Body.String(), "error.code").String())
-								require.Equal(t, "model", gjson.Get(recorder.Body.String(), "error.param").String())
-								require.Equal(t, status, c.GetInt(service.OpsUpstreamStatusCodeKey))
-							}
+						require.Equal(t, []int64{1}, ids, "request-scoped rejection may not rotate credentials")
+						if !strings.HasPrefix(evidence, "canceled_") {
+							require.Equal(t, http.StatusBadRequest, recorder.Code)
+							require.Equal(t, "model_not_found", gjson.Get(recorder.Body.String(), "error.code").String())
+							require.Equal(t, "model", gjson.Get(recorder.Body.String(), "error.param").String())
+							require.Equal(t, status, c.GetInt(service.OpsUpstreamStatusCodeKey))
 						}
-						if evidence == "tool_output" || evidence == "canceled_no_progress" {
+						if evidence != "usage" && evidence != "canceled_usage" {
 							require.Empty(t, usage.created, "output or cancellation evidence must not fabricate token usage")
 						} else {
 							require.Len(t, usage.created, 1)
 							log := <-usage.created
-							if evidence == "no_progress" {
-								require.Equal(t, int64(2), log.AccountID)
-								require.Equal(t, 7, log.InputTokens+log.CacheReadTokens)
-								require.Equal(t, 2, log.OutputTokens)
-							} else {
-								require.Equal(t, int64(1), log.AccountID)
-								require.Equal(t, 11, log.InputTokens+log.CacheReadTokens)
-								require.Equal(t, 4, log.CacheReadTokens)
-								require.Equal(t, 3, log.OutputTokens)
-							}
+							require.Equal(t, int64(1), log.AccountID)
+							require.Equal(t, 11, log.InputTokens+log.CacheReadTokens)
+							require.Equal(t, 4, log.CacheReadTokens)
+							require.Equal(t, 3, log.OutputTokens)
 						}
 						repo.mu.Lock()
-						require.Equal(t, []int64{1}, repo.modelAccountID, "the existing configured model policy still records its hit")
-						require.Equal(t, []string{"gpt-5.6-sol"}, repo.modelKeys)
+						require.Empty(t, repo.modelAccountID)
+						require.Empty(t, repo.modelKeys)
 						require.Zero(t, repo.accountBlocks, "a model-specific refusal cannot disable the whole account")
 						require.Empty(t, repo.stateContextErrors, "policy persistence must survive request cancellation")
 						require.Zero(t, repo.stateWithoutDeadline, "policy persistence remains bounded")
