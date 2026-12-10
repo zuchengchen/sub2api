@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,51 @@ import (
 
 const oauthReliabilityModelError = `{"type":"invalid_request_error","code":"unsupported_model","param":"model","message":"synthetic upstream detail"}`
 const oauthReliabilityModelUsage = `{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":4}}`
+
+type openAIModelUnavailableAccountRepo struct {
+	stubOpenAIAccountRepo
+	attempts []*Account
+}
+
+func newOpenAIModelUnavailableAccountRepo(account *Account) *openAIModelUnavailableAccountRepo {
+	return &openAIModelUnavailableAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*snapshotOAuthRefreshAccount(account)}}}
+}
+
+func (r *openAIModelUnavailableAccountRepo) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *Account) (bool, error) {
+	r.attempts = append(r.attempts, snapshotOAuthRefreshAccount(attempted))
+	current, err := r.GetByID(ctx, attempted.ID)
+	if err != nil {
+		return false, err
+	}
+	if current.Type != attempted.Type || current.Platform != attempted.Platform || !reflect.DeepEqual(current.Credentials, attempted.Credentials) ||
+		!reflect.DeepEqual(current.ProxyID, attempted.ProxyID) || !current.Schedulable {
+		return false, nil
+	}
+	current.Status, current.Schedulable = AccountStatusInactive, false
+	return true, nil
+}
+
+func TestOpenAIModelUnavailableDisablesSelectedPassthroughAccount(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeSetupToken} {
+		t.Run(accountType, func(t *testing.T) {
+			svc, account, c, recorder, upstream := oauthReliabilityModelUnavailableForwardFixture(t, true, true)
+			account.Type = accountType
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			svc.accountRepo = repo
+			result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"deepseek-v4-pro","instructions":"test","input":"hi","stream":false}`))
+			require.Nil(t, result)
+			require.Error(t, err)
+			var failover *UpstreamFailoverError
+			require.False(t, errors.As(err, &failover))
+			require.Empty(t, upstream.requests)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Equal(t, OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
+			require.Len(t, repo.attempts, 1)
+			require.Equal(t, account.ID, repo.attempts[0].ID)
+			require.False(t, repo.accounts[0].IsSchedulable())
+		})
+	}
+}
 
 func TestOAuthReliabilityModelUnavailableTerminalUsageEvidence(t *testing.T) {
 	for _, body := range []string{
@@ -171,6 +217,8 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 		account := newOpenAIOAuthNamespaceTestAccount()
 		account.Extra["responses_websockets_v2_enabled"] = true
 		account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+		repo := newOpenAIModelUnavailableAccountRepo(account)
+		svc.accountRepo = repo
 		body := []byte(fmt.Sprintf(`{"model":"gpt-5.2","stream":%t,"input":"hi"}`, stream))
 		c := newOpenAIWSExecutionScopeTestContext(nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -184,6 +232,9 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 		require.Equal(t, 4, result.Usage.CacheReadInputTokens)
 		require.Equal(t, 3, result.Usage.OutputTokens)
 		require.Empty(t, upstream.bodies)
+		require.Len(t, repo.attempts, 1)
+		require.Equal(t, account.Credentials, repo.attempts[0].Credentials)
+		require.False(t, repo.accounts[0].IsSchedulable())
 		capture.mu.Lock()
 		require.Len(t, capture.writes, 1)
 		capture.mu.Unlock()
@@ -193,6 +244,46 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 		streamErr, ok := GetOpsStreamError(c)
 		require.True(t, ok)
 		require.Equal(t, 400, streamErr.IntendedStatus)
+	}
+}
+
+func TestOpenAIModelUnavailablePooledWebSocketKeepsDialCredential(t *testing.T) {
+	cfg := newOpenAIWSExecutionScopeTestConfig()
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+	cfg.Gateway.OpenAIWS.StoreDisabledConnMode = openAIWSStoreDisabledConnModeOff
+	completed := []byte(`{"type":"response.completed","response":{"id":"resp_model_anchor","status":"completed","model":"gpt-5.6-sol","output":[],"usage":{"input_tokens":1,"output_tokens":0}}}`)
+	failed := []byte(`{"type":"response.failed","response":{"status":"failed","output":[],"error":` + oauthReliabilityModelError + `,"usage":` + oauthReliabilityModelUsage + `}}`)
+	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{&openAIWSCaptureConn{events: [][]byte{completed, failed}}}}
+	pool := newOpenAIWSConnPool(cfg)
+	pool.setClientDialerForTest(dialer)
+	t.Cleanup(pool.Close)
+	account := newOpenAIOAuthNamespaceTestAccount()
+	account.Credentials["chatgpt_user_id"] = "synthetic-model-user"
+	account.Extra["responses_websockets_v2_enabled"] = true
+	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+	repo := newOpenAIModelUnavailableAccountRepo(account)
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openaiWSPool: pool, httpUpstream: &httpUpstreamRecorder{}, toolCorrector: NewCodexToolCorrector(), tiboRouteDisabled: true}
+	request := []byte(`{"model":"gpt-5.6-sol","stream":false,"input":"hi","prompt_cache_key":"model-credential-test"}`)
+	headers := map[string]string{"session-id": "model-credential-session"}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	result, err := svc.Forward(ctx, newOpenAIWSExecutionScopeTestContext(headers), account, request)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Empty(t, repo.attempts)
+
+	current := snapshotOAuthRefreshAccount(account)
+	current.Credentials["refresh_token"] = "replacement-refresh-token"
+	repo.accounts[0] = *current
+	result, err = svc.Forward(ctx, newOpenAIWSExecutionScopeTestContext(headers), current, request)
+	require.Error(t, err)
+	require.Equal(t, 1, dialer.DialCount(), "the second turn used the first turn's connection: %v", err)
+	require.NotNil(t, result, "the second turn must reach its upstream model rejection: %v", err)
+	require.Equal(t, 11, result.Usage.InputTokens)
+	require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot disable the replacement credential")
+	for _, attempt := range repo.attempts {
+		require.Equal(t, account.Credentials, attempt.Credentials)
 	}
 }
 

@@ -747,7 +747,14 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 	if s != nil {
 		cfg = s.cfg
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, openAIUpstreamErrorBodyReadLimitForConfig(cfg)))
+	limit := openAIUpstreamErrorBodyReadLimitForConfig(cfg)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if int64(len(body)) > limit {
+		return body[:limit]
+	}
+	if err == nil && resp.StatusCode != http.StatusOK {
+		s.observeOpenAIHTTPModelUnavailable(resp, resp.StatusCode, body)
+	}
 	return body
 }
 

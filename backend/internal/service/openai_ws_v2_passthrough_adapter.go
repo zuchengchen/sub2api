@@ -894,6 +894,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	oauthRecoveryStep := 0
 	var oauthCredentialOwner *Account
 	var upstreamConn openAIWSClientConn
+	var modelAttemptVersion [32]byte
 	statusCode := 0
 	var handshakeHeaders http.Header
 	for {
@@ -910,6 +911,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}, headers, dialer)
 		cancelDial()
 		if err == nil {
+			modelAttemptVersion = openAIWSModelAttemptVersion(account, attempted, sentHeaders, upstreamConn)
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError
@@ -1456,6 +1458,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				quotaTerminal := eventType == "error" || (eventType == "response.failed" && hardQuota)
 				isPreOutputRateLimit := quotaTerminal && !wroteDownstream && guard.CanReplay(c) && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
 				_, failureModel := usageMeta.turnModels(initialUpstreamModel)
+				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && isOpenAIModelUnavailableTerminalEvent(payload) {
+					s.disableOpenAIWSModelUnavailable(ctx, account, modelAttemptVersion)
+					failureAccountSideEffectsApplied = true
+				}
 				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
 					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, failureModel, handshakeHeaders, payload)
 				}

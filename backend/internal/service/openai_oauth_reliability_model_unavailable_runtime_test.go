@@ -102,3 +102,28 @@ func TestOAuthReliabilityModelUnavailableStreamProgressRemainsTerminal(t *testin
 		}
 	}
 }
+
+func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
+	for _, usage := range []string{"", oauthReliabilityModelUsage} {
+		t.Run(fmt.Sprintf("metered=%t", usage != ""), func(t *testing.T) {
+			account := newOpenAIOAuthNamespaceTestAccount()
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			conn := &openAIWSCaptureConn{events: [][]byte{[]byte(oauthReliabilityContractFailed(oauthReliabilityModelError, usage))}}
+			result, err, dials := oauthReliabilityNativeBoundaryTurnWithAccount(t, []openAIWSClientConn{conn}, false, nil, account, repo)
+			require.Error(t, err)
+			require.Equal(t, 1, dials)
+			require.Len(t, repo.attempts, 1)
+			require.Equal(t, account.ID, repo.attempts[0].ID)
+			require.False(t, repo.accounts[0].IsSchedulable())
+			var closeErr *OpenAIWSClientCloseError
+			require.ErrorAs(t, err, &closeErr, "the native client has already received its terminal")
+			require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())
+			require.NotNil(t, result)
+			if usage == "" {
+				require.Zero(t, result.Usage.InputTokens)
+			} else {
+				require.Equal(t, 11, result.Usage.InputTokens)
+			}
+		})
+	}
+}

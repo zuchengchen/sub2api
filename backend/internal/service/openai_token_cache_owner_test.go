@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,6 +185,43 @@ func TestOpenAIInferenceRejectsRotatedTokenForDisabledAccount(t *testing.T) {
 	token, err = provider.GetAccessToken(ctx, current)
 	require.NoError(t, err)
 	require.Equal(t, current.GetOpenAIAccessToken(), token)
+}
+
+func TestOpenAIInferenceRechecksSelectedAccountOnSameTokenCacheHit(t *testing.T) {
+	ctx := context.Background()
+	selected := newOpenAIOAuthNamespaceTestAccount()
+	selected.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeOff
+	current := snapshotOAuthRefreshAccount(selected)
+	current.Status, current.Schedulable = AccountStatusInactive, false
+	current.Credentials["plan_type"] = "free"
+	repo := &openAIAccountRepoStub{account: current}
+	cache := newOpenAITokenCacheStub()
+	cache.tokens[OpenAITokenCacheKey(selected)] = selected.GetOpenAIAccessToken()
+	goodResponse := newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"id":"resp_ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}`)
+	upstream := &httpUpstreamRecorder{resp: goodResponse}
+	gateway := newOpenAIRejectedFieldTestService(upstream)
+	gateway.openAITokenProvider = NewOpenAITokenProvider(&codexOAuthOwnerRepo{stub: repo}, cache, nil)
+	body := []byte(`{"model":"gpt-5.4-mini","input":"hello","stream":false}`)
+
+	// The scheduler selected the account before the slot wait. Its bearer
+	// remains in Redis while the database already excludes the account.
+	_, err := gateway.Forward(ctx, newOpenAIRejectedFieldTestContext(body), selected, body)
+	require.Len(t, upstream.requests, 0)
+	var disabled *UpstreamFailoverError
+	require.ErrorAs(t, err, &disabled)
+	require.Equal(t, OpenAIUpstreamAccessStateReason, disabled.Reason)
+	require.Equal(t, OpenAICredentialUnavailableClientMessage, disabled.ClientMessage)
+	require.EqualValues(t, 1, atomic.LoadInt32(&repo.getCalled))
+
+	// A fresh selection after reauthorization can use the new credential.
+	current.Status, current.Schedulable = StatusActive, true
+	current.Credentials["plan_type"] = "pro"
+	current.Credentials["access_token"] = "replacement-oauth-token"
+	cache.tokens[OpenAITokenCacheKey(current)] = current.GetOpenAIAccessToken()
+	_, err = gateway.Forward(ctx, newOpenAIRejectedFieldTestContext(body), current, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.requests, 1)
+	require.Equal(t, "Bearer "+current.GetOpenAIAccessToken(), upstream.lastReq.Header.Get("Authorization"))
 }
 
 type codexOAuthOwnerWaitCache struct {

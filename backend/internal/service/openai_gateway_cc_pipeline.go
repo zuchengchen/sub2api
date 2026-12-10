@@ -97,6 +97,9 @@ func (s *OpenAIGatewayService) readOpenAIUpstreamErrorWithCompleteness(resp *htt
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	complete := readErr == nil && int64(len(respBody)) <= limit
+	if complete && resp.StatusCode != http.StatusOK {
+		s.observeOpenAIHTTPModelUnavailable(resp, resp.StatusCode, respBody)
+	}
 	if int64(len(respBody)) > limit {
 		respBody = respBody[:limit]
 	}

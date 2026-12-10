@@ -648,6 +648,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				}
 				switch {
 				case isOpenAIModelUnavailableTerminalEvent(safePayload):
+					s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
 					writeOpenAIModelUnavailableTerminal(c, http.StatusSwitchingProtocols, openAIModelErrorResponses)
 				case isOpenAIContextWindowError(message, safePayload):
 					WriteOpenAIResponsesContextLengthExceeded(c, message)
@@ -1613,6 +1614,7 @@ readLoop:
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
 			if isOpenAIModelUnavailableTerminalEvent(message) {
+				s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
 				upstreamTerminalEvent = "response.failed"
 				lease.MarkBroken()
 				if !clientDisconnected {

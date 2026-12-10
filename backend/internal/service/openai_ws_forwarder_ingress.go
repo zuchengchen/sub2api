@@ -1720,6 +1720,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				if turnInterrupt.ready() {
 					if isOpenAIModelUnavailableTerminalEvent(upstreamMessage) {
+						s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttemptVersion)
 						lease.MarkBroken()
 						setOpsUpstreamError(c, http.StatusSwitchingProtocols, OpenAIModelUnavailableClientMessage, "")
 						return settledTerminal(), NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)
