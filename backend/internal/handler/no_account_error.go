@@ -144,6 +144,10 @@ func classifyNoAccountError(
 	result := diagnose(ctx, apiKey.GroupID, routingModel, platform)
 	if result.HasAccountsInPool && !result.HasModelSupport {
 		if result.UnsupportedCodexModel != "" {
+			if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite && service.OpenAIImagesEndpointFromContext(ctx) {
+				// Composite image routes can use a compatible provider when an eligible key becomes available.
+				return fallback
+			}
 			return noAccountErrorClassification{
 				Status: http.StatusBadRequest, ErrType: "invalid_request_error", ModelNotFound: true,
 				Message: service.OpenAICodexUnsupportedModelMessage(result.UnsupportedCodexModel),
