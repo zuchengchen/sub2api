@@ -117,6 +117,21 @@ func openAIWSDialAuthAttemptUnchanged(err error) bool {
 	return !errors.As(err, &handshakeErr) || handshakeErr == nil || !handshakeErr.authAttemptChanged
 }
 
+func openAIWSHandshakeMatchesRequest(targetURL string, headers http.Header, response *http.Response) bool {
+	target, err := url.Parse(targetURL)
+	if err != nil || response == nil {
+		return false
+	}
+	switch target.Scheme {
+	case "ws":
+		target.Scheme = "http"
+	case "wss":
+		target.Scheme = "https"
+	}
+	attempt := &http.Request{Method: http.MethodGet, URL: target, Header: headers}
+	return sameOpenAIResponsesAuthAttempt(attempt, response.Request, headers.Get("Authorization"))
+}
+
 type openAIWSProxyClientEntry struct {
 	client           *http.Client
 	lastUsedUnixNano int64
@@ -172,17 +187,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		}
 		handshakeErr := &openAIWSHandshakeError{Body: body, Err: err}
 		if status == http.StatusUnauthorized {
-			handshakeErr.authAttemptChanged = true
-			if target, parseErr := url.Parse(targetURL); parseErr == nil {
-				switch target.Scheme {
-				case "ws":
-					target.Scheme = "http"
-				case "wss":
-					target.Scheme = "https"
-				}
-				attempt := &http.Request{Method: http.MethodGet, URL: target, Header: headers}
-				handshakeErr.authAttemptChanged = !sameOpenAIResponsesAuthAttempt(attempt, resp.Request, headers.Get("Authorization"))
-			}
+			handshakeErr.authAttemptChanged = !openAIWSHandshakeMatchesRequest(targetURL, headers, resp)
 		}
 		return nil, status, respHeaders, handshakeErr
 	}
@@ -193,6 +198,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	if resp != nil {
 		respHeaders = cloneHeader(resp.Header)
 	}
+	wrapped.authAttemptChanged = !openAIWSHandshakeMatchesRequest(targetURL, headers, resp)
 	wrapped.conn = conn
 	return wrapped, 0, respHeaders, nil
 }
@@ -333,8 +339,9 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
-	conn          *coderws.Conn
-	upstreamPings atomic.Int64
+	authAttemptChanged bool
+	conn               *coderws.Conn
+	upstreamPings      atomic.Int64
 }
 
 func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {

@@ -145,6 +145,10 @@ func (c *oauthReliabilityCancelNativeConn) ReadMessage(ctx context.Context) ([]b
 }
 
 func oauthReliabilityNativeBoundaryTurn(t *testing.T, conns []openAIWSClientConn, previous bool, requestCtx context.Context) (*OpenAIForwardResult, error, int) {
+	return oauthReliabilityNativeBoundaryTurnWithAccount(t, conns, previous, requestCtx, newOpenAIOAuthNamespaceTestAccount(), nil)
+}
+
+func oauthReliabilityNativeBoundaryTurnWithAccount(t *testing.T, conns []openAIWSClientConn, previous bool, requestCtx context.Context, account *Account, repo AccountRepository) (*OpenAIForwardResult, error, int) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	if previous {
@@ -175,8 +179,7 @@ func oauthReliabilityNativeBoundaryTurn(t *testing.T, conns []openAIWSClientConn
 	defer pool.Close()
 	dialer := &openAIWSQueueDialer{conns: conns}
 	pool.setClientDialerForTest(dialer)
-	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: &httpUpstreamRecorder{}, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool, tiboRouteDisabled: true}
-	account := newOpenAIOAuthNamespaceTestAccount()
+	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, httpUpstream: &httpUpstreamRecorder{}, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool, tiboRouteDisabled: true}
 	account.Extra["responses_websockets_v2_enabled"] = true
 	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
 	type outcome struct {
@@ -205,7 +208,7 @@ func oauthReliabilityNativeBoundaryTurn(t *testing.T, conns []openAIWSClientConn
 		} else {
 			c.Request = r.WithContext(requestCtx)
 		}
-		serverDone <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "synthetic-token", body, &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) { outcomes <- outcome{result, turnErr} }})
+		serverDone <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, account.GetOpenAIAccessToken(), body, &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) { outcomes <- outcome{result, turnErr} }})
 	}))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

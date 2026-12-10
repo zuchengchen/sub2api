@@ -1,12 +1,167 @@
 package service
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
+
+type OpenAIModelUnavailableDisableRepository interface {
+	GetByID(context.Context, int64) (*Account, error)
+	DisableOpenAIModelUnavailableIfUnchanged(context.Context, *Account) (bool, error)
+}
+
+func snapshotOpenAIModelAttemptAccount(account *Account) *Account {
+	snapshot := snapshotOAuthRefreshAccount(account)
+	for key, value := range snapshot.Credentials {
+		snapshot.Credentials[key] = cloneOpenAIModelCredentialValue(value)
+	}
+	snapshot.Extra = maps.Clone(account.Extra)
+	return snapshot
+}
+
+// Keep the numeric types of the credential document for the JSONB comparison.
+func cloneOpenAIModelCredentialValue(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		result := maps.Clone(value)
+		for key, field := range result {
+			result[key] = cloneOpenAIModelCredentialValue(field)
+		}
+		return result
+	case []any:
+		result := slices.Clone(value)
+		for i, field := range result {
+			result[i] = cloneOpenAIModelCredentialValue(field)
+		}
+		return result
+	case map[string]string:
+		return maps.Clone(value)
+	case []string:
+		return slices.Clone(value)
+	case json.RawMessage:
+		return slices.Clone(value)
+	default:
+		return value
+	}
+}
+func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUnavailableDisableRepository {
+	if s == nil {
+		return nil
+	}
+	repo := s.accountRepo
+	if repo == nil && s.openAITokenProvider != nil {
+		repo = s.openAITokenProvider.accountRepo
+	}
+	if repo == nil && s.rateLimitService != nil {
+		repo = s.rateLimitService.accountRepo
+	}
+	writer, _ := repo.(OpenAIModelUnavailableDisableRepository)
+	return writer
+}
+
+func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.Context, attempted *Account) bool {
+	if !attempted.IsOpenAICompatible() {
+		return false
+	}
+	writer := s.modelUnavailableAccountRepository()
+	if writer == nil {
+		return false
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	applied, err := writer.DisableOpenAIModelUnavailableIfUnchanged(stateCtx, attempted)
+	if err != nil {
+		slog.Error("openai_model_unavailable_disable_failed", "account_id", attempted.ID, "error", err)
+		return false
+	}
+	if applied {
+		s.BlockAccountScheduling(attempted, time.Time{}, string(OpenAIModelUnavailableReason))
+		slog.Info("openai_model_unavailable_account_disabled", "account_id", attempted.ID)
+	}
+	return applied
+}
+
+// Pooled sockets can outlive a credential rotation. Keep a digest of the
+// authenticated handshake so a later terminal cannot disable its replacement.
+func openAIModelUnavailableAccountDigest(a *Account) [sha256.Size]byte {
+	if !a.IsOpenAICompatible() {
+		return [sha256.Size]byte{}
+	}
+	route := make(map[string]any, 3)
+	for _, key := range []string{"openai_passthrough", "openai_oauth_passthrough", "openai_passthrough_model_filter"} {
+		if value, present := a.Extra[key]; present {
+			route[key] = value
+		}
+	}
+	data, err := json.Marshal([]any{a.ID, a.Platform, a.Type, a.Credentials, a.ProxyID, route})
+	if err != nil {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256(data)
+}
+
+func (s *OpenAIGatewayService) observeOpenAIHTTPModelUnavailable(resp *http.Response, status int, payload []byte) bool {
+	attempt, ok := openAIInferenceHTTPAttempt(resp)
+	if !ok || attempt.account == nil || resp.Request.Context().Value(openAIModelUnverifiedResponseKey{}) != nil ||
+		!isOpenAIModelUnavailableError(status, payload) {
+		return false
+	}
+	attempt.modelUnavailableOnce.Do(func() {
+		attempt.modelDisabled = s.disableOpenAIModelUnavailableAccount(resp.Request.Context(), attempt.account)
+	})
+	return attempt.modelDisabled
+}
+
+type openAIModelUnverifiedResponseKey struct{}
+
+func (s *OpenAIGatewayService) disableOpenAIWSModelUnavailable(ctx context.Context, account *Account, version [sha256.Size]byte) {
+	if version == [sha256.Size]byte{} || account == nil {
+		return
+	}
+	// A refreshed dial may already have used a newer bearer, whereas a reused
+	// connection may still belong to a superseded credential.
+	if openAIModelUnavailableAccountDigest(account) != version {
+		repo := s.modelUnavailableAccountRepository()
+		if repo == nil {
+			return
+		}
+		stateCtx, cancel := openAIAccountStateContext(ctx)
+		defer cancel()
+		current, err := repo.GetByID(stateCtx, account.ID)
+		if err != nil || openAIModelUnavailableAccountDigest(current) != version {
+			return
+		}
+		account = current
+	}
+	s.disableOpenAIModelUnavailableAccount(ctx, account)
+}
+
+func openAIWSModelAttemptVersion(selected, owner *Account, headers http.Header, conn openAIWSClientConn) [sha256.Size]byte {
+	if selected == nil {
+		return [sha256.Size]byte{}
+	}
+	if owner == nil {
+		owner = selected
+	}
+	if native, ok := conn.(*coderOpenAIWSClientConn); ok && native.authAttemptChanged {
+		return [sha256.Size]byte{}
+	}
+	if !owner.IsOpenAICompatible() || selected.ID != owner.ID || selected.Type != owner.Type || selected.Platform != owner.Platform ||
+		valueOrZero(selected.ProxyID) != valueOrZero(owner.ProxyID) || !openAIInferenceBearerMatches(owner, headers) {
+		return [sha256.Size]byte{}
+	}
+	return openAIModelUnavailableAccountDigest(owner)
+}
 
 const (
 	// OpenAIModelUnavailableReason preserves account-specific model availability

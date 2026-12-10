@@ -394,6 +394,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			actualModel = reqModel
 		}
 		if account.IsOpenAIOAuthLike() && !isOpenAICodexPassthroughModel(actualModel) {
+			headers := http.Header{"Authorization": {"Bearer " + token}}
+			if attempted := s.openAIInferenceAuthAttemptAccount(ctx, account, headers); attempted != nil {
+				s.disableOpenAIModelUnavailableAccount(ctx, attempted)
+			}
 			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
 			writeOpenAIModelUnavailableTerminal(c, http.StatusBadRequest, openAIModelErrorResponses)
 			return nil, fmt.Errorf("unsupported Codex passthrough model %q", actualModel)
@@ -447,7 +451,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(probeBody)))
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
+				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried, resp,
 			); retry {
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
@@ -2079,6 +2083,9 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForRe
 	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
+	if isOpenAIModelUnavailableTerminalEvent(payload) {
+		return http.StatusBadRequest, s.observeOpenAIHTTPModelUnavailable(response, http.StatusBadRequest, payload)
+	}
 	if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI) {
 		return statusCode, false
 	}
@@ -2621,6 +2628,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						UpstreamInTok:  usage.InputTokens,
 						UpstreamOutTok: usage.OutputTokens,
 					})
+				}
+				if !cyberHit && (eventType == "response.failed" || !codexFailureTerminal) {
+					s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, dataBytes)
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				upstreamFailureRecorded := false

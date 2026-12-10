@@ -15,6 +15,23 @@ var _ service.OpenAIOAuthRefreshErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIInferenceAuthErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIFreePlanRepository = (*accountRepository)(nil)
 var _ service.OpenAICredentialDisableRepository = (*accountRepository)(nil)
+var _ service.OpenAIModelUnavailableDisableRepository = (*accountRepository)(nil)
+
+// GetOpenAICachedInferenceAccount reads the current credential owner and
+// scheduling state without loading the account's groups or proxy records.
+func (r *accountRepository) GetOpenAICachedInferenceAccount(ctx context.Context, id int64) (*service.Account, error) {
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.GetOpenAICachedInferenceAccount(ctx, id)
+	}
+	row, err := r.client.Account.Query().Where(dbaccount.IDEQ(id), dbaccount.DeletedAtIsNil()).Select(
+		dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldStatus, dbaccount.FieldSchedulable,
+		dbaccount.FieldCredentials, dbaccount.FieldProxyID,
+	).Only(ctx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	return accountEntityToService(row), nil
+}
 
 // Error accounts are excluded from the ordinary background refresh pager.
 func (r *accountRepository) ListOpenAIOAuthRefreshErrors(ctx context.Context, afterID int64, limit int, message string) ([]service.Account, error) {
@@ -52,7 +69,7 @@ func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(ctx context.
 		WITH updated AS (
 		UPDATE accounts AS a
 		SET credentials = $1::jsonb, updated_at = NOW()` + openAIRefreshAccountMatch + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, string(credentialsJSON))
+	return r.applyOpenAIAuthUpdate(ctx, id, service.PlatformOpenAI, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, string(credentialsJSON))
 }
 
 func (r *accountRepository) ApplyOpenAIFreePlanIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
@@ -65,22 +82,45 @@ func (r *accountRepository) ApplyOpenAIFreePlanIfUnchanged(ctx context.Context, 
 		SET credentials = a.credentials || '{"plan_type":"free","subscription_expires_at":"","subscription_is_delinquent":null}'::jsonb,
 			status = $1, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND (a.status <> $1 OR a.schedulable OR a.credentials ->> 'plan_type' IS DISTINCT FROM 'free')` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Type, attempted.Credentials, attempted.ProxyID, query, service.AccountStatusInactive)
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query, service.AccountStatusInactive)
 }
+
+// An inactive snapshot may predate a manual reactivation with the same credentials.
+const disableOpenAIAccountIfUnchanged = `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET status = $1, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
+			AND (a.status <> $1 OR a.schedulable)
+			AND (NOT $8::boolean OR a.status = $1)`
 
 func (r *accountRepository) DisableOpenAICredentialIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
 	if !attempted.IsOpenAIOAuthLike() {
 		return false, nil
 	}
-	// An inactive snapshot may predate a manual reactivation with the same credentials.
-	const query = `
-		WITH updated AS (
-		UPDATE accounts AS a
-		SET status = $1, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
-			AND (a.status <> $1 OR a.schedulable)
-			AND (NOT $8::boolean OR a.status = $1)` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
+	const query = disableOpenAIAccountIfUnchanged + openAIRefreshAccountChangedOutbox
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
 		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive)
+}
+
+func (r *accountRepository) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
+	if !attempted.IsOpenAICompatible() {
+		return false, nil
+	}
+	// Model mappings and endpoint keys live in credentials. Match the passthrough
+	// settings as well, without depending on volatile usage metadata.
+	const query = disableOpenAIAccountIfUnchanged + `
+			AND jsonb_build_array(a.extra->'openai_passthrough', a.extra->'openai_oauth_passthrough',
+				a.extra->'openai_passthrough_model_filter') = $9::jsonb` + openAIRefreshAccountChangedOutbox
+	route, err := json.Marshal([]any{
+		attempted.Extra["openai_passthrough"],
+		attempted.Extra["openai_oauth_passthrough"],
+		attempted.Extra["openai_passthrough_model_filter"],
+	})
+	if err != nil {
+		return false, err
+	}
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
+		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive, string(route))
 }
 
 func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {
@@ -91,7 +131,7 @@ func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx
 		UPDATE accounts AS a
 		SET error_message = $1, status = $8, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND a.status = $9` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, errorMsg, service.StatusError, service.StatusActive)
+	return r.applyOpenAIAuthUpdate(ctx, id, service.PlatformOpenAI, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, errorMsg, service.StatusError, service.StatusActive)
 }
 
 func (r *accountRepository) SetOpenAIInferenceAuthErrorIfUnchanged(ctx context.Context, attempted *service.Account, errorMsg string) (bool, error) {
@@ -103,7 +143,7 @@ func (r *accountRepository) SetOpenAIInferenceAuthErrorIfUnchanged(ctx context.C
 		UPDATE accounts AS a
 		SET error_message = $1, status = $8, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND a.status = $9` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Type, attempted.Credentials, attempted.ProxyID, query, errorMsg, service.StatusError, service.StatusActive)
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query, errorMsg, service.StatusError, service.StatusActive)
 }
 
 // The worker passes the error produced by this credential's rejected refresh.
@@ -114,15 +154,15 @@ func (r *accountRepository) ClearOpenAIOAuthRefreshErrorIfCredentialsUnchanged(c
 		UPDATE accounts AS a
 		SET error_message = '', status = $8, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND a.status = $9 AND a.schedulable AND a.error_message = $1` + openAIRefreshAccountChangedOutbox
-	return r.applyOpenAIAuthUpdate(ctx, id, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, expectedErrorMessage, service.StatusActive, service.StatusError)
+	return r.applyOpenAIAuthUpdate(ctx, id, service.PlatformOpenAI, service.AccountTypeOAuth, expectedCredentials, expectedProxyID, query, expectedErrorMessage, service.StatusActive, service.StatusError)
 }
 
-func (r *accountRepository) applyOpenAIAuthUpdate(ctx context.Context, id int64, accountType string, expectedCredentials map[string]any, expectedProxyID *int64, query, value string, extraArgs ...any) (bool, error) {
+func (r *accountRepository) applyOpenAIAuthUpdate(ctx context.Context, id int64, platform, accountType string, expectedCredentials map[string]any, expectedProxyID *int64, query, value string, extraArgs ...any) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
-		applied, err := scoped.applyOpenAIAuthUpdate(ctx, id, accountType, expectedCredentials, expectedProxyID, query, value, extraArgs...)
+		applied, err := scoped.applyOpenAIAuthUpdate(ctx, id, platform, accountType, expectedCredentials, expectedProxyID, query, value, extraArgs...)
 		if applied && err == nil {
 			service.AfterAccountCommit(ctx, func(committed context.Context) { r.syncSchedulerAccountSnapshotDetached(committed, id) })
 		}
@@ -132,7 +172,7 @@ func (r *accountRepository) applyOpenAIAuthUpdate(ctx context.Context, id int64,
 	if err != nil {
 		return false, err
 	}
-	args := []any{value, id, service.PlatformOpenAI, accountType, string(expectedJSON), expectedProxyID, service.SchedulerOutboxEventAccountChanged}
+	args := []any{value, id, platform, accountType, string(expectedJSON), expectedProxyID, service.SchedulerOutboxEventAccountChanged}
 	result, err := r.sql.ExecContext(ctx, query, append(args, extraArgs...)...)
 	if err != nil {
 		return false, err
