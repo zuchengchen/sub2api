@@ -894,7 +894,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	oauthRecoveryStep := 0
 	var oauthCredentialOwner *Account
 	var upstreamConn openAIWSClientConn
-	var modelAttemptVersion [32]byte
 	statusCode := 0
 	var handshakeHeaders http.Header
 	for {
@@ -911,7 +910,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}, headers, dialer)
 		cancelDial()
 		if err == nil {
-			modelAttemptVersion = openAIWSModelAttemptVersion(account, attempted, sentHeaders, upstreamConn)
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError
@@ -920,6 +918,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			responseBody = handshakeErr.Body
 		}
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
+		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
+			recordOpenAIWSDialRejected(c, account, dialErr)
+			return newOpenAIUpstreamFailoverError(statusCode, handshakeHeaders, responseBody, err.Error(), false)
+		}
 		if s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
 			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
@@ -1063,14 +1065,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
 				return payload, nil, nil
 			}
+			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			turnNo := max(2, int(completedTurns.Load())+1)
+			isResponseCreate := eventType == "response.create"
+			if (isResponseCreate || eventType == "session.update") && hooks != nil && hooks.CheckFrameModel != nil {
+				if err := hooks.CheckFrameModel(turnNo, payload); err != nil {
+					return payload, nil, err
+				}
+			}
 			// passthrough 原样转发 session.update 等所有客户端事件；任何帧内的重复
 			// 字段都会让网关（gjson 取首个、sjson 只改首个）与上游读到不同的值
-			// （GHSA-p3r4-jcm3-2hph），在读取任何字段之前拒绝。
+			// （GHSA-p3r4-jcm3-2hph），在修改会话或转发之前拒绝。
 			if field, conflict := requestmodel.ConflictingField("application/json", payload); conflict {
 				return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
 			}
-			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
-			isResponseCreate := eventType == "response.create"
 			if !isResponseCreate && eventType != "response.cancel" {
 				// This relay never reconstructs configuration or items sent on
 				// control frames. A reconnect needs the client to supply them.
@@ -1147,10 +1155,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					payload = next
 				}
 				usageMeta.captureRequestedReasoningEffort(originalResponseCreate)
-			}
-			turnNo := int(completedTurns.Load()) + 1
-			if turnNo < 2 {
-				turnNo = 2
 			}
 			requestModelForThisFrame := ""
 			if isResponseCreate {
@@ -1458,10 +1462,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				quotaTerminal := eventType == "error" || (eventType == "response.failed" && hardQuota)
 				isPreOutputRateLimit := quotaTerminal && !wroteDownstream && guard.CanReplay(c) && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
 				_, failureModel := usageMeta.turnModels(initialUpstreamModel)
-				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && isOpenAIModelUnavailableTerminalEvent(payload) {
-					s.disableOpenAIWSModelUnavailable(ctx, account, modelAttemptVersion)
-					failureAccountSideEffectsApplied = true
-				}
 				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
 					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, failureModel, handshakeHeaders, payload)
 				}

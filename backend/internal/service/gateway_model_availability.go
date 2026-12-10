@@ -23,6 +23,9 @@ type ModelAvailabilityDiagnosis struct {
 	// HasRetiredSubscriptionModel records a ChatGPT upstream blocked by model
 	// retirement, so an unsupported request can include migration guidance.
 	HasRetiredSubscriptionModel bool
+	// UnsupportedCodexModel is the actual foreign model a ChatGPT account
+	// would receive after mapping. HasModelSupport still takes precedence.
+	UnsupportedCodexModel string
 }
 
 // ModelAvailabilityDiagnoser is implemented by gateway services that can

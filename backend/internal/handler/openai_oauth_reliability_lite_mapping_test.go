@@ -186,7 +186,7 @@ func TestChatCacheDiagnosticChannelMappingUsesOriginalModel(t *testing.T) {
 		{"matching_model", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", true, true},
 		{"other_gpt_mapped", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-astra", true, true},
 		{"other_gpt_matching", "gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.6-sol", true, true},
-		{"non_gpt_mapped", "claude-sonnet-4-5", "gpt-5.6-sol", "", true, false},
+		{"non_gpt_mapped", "team-text-model", "gpt-5.6-sol", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cache.jsonl")

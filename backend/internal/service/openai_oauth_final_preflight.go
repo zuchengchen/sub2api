@@ -135,9 +135,32 @@ func recordOpenAIFinalProtocolDiagnostic(c *gin.Context, account *Account, model
 	return d
 }
 
+const openAIRequestModelRejectionTurnKey = "openai_request_model_rejection_turn"
+
+// Model rejection belongs to this request or WebSocket turn. Delivery and
+// billing can complete without recording a failure for the selected account.
+func MarkOpenAIRequestModelRejection(c *gin.Context) {
+	if c != nil {
+		c.Set(openAIRequestModelRejectionTurnKey, c.GetInt(OpsStreamTurnKey))
+	}
+}
+
+func OpenAIRequestModelRejected(c *gin.Context) bool {
+	if c == nil {
+		return false
+	}
+	value, ok := c.Get(openAIRequestModelRejectionTurnKey)
+	return ok && value == c.GetInt(OpsStreamTurnKey)
+}
+
 func validateOpenAIOAuthFinalRequest(c *gin.Context, account *Account, model, liteHeader string, body []byte) error {
 	if account == nil || !account.IsOpenAIOAuthLike() {
 		return nil
+	}
+	if account.RejectsOpenAICodexModel(model) {
+		MarkOpenAIRequestModelRejection(c)
+		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		return &apicompat.RequestContractError{Param: "model", Message: OpenAICodexUnsupportedModelMessage(model)}
 	}
 	d := recordOpenAIFinalProtocolDiagnostic(c, account, model, liteHeader, body)
 	var err error
@@ -174,9 +197,20 @@ func openAIProtocolValidationParam(err error) string {
 	return "tools"
 }
 
+func openAIProtocolValidationErrorBody(err error) gin.H {
+	param := openAIProtocolValidationParam(err)
+	code := "unsupported_parameter"
+	if param == "model" {
+		code = "model_not_found"
+	}
+	return gin.H{"type": "invalid_request_error", "code": code, "param": param, "message": err.Error()}
+}
+
 func writeOpenAIProtocolValidationError(c *gin.Context, err error, anthropic bool) {
-	setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
-	errorBody := gin.H{"type": "invalid_request_error", "code": "unsupported_parameter", "param": openAIProtocolValidationParam(err), "message": err.Error()}
+	if !OpenAIRequestModelRejected(c) {
+		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+	}
+	errorBody := openAIProtocolValidationErrorBody(err)
 	if anthropic {
 		MarkResponseCommitted(c)
 		c.JSON(http.StatusBadRequest, gin.H{"type": "error", "error": errorBody})
@@ -187,12 +221,14 @@ func writeOpenAIProtocolValidationError(c *gin.Context, err error, anthropic boo
 
 func buildOpenAIProtocolValidationWSEvent(err error) []byte {
 	data, _ := json.Marshal(gin.H{"type": "error", "status": http.StatusBadRequest,
-		"error": gin.H{"type": "invalid_request_error", "code": "unsupported_parameter", "param": openAIProtocolValidationParam(err), "message": err.Error()}})
+		"error": openAIProtocolValidationErrorBody(err)})
 	return data
 }
 
 func (s *OpenAIGatewayService) writeOpenAIProtocolValidationWS(ctx context.Context, c *gin.Context, conn *coderws.Conn, hooks *OpenAIWSIngressHooks, err error) error {
-	setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+	if !OpenAIRequestModelRejected(c) {
+		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
+	}
 	writeCtx, cancel := newOpenAIWSDownstreamWriteContext(ctx, hooks, s.openAIWSWriteTimeout())
 	defer cancel()
 	if writeErr := conn.Write(writeCtx, coderws.MessageText, buildOpenAIProtocolValidationWSEvent(err)); writeErr != nil {

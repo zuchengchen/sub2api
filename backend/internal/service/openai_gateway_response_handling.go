@@ -764,7 +764,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						errType = "invalid_request_error"
 					}
 					if isOpenAIModelUnavailableTerminalEvent(dataBytes) {
-						s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, dataBytes)
+						MarkOpenAIRequestModelRejection(c)
 						setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
 						MarkOpsStreamFailure(c, "invalid_request_error", "model_not_found", OpenAIModelUnavailableClientMessage, http.StatusBadRequest)
 					} else {
@@ -2364,7 +2364,6 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 
 func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string, payload []byte) error {
 	if isOpenAIModelUnavailableTerminalEvent(payload) {
-		s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, payload)
 		writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
 		return fmt.Errorf("upstream model unavailable")
 	}

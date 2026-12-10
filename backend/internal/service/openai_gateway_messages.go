@@ -838,7 +838,6 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
-			s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, payload)
 			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorMessages)
 			return partialResult(), fmt.Errorf("upstream model unavailable")
 		}
@@ -1474,7 +1473,6 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
-					s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, payloadBytes)
 					if !clientDisconnected {
 						writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorMessages)
 						clientOutputStarted = true

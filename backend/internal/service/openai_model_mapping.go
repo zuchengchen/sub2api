@@ -1,6 +1,11 @@
 package service
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+)
 
 // resolveOpenAIForwardModel 解析 OpenAI 兼容转发使用的模型。
 // messagesDispatchMappedModel 是调用方已为 /v1/messages 解析的显式调度结果；
@@ -71,7 +76,7 @@ func isOpenAIOAuthServableModel(requestedModel string) bool {
 		return true // 空模型交由上层必填校验处理
 	}
 	// Kimi Code 官方 bare model ID：无厂商前缀，prefix 黑名单挡不住。
-	if model == "k3" || model == "k3-256k" {
+	if model == "k3" || model == "k3-256k" || claude.IsClaudeModelID(model) {
 		return false
 	}
 	for _, prefix := range openAIOAuthForeignModelPrefixes {
@@ -82,10 +87,26 @@ func isOpenAIOAuthServableModel(requestedModel string) bool {
 	return true
 }
 
-// Codex passthrough sends the already resolved model directly. Claude Messages
-// request aliases can still be mapped before entering this route.
-func isOpenAICodexPassthroughModel(model string) bool {
-	return !strings.HasPrefix(strings.ToLower(lastOpenAIModelSegment(model)), "claude-") && isOpenAIOAuthServableModel(model)
+// The site group policy applies to the client-supplied name before any mapping
+// or account selection. Composite and provider-specific groups own their routes.
+func IsOpenAIGroupClaudeRequest(apiKey *APIKey, model string) bool {
+	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != PlatformOpenAI {
+		return false
+	}
+	return claude.IsClaudeModelID(model)
+}
+
+func OpenAIGroupClaudeRequestMessage(model string) string {
+	return fmt.Sprintf("GPT groups do not accept Claude model %q. Choose a GPT model or use a group that supports Claude.", strings.TrimSpace(model))
+}
+
+// Claude Messages dispatch and channel aliases are resolved before this check.
+func (a *Account) RejectsOpenAICodexModel(upstreamModel string) bool {
+	return a.IsOpenAIOAuthLike() && !isOpenAIOAuthServableModel(upstreamModel)
+}
+
+func OpenAICodexUnsupportedModelMessage(model string) string {
+	return fmt.Sprintf("Model %q is not supported by ChatGPT/Codex. Choose a supported model.", model)
 }
 
 // deepseekServableModels 列出 DeepSeek 平台账号在「未配置 model_mapping」时

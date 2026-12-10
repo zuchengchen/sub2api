@@ -19,7 +19,7 @@ import (
 // 保证校验发生在合成路由改写与调度之前，且只看客户端书写的公开模型名。
 //
 // 行为：
-//   - 未绑定分组直接放行；全局退役模型始终检查，不受白名单开关影响。
+//   - 未绑定分组直接放行。GPT 分组的 Claude 请求与全局退役模型始终检查。
 //   - Responses WebSocket 入口跳过（首帧与后续 turn 由 ResponsesWebSocket 逐帧
 //     校验）；Grok Realtime 的升级请求模型固定在查询参数里，仍走中间件校验，
 //     其他路由伪造 Upgrade 头不得绕过校验。
@@ -27,7 +27,7 @@ import (
 //     model）提取模型；提取不到放行，由 handler 决定是否报「model is required」。
 //   - 带请求体的方法：读体（PrereadBody 回填，下游零拷贝）、提取 JSON
 //     `model`/`session.model` 或 multipart `model`/`session` 后回填请求体。
-//   - 拒绝：按入口协议格式返回 404，并标记运维业务限流原因
+//   - GPT 分组拒绝 Claude 时返回 400，其他白名单拒绝返回 404，并标记运维业务限流原因
 //     local_model_configuration 与 ingress 拒绝原因 model_not_allowed。
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -71,10 +71,15 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		}
 
 		blocked := ""
+		status := http.StatusNotFound
 		for _, candidate := range models {
-			if openai.IsRetiredSparkModel(candidate) || (apiKey.Group.ModelAllowlistEnabled() && !allowlist.Allows(candidate)) {
+			if service.IsOpenAIGroupClaudeRequest(apiKey, candidate) {
 				blocked = candidate
+				status = http.StatusBadRequest
 				break
+			}
+			if blocked == "" && (openai.IsRetiredSparkModel(candidate) || (apiKey.Group.ModelAllowlistEnabled() && !allowlist.Allows(candidate))) {
+				blocked = candidate
 			}
 		}
 		if blocked == "" {
@@ -84,7 +89,11 @@ func GroupModelAllowlist() gin.HandlerFunc {
 
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 		MarkIngressRejected(c, IngressRejectModelNotAllowed)
-		groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not available for this group", blocked))
+		message := fmt.Sprintf("Model %q is not available for this group", blocked)
+		if status == http.StatusBadRequest {
+			message = service.OpenAIGroupClaudeRequestMessage(blocked)
+		}
+		groupModelAllowlistErrorWriter(c)(c, status, message)
 		c.Abort()
 	}
 }

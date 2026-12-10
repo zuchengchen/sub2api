@@ -761,7 +761,7 @@ func TestOpenAIGatewayMessagesDispatchGateAllowsGrokGroups(t *testing.T) {
 	t.Run("openai_group_without_dispatch_flag_is_rejected", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
-		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hi"}]}`))
 		groupID := int64(4101)
 		c.Set(string(middleware.ContextKeyAPIKey), &service.APIKey{
 			ID:      5101,
@@ -1948,6 +1948,7 @@ type openAIResponsesWSUsageLogCase struct {
 	// midPayload 在首个 turn 完成后发送（如 session.update），上游桩会为它
 	// 回一个 response.completed，客户端按普通事件读取。
 	midPayload                string
+	midRejectedModel          string
 	secondPayload             string
 	userAgent                 *string
 	ingressMode               string
@@ -3313,6 +3314,13 @@ func runOpenAIResponsesWebSocketUsageLogCase(t *testing.T, tc openAIResponsesWSU
 		require.NoError(t, err)
 		if tc.midFrameCloseExpected {
 			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+			if tc.midRejectedModel != "" {
+				_, frame, err := clientConn.Read(readCtx)
+				require.NoError(t, err)
+				require.Equal(t, int64(http.StatusBadRequest), gjson.GetBytes(frame, "status").Int(), string(frame))
+				require.Equal(t, "model", gjson.GetBytes(frame, "error.param").String())
+				require.Contains(t, gjson.GetBytes(frame, "error.message").String(), tc.midRejectedModel)
+			}
 			_, _, readErr := clientConn.Read(readCtx)
 			cancelRead()
 			require.Error(t, readErr, "mid frame should have been rejected with a close")

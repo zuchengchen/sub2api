@@ -869,12 +869,7 @@ retryHTTPBridge:
 			break
 		}
 
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes+1))
-		if len(respBody) > openAIWSHTTPBridgeErrorBodyLimitBytes {
-			respBody = respBody[:openAIWSHTTPBridgeErrorBodyLimitBytes]
-		} else if readErr == nil {
-			s.observeOpenAIHTTPModelUnavailable(resp, resp.StatusCode, respBody)
-		}
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
 		_ = resp.Body.Close()
 		appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, httpAttempt)
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
@@ -915,11 +910,21 @@ retryHTTPBridge:
 			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody)
 		}
 		inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
-		if account.Platform == PlatformOpenAI && isOpenAIModelUnavailableError(resp.StatusCode, respBody) {
+		if account.Platform == PlatformOpenAI && isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
+			MarkOpenAIRequestModelRejection(c)
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
-			clientError := buildOpenAIResponseFailedEvent("", originalModel, 0, OpenAIModelUnavailableClientErrorBody(), OpenAIModelUnavailableClientMessage)
+			var progress openAIResponseReplayGuard
+			progress.Observe(respBody, "response.failed")
+			eventType := "error"
+			var clientError []byte
+			if progress.progressed {
+				eventType = "response.failed"
+				clientError = buildOpenAIResponseFailedEvent("", originalModel, 0, OpenAIModelUnavailableClientErrorBody(), OpenAIModelUnavailableClientMessage)
+			} else {
+				clientError, _ = marshalOpenAIUpstreamJSON(gin.H{"type": eventType, "status": http.StatusBadRequest, "error": openAIModelUnavailableErrorObject()})
+			}
 			if writeErr := writeClientMessage(clientError); writeErr == nil {
-				markOpenAIWSClientVisibleFailure(c, "response.failed", clientError)
+				markOpenAIWSClientVisibleFailure(c, eventType, clientError)
 			}
 			partial := openAIModelUnavailablePartialResult(c, resp, respBody, originalModel)
 			stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, originalModel, actualModel, true, turnStart)
@@ -1051,7 +1056,7 @@ retryHTTPBridge:
 		}
 		upstreamTerminalEvent = "response.failed"
 		if isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
-			s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, bareErrorPayload)
+			MarkOpenAIRequestModelRejection(c)
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
 		}
 		if clientDisconnected {
@@ -1311,7 +1316,7 @@ retryHTTPBridge:
 		}
 		if isOpenAIWSTerminalEvent(eventType) && !bareErrorPending {
 			if isOpenAIModelUnavailableTerminalEvent(upstreamMessage) {
-				s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, upstreamMessage)
+				MarkOpenAIRequestModelRejection(c)
 				upstreamTerminalEvent = "response.failed"
 				setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
 				return resultWithUsage(), NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)
@@ -1357,7 +1362,7 @@ retryHTTPBridge:
 			return resultWithUsage(), finalizeErr
 		}
 		if isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
-			s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, bareErrorPayload)
+			MarkOpenAIRequestModelRejection(c)
 			return resultWithUsage(), NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, OpenAIModelUnavailableClientMessage, nil)
 		}
 		if scanErr := scanner.Err(); scanErr != nil {

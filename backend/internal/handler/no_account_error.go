@@ -33,7 +33,7 @@ type noAccountErrorClassification struct {
 	Status        int
 	ErrType       string
 	Message       string
-	ModelNotFound bool // true when this is a 404 model_not_found classification
+	ModelNotFound bool // The persistent route configuration cannot serve this model.
 }
 
 var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited|rate_limited)=(\d+)`)
@@ -42,6 +42,9 @@ var selectionModelRateLimitedPattern = regexp.MustCompile(`(?:model_rate_limited
 // every model-capable account is temporarily rate limited.
 func classifySelectionFailureError(err error, fallback noAccountErrorClassification) noAccountErrorClassification {
 	if err == nil {
+		return fallback
+	}
+	if fallback.Status == http.StatusBadRequest && fallback.ModelNotFound {
 		return fallback
 	}
 	if errors.Is(err, service.ErrModelNotSupportedByAccounts) {
@@ -117,6 +120,7 @@ func classifyNoAccountError(
 	routingModel string,
 	displayModel string,
 	platform string,
+	requireCompact ...bool,
 ) noAccountErrorClassification {
 	fallback := noAccountErrorClassification{
 		Status:  http.StatusServiceUnavailable,
@@ -133,8 +137,18 @@ func classifyNoAccountError(
 		return fallback
 	}
 
-	result := diag.DiagnoseModelAvailabilityForPlatform(ctx, apiKey.GroupID, routingModel, platform)
+	diagnose := diag.DiagnoseModelAvailabilityForPlatform
+	if s, ok := diag.(*service.OpenAIGatewayService); ok && len(requireCompact) > 0 && requireCompact[0] {
+		diagnose = s.DiagnoseCompactModelAvailabilityForPlatform
+	}
+	result := diagnose(ctx, apiKey.GroupID, routingModel, platform)
 	if result.HasAccountsInPool && !result.HasModelSupport {
+		if result.UnsupportedCodexModel != "" {
+			return noAccountErrorClassification{
+				Status: http.StatusBadRequest, ErrType: "invalid_request_error", ModelNotFound: true,
+				Message: service.OpenAICodexUnsupportedModelMessage(result.UnsupportedCodexModel),
+			}
+		}
 		message := userfacing.ModelNotSupportedByGroup(displayModel)
 		if result.HasRetiredSubscriptionModel {
 			message = userfacing.ModelRetiredGPT55(displayModel)
@@ -164,7 +178,7 @@ func classifyNoAccountErrorFromGin(
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
-	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform)
+	classification := classifyNoAccountError(ctx, diag, apiKey, routingModel, displayModel, platform, c != nil && isOpenAILegacyCompactPath(c))
 	if classification.ModelNotFound {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 	}
