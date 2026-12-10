@@ -582,7 +582,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 	// Successful access verification leaves all other scheduling gates intact.
 	if s.openAITokenProvider != nil {
 		failure := s.openAITokenProvider.refreshAPI.openAIRejectionForAccount(account)
-		if failure != nil && !failure.accessVerifiedAt(account, time.Now()) {
+		if failure != nil && !failure.accessVerifiedAt(account, time.Now()) && failure.matchesInferenceAccount(account) {
 			return true
 		}
 	}

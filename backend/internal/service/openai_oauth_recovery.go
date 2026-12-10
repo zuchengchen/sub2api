@@ -19,6 +19,7 @@ func (s *OpenAIGatewayService) openAIOAuthCredentialOwner(ctx context.Context, a
 
 type openAIRefreshRejection struct {
 	credentials         [sha256.Size]byte
+	attempt             [sha256.Size]byte
 	err                 *openai.RefreshTokenError
 	verifiedAccessUntil time.Time
 	autoVerified        bool
@@ -30,6 +31,20 @@ func openAIRefreshFingerprint(account *Account) [sha256.Size]byte {
 	// both tokens so reauthorization, even for the same account, restores access.
 	value, _ := json.Marshal([]string{account.Platform, account.Type, account.GetCredential("access_token"), account.GetCredential("refresh_token"), account.GetCredential("client_id"), account.GetCredential("chatgpt_account_id"), account.GetChatGPTUserID(), account.GetCredential(openAIAuthModeCredentialKey), account.GetCredential(openAIAuthModeLegacyCredentialKey)})
 	return sha256.Sum256(value)
+}
+
+// A foreground rejection can disable scheduling only for the full credential
+// document and proxy. Store their digest so the cache retains no raw tokens.
+func openAICredentialAttemptDigest(account *Account) [sha256.Size]byte {
+	value, err := json.Marshal([]any{account.Credentials, account.ProxyID})
+	if err != nil {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256(value)
+}
+
+func (r *openAIRefreshRejection) matchesInferenceAccount(account *Account) bool {
+	return r.attempt != [sha256.Size]byte{} && r.attempt == openAICredentialAttemptDigest(account)
 }
 
 func (api *OAuthRefreshAPI) openAIRejectionForAccount(account *Account) *openAIRefreshRejection {
@@ -58,7 +73,11 @@ func (api *OAuthRefreshAPI) recordOpenAIRefreshFailure(account *Account, err *op
 	if api == nil || account == nil || !account.IsOpenAIOAuth() || err == nil || !err.Permanent {
 		return
 	}
-	rejection := &openAIRefreshRejection{credentials: openAIRefreshFingerprint(account), err: err}
+	rejection := &openAIRefreshRejection{
+		credentials: openAIRefreshFingerprint(account),
+		attempt:     openAICredentialAttemptDigest(account),
+		err:         err,
+	}
 	if previous := api.openAIRejectionForAccount(account); previous != nil {
 		// A duplicate refresh denial supersedes a probe in flight but gets
 		// neither a fresh retry budget nor a way around a newer inference 401.
@@ -199,7 +218,7 @@ func (api *OAuthRefreshAPI) rejectOpenAIAccess(ctx context.Context, account *Acc
 		if before == nil {
 			return openAIAccessProbeSkipped
 		}
-		rejected := &openAIRefreshRejection{credentials: before.credentials, err: before.err}
+		rejected := &openAIRefreshRejection{credentials: before.credentials, attempt: before.attempt, err: before.err}
 		if api.openAIFailures.CompareAndSwap(account.ID, before, rejected) {
 			return openAIAccessProbeUnauthorized
 		}
@@ -298,10 +317,17 @@ func (p *OpenAITokenProvider) RecordUnauthorizedAfterRefresh(ctx context.Context
 	if len(attempted) != 0 && (attempted[0] == nil || !sameOpenAIAccessProbeSnapshot(attempted[0], latest)) {
 		return
 	}
+	if len(attempted) == 0 && (valueOrZero(account.ProxyID) != valueOrZero(latest.ProxyID) ||
+		(account.GetOpenAIAccessToken() == rejectedAccessToken && !sameOpenAIAccessProbeSnapshot(account, latest))) {
+		return
+	}
 	// This bearer already failed an inference replay after refresh. It is
 	// stronger evidence than a refresh-token refusal and must not queue a probe.
+	// A later request may close scheduling only while the complete credential
+	// and proxy from this local rejection are still current.
 	p.refreshAPI.openAIFailures.Store(latest.ID, &openAIRefreshRejection{
 		credentials: openAIRefreshFingerprint(latest),
+		attempt:     openAICredentialAttemptDigest(latest),
 		err:         &openai.RefreshTokenError{StatusCode: http.StatusUnauthorized, Permanent: true},
 	})
 	if p.tokenCache != nil {
