@@ -188,6 +188,16 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	executor OAuthRefreshExecutor,
 	refreshWindow time.Duration,
 ) (*OAuthRefreshResult, error) {
+	return api.refreshIfNeeded(ctx, account, executor, refreshWindow, false)
+}
+
+func (api *OAuthRefreshAPI) refreshIfNeeded(
+	ctx context.Context,
+	account *Account,
+	executor OAuthRefreshExecutor,
+	refreshWindow time.Duration,
+	openAIInference bool,
+) (*OAuthRefreshResult, error) {
 	if api == nil || api.accountRepo == nil {
 		return nil, errors.New("oauth refresh account repository is not configured")
 	}
@@ -296,8 +306,8 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 		}
 		return &OAuthRefreshResult{Account: freshAccount}, nil
 	}
-	if failure := api.openAIRefreshFailure(freshAccount); failure != nil {
-		return &OAuthRefreshResult{Account: snapshotOAuthRefreshAccount(freshAccount)}, failure
+	if failure := api.openAIRejectionForAccount(freshAccount); failure != nil && (!openAIInference || failure.matchesInferenceAccount(freshAccount)) {
+		return &OAuthRefreshResult{Account: snapshotOAuthRefreshAccount(freshAccount)}, failure.err
 	}
 
 	// 3. 二次检查是否仍需刷新（另一条路径可能已刷新）

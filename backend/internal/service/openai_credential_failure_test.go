@@ -16,6 +16,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type openAICredentialDisableTestRepo struct {
+	AccountRepository
+	disable func(*Account) (bool, error)
+}
+
+func (r openAICredentialDisableTestRepo) DisableOpenAICredentialIfUnchanged(_ context.Context, attempted *Account) (bool, error) {
+	return r.disable(attempted)
+}
+
 func TestOpenAIOAuthCredentialFailureDoesNotRetryCancellationOrUnclassifiedErrors(t *testing.T) {
 	account, _, _, _ := newOpenAIRecoveryFixture()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -31,7 +40,11 @@ func TestOpenAIOAuthCredentialFailureDoesNotRetryCancellationOrUnclassifiedError
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			err := openAICredentialFailoverError(tc.ctx, c, account, tc.err)
+			svc := &OpenAIGatewayService{accountRepo: openAICredentialDisableTestRepo{disable: func(*Account) (bool, error) {
+				t.Fatal("unclassified or canceled credential failures must not close scheduling")
+				return false, nil
+			}}}
+			err := svc.openAICredentialFailoverError(tc.ctx, c, account, withOpenAICredentialFailureAccount(tc.err, account))
 			var failure *UpstreamFailoverError
 			require.False(t, errors.As(err, &failure))
 			if tc.ctx.Err() != nil {
@@ -78,8 +91,72 @@ func TestOpenAIOAuthCredentialFailureEntersFailoverAndRecordsCause(t *testing.T)
 		require.NotContains(t, events[0].Message, "secret")
 	}
 	require.Equal(t, int32(1), executor.calls.Load(), "do not refresh a known rejected credential again")
-	require.Zero(t, repo.setError, "a request must not disable a concurrently reauthorized account")
+	require.Zero(t, repo.setError, "an unguarded status update cannot identify the failed credential")
 	require.Equal(t, account.Credentials, repo.account.Credentials)
+}
+
+func TestOpenAICredentialUnavailableClosesOnlyTheFailedAccount(t *testing.T) {
+	for _, plan := range []string{"pro", ""} {
+		t.Run("plan="+plan, func(t *testing.T) {
+			account, repo, executor, provider := newOpenAIRecoveryFixture()
+			healthy := snapshotOAuthRefreshAccount(account)
+			healthy.ID++
+			if plan != "" {
+				account.Credentials["plan_type"] = plan
+			}
+			account.Credentials["access_token"] = codexTestJWTExpiry(time.Now().Add(-time.Minute).Unix())
+			repo.account = snapshotOAuthRefreshAccount(account)
+			executor.refresh = func(context.Context, *Account) (map[string]any, error) {
+				return nil, &openai.RefreshTokenError{StatusCode: http.StatusUnauthorized, Permanent: true}
+			}
+			writes := 0
+			svc := &OpenAIGatewayService{openAITokenProvider: provider, accountRepo: openAICredentialDisableTestRepo{
+				AccountRepository: repo,
+				disable: func(attempted *Account) (bool, error) {
+					require.Equal(t, account.ID, attempted.ID)
+					require.Equal(t, account.Credentials, attempted.Credentials)
+					if repo.account.Status == AccountStatusInactive && !repo.account.Schedulable {
+						return false, nil
+					}
+					repo.account.Status, repo.account.Schedulable = AccountStatusInactive, false
+					writes++
+					return true, nil
+				},
+			}}
+			ctx := context.Background()
+			for attempt := range 2 {
+				token, _, err := svc.GetRequestCredential(ctx, nil, account)
+				var failure *UpstreamFailoverError
+				require.Empty(t, token)
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, OpenAICredentialUnavailableClientMessage, failure.ClientMessage)
+				require.True(t, failure.ShouldRetryNextAccount())
+				require.False(t, failure.RetryableOnSameAccount)
+				require.Equal(t, 1, writes, "after attempt %d", attempt+1)
+				require.False(t, repo.account.IsSchedulable(), "closed on the first failure")
+			}
+			require.Equal(t, int32(1), executor.calls.Load())
+			require.Equal(t, plan, repo.account.GetCredential("plan_type"))
+			token, _, err := svc.GetRequestCredential(ctx, nil, healthy)
+			require.NoError(t, err)
+			require.NotEmpty(t, token)
+			require.True(t, healthy.IsSchedulable())
+		})
+	}
+}
+
+func TestOpenAICredentialUnavailableStopsInactiveSetupToken(t *testing.T) {
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeSetupToken, Status: AccountStatusInactive, Schedulable: true}
+	var attemptedID int64
+	svc := &OpenAIGatewayService{accountRepo: openAICredentialDisableTestRepo{disable: func(a *Account) (bool, error) {
+		attemptedID = a.ID
+		return true, nil
+	}}}
+	_, _, err := svc.GetRequestCredential(context.Background(), nil, account)
+	var failure *UpstreamFailoverError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, OpenAICredentialUnavailableClientMessage, failure.ClientMessage)
+	require.Equal(t, account.ID, attemptedID)
 }
 
 func TestOpenAIOAuthCredentialFailureSchedulerSkipsOnlyRejectedVersion(t *testing.T) {

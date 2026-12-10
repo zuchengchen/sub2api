@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -30,6 +31,54 @@ func TestOpenAIOAuthCredentialFailureExhaustedReturnsSafeOpenAIResponse(t *testi
 	require.NotContains(t, recorder.Body.String(), "Grok")
 	require.NotContains(t, recorder.Body.String(), "secret")
 	require.NotContains(t, recorder.Body.String(), "refresh_token")
+}
+
+func TestOpenAIWSCredentialFailoverExhaustedReturnsOpenAIMessage(t *testing.T) {
+	for _, tc := range []struct {
+		reason        service.GatewayFailureReason
+		clientMessage string
+	}{
+		{service.OpenAICredentialReasonReauthRequired, "provider-only reason"},
+		{service.OpenAIUpstreamAccessStateReason, service.OpenAICredentialUnavailableClientMessage},
+	} {
+		t.Run(string(tc.reason), func(t *testing.T) {
+			recorded := make(chan service.OpsStreamError, 1)
+			router := gin.New()
+			router.GET("/", func(c *gin.Context) {
+				conn, err := coderws.Accept(c.Writer, c.Request, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				closeOpenAIWSFailoverExhausted(c, conn, &service.UpstreamFailoverError{
+					Stage: service.GatewayFailureStageAccountAuth, Scope: service.GatewayFailureScopeAccount,
+					Reason: tc.reason, ClientStatusCode: http.StatusServiceUnavailable, ClientMessage: tc.clientMessage,
+				})
+				streamErr, _ := service.GetOpsStreamError(c)
+				recorded <- streamErr
+			})
+			server := httptest.NewServer(router)
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			_, _, err = conn.Read(ctx)
+			var terminal coderws.CloseError
+			require.ErrorAs(t, err, &terminal)
+			require.Equal(t, coderws.StatusTryAgainLater, terminal.Code)
+			require.Equal(t, service.OpenAICredentialUnavailableClientMessage, terminal.Reason)
+			select {
+			case streamErr := <-recorded:
+				require.Equal(t, http.StatusServiceUnavailable, streamErr.IntendedStatus)
+				require.Equal(t, terminal.Reason, streamErr.Message)
+			case <-ctx.Done():
+				t.Fatal("websocket close was not recorded")
+			}
+		})
+	}
 }
 
 func TestGatewayChatCredentialStopDoesNotSelectAnotherAccountAndReturnsSafe503(t *testing.T) {

@@ -105,7 +105,7 @@ func (s *OpenAIGatewayService) getRequestCredential(ctx context.Context, c *gin.
 	}
 	if !account.IsGrokOAuth() {
 		token, authType, err := s.GetAccessToken(ctx, account)
-		return token, authType, openAICredentialFailoverError(ctx, c, account, err)
+		return token, authType, s.openAICredentialFailoverError(ctx, c, account, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", "", err

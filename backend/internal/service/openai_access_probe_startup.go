@@ -35,7 +35,11 @@ func (api *OAuthRefreshAPI) restoreOpenAIAccessProbes(ctx context.Context) {
 		}
 		for i := range accounts {
 			account := &accounts[i]
-			r := &openAIRefreshRejection{credentials: openAIRefreshFingerprint(account), err: cause}
+			r := &openAIRefreshRejection{
+				credentials: openAIRefreshFingerprint(account),
+				attempt:     openAICredentialAttemptDigest(account),
+				err:         cause,
+			}
 			if account.Status == StatusError && isOpenAIRefreshProbeAccount(account, r) {
 				r.probe = &openAIAccessProbeSchedule{next: time.Now()}
 				// A newer live rejection or verification always takes precedence.
