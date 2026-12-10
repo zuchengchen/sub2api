@@ -41,6 +41,34 @@ func (b *openAIRecoveryBody) Close() error {
 	return nil
 }
 
+func TestOpenAIInferenceModelRejectionDoesNotRefreshOrDisableOAuth(t *testing.T) {
+	account, repo, executor, svc := newOpenAIInferenceUnauthorizedHTTPFixture()
+	account.Credentials["plan_type"] = "promax"
+	repo.account.Credentials["plan_type"] = "promax"
+	const payload = `{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"Model access denied"}}`
+	calls := 0
+	svc.httpUpstream = &openAIRecoveryUpstream{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusUnauthorized, Request: req, Body: io.NopCloser(strings.NewReader(payload))}, nil
+	}}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, chatgptCodexURL, strings.NewReader(`{"model":"gpt-test"}`))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+account.GetCredential("access_token"))
+	response, err := svc.doOpenAIInferenceUpstream(req, "", account)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.Equal(t, payload, string(body))
+	require.False(t, svc.recordOpenAIInferenceHTTPUnauthorized(t.Context(), response, body))
+	require.Equal(t, 1, calls)
+	require.Zero(t, executor.calls.Load())
+	require.Empty(t, repo.stateChecks)
+	stored, err := repo.GetByID(t.Context(), account.ID)
+	require.NoError(t, err)
+	require.True(t, stored.IsSchedulable())
+}
+
 func TestOpenAIUpstream_401ReloadThenRefreshWithoutMutatingRequest(t *testing.T) {
 	for _, compressed := range []bool{false, true} {
 		t.Run(map[bool]string{false: "raw", true: "zstd"}[compressed], func(t *testing.T) {

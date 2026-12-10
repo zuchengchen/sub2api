@@ -34,12 +34,48 @@ func TestOAuthReliabilityModelUnavailableStrictEvidence(t *testing.T) {
 		`{"detail":"` + oauthReliabilityModelUnavailableSentence + `","status":400,"status_code":"400"}`,
 		`{"error":{"type":"invalid_request_error","message":"The 'future-model-2050' model is not supported when using Codex with a ChatGPT account."}}`,
 	} {
-		for _, status := range []int{http.StatusBadRequest, http.StatusBadGateway} {
+		for _, status := range []int{400, 401, 403, 404, 502} {
 			require.True(t, isOpenAIModelUnavailableError(status, []byte(body)), "status=%d body=%s", status, body)
 		}
-		for _, status := range []int{200, 401, 403, 404, 413, 422, 429, 500, 503} {
+		for _, status := range []int{200, 413, 422, 429, 500, 503} {
 			require.False(t, isOpenAIModelUnavailableError(status, []byte(body)), "status=%d", status)
 		}
+	}
+}
+
+func TestOpenAIRequestScopedModelErrorDoesNotImplyCredentialFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, body string
+		status     int
+		modelError bool
+	}{
+		{"reported provider incompatibility", oauthReliabilityModelUnavailableDetail, 400, true},
+		{"upstream plain Codex rejection", oauthReliabilityModelUnavailableSentence, 403, true},
+		{"upstream plain model rejection", OpenAIModelUnavailableClientMessage, 403, true},
+		{"unknown provider", `{"error":{"message":"Unknown provider for model opus-4-7"}}`, 502, true},
+		{"generic model code", `{"error":{"code":"model_not_found","type":"upstream_error"}}`, 502, true},
+		{"model permission", `{"error":{"type":"permission_error","code":"permission_denied","param":"model"}}`, 403, true},
+		{"provider-specific permission type", `{"error":{"type":"access_denied_error","code":"model_access_denied"}}`, 403, true},
+		{"model missing or inaccessible", `{"error":{"message":"The model example does not exist or you do not have access to it."}}`, 403, true},
+		{"model-scoped 401", `{"error":{"code":"model_not_found"}}`, 401, true},
+		{"project model permission", `{"error":{"message":"Project test-project does not have access to model gpt-example"}}`, 403, true},
+		{"account suspended", `{"error":{"code":"account_suspended","message":"Account suspended"}}`, 403, false},
+		{"credential revoked", `{"error":{"code":"token_revoked","message":"token has been revoked"}}`, 401, false},
+		{"insufficient unrelated permissions", `{"error":{"code":"insufficient_permissions","param":"tools"}}`, 403, false},
+		{"quoted model access", `{"error":{"message":"Example: You do not have access to this model."},"request":{"code":"model_not_found"}}`, 403, false},
+		{"unrelated model parameter", `{"error":{"code":"model_not_found","param":"input"}}`, 403, false},
+		{"conflicting model status", `{"detail":"The 'gpt-example' model is not supported when using Codex with a ChatGPT account.","status":400,"status_code":403}`, 502, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.modelError, isOpenAIRequestScopedModelError(tc.status, []byte(tc.body)))
+			if tc.modelError {
+				sentinel := newOpenAIUpstreamFailoverError(tc.status, nil, []byte(tc.body), "", true)
+				require.False(t, sentinel.IsCredentialFailure())
+				require.False(t, sentinel.RetryableOnSameAccount)
+				require.False(t, sentinel.ShouldRetryNextAccount())
+				require.False(t, sentinel.ShouldReportAccountScheduleFailure())
+			}
+		})
 	}
 }
 
@@ -112,8 +148,8 @@ func TestOAuthReliabilityModelUnavailableFailoverPreservesTransport(t *testing.T
 			require.Equal(t, []byte(body), err.ResponseBody)
 			require.Equal(t, http.StatusBadRequest, err.ClientStatusCode)
 			require.Equal(t, OpenAIModelUnavailableClientMessage, err.ClientMessage)
-			require.Equal(t, GatewayFailureScopeAccount, err.Scope)
-			require.True(t, err.ShouldRetryNextAccount())
+			require.Equal(t, GatewayFailureScopeRequest, err.Scope)
+			require.False(t, err.ShouldRetryNextAccount())
 			require.False(t, err.RetryableOnSameAccount)
 			require.False(t, err.RequestScopedTransient)
 			require.Zero(t, err.SameAccountRetryDelay)
@@ -147,7 +183,7 @@ func TestOAuthReliabilityModelUnavailableRoutingScopeAndProgress(t *testing.T) {
 			{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
 			{Platform: PlatformDeepseek, Type: AccountTypeAPIKey},
 		} {
-			require.True(t, managed.shouldFailoverOpenAIUpstreamResponse(account, 400, "", []byte(body)))
+			require.False(t, managed.shouldFailoverOpenAIUpstreamResponse(account, 400, "", []byte(body)))
 			require.False(t, unmanaged.shouldFailoverOpenAIUpstreamResponse(account, 400, "", []byte(body)))
 		}
 		require.False(t, managed.shouldFailoverOpenAIUpstreamResponse(&Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}, 400, "", []byte(body)))
@@ -196,7 +232,7 @@ func oauthReliabilityModelUnavailableForwardFixture(t *testing.T, oauth, passthr
 	return svc, account, c, rec, upstream
 }
 
-func TestOAuthReliabilityModelUnavailableForwardKeepsAccountRouting(t *testing.T) {
+func TestOAuthReliabilityModelUnavailableForwardStopsAccountRotation(t *testing.T) {
 	request := []byte(`{"model":"gpt-5.4-mini","instructions":"test","input":"hello","stream":false}`)
 	for _, oauth := range []bool{false, true} {
 		for _, passthrough := range []bool{false, true} {
@@ -207,15 +243,11 @@ func TestOAuthReliabilityModelUnavailableForwardKeepsAccountRouting(t *testing.T
 						result, err := svc.Forward(context.Background(), c, account, request)
 						require.Nil(t, result, "rejection without usage must not fabricate billing")
 						var failover *UpstreamFailoverError
-						require.ErrorAs(t, err, &failover)
-						require.True(t, IsOpenAIModelUnavailableFailover(failover))
-						require.Equal(t, status, failover.StatusCode)
-						require.Equal(t, http.StatusBadRequest, failover.ClientStatusCode)
-						require.True(t, failover.ShouldRetryNextAccount())
-						require.False(t, failover.RetryableOnSameAccount)
-						require.Len(t, upstream.bodies, 1, "same-account rejection is deterministic")
-						require.False(t, c.Writer.Written())
-						require.Empty(t, rec.Body.String())
+						require.Error(t, err)
+						require.False(t, errors.As(err, &failover))
+						require.Len(t, upstream.bodies, 1)
+						require.Equal(t, http.StatusBadRequest, rec.Code)
+						require.Equal(t, "model_not_found", gjson.GetBytes(rec.Body.Bytes(), "error.code").Str)
 						require.Equal(t, "gpt-5.4-mini", gjson.GetBytes(upstream.lastBody, "model").String())
 						events := c.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
 						require.Equal(t, status, events[len(events)-1].UpstreamStatusCode, "diagnostics retain actual transport")
@@ -226,32 +258,27 @@ func TestOAuthReliabilityModelUnavailableForwardKeepsAccountRouting(t *testing.T
 	}
 }
 
-func TestOAuthReliabilityModelUnavailableNextAccountCanSucceed(t *testing.T) {
-	request := []byte(`{"model":"gpt-5.4-mini","instructions":"test","input":"hello","stream":false}`)
+func TestOAuthReliabilityModelUnavailableOtherModelOnSameAccountSucceeds(t *testing.T) {
 	const success = `{"id":"resp_ok","object":"response","status":"completed","output":[],"usage":{"input_tokens":2,"output_tokens":1}}`
 	for _, passthrough := range []bool{false, true} {
 		svc, account, c, rec, upstream := oauthReliabilityModelUnavailableForwardFixture(t, true, passthrough,
 			newOpenAIRejectedFieldTestResponse(400, oauthReliabilityModelUnavailableDetail), newOpenAIRejectedFieldTestResponse(200, success))
+		request := []byte(`{"model":"gpt-5.4-mini","instructions":"test","input":"hello","stream":false}`)
 		result, err := svc.Forward(context.Background(), c, account, request)
 		require.Nil(t, result)
-		var failover *UpstreamFailoverError
-		require.ErrorAs(t, err, &failover)
-		require.True(t, failover.ShouldRetryNextAccount())
-		require.False(t, c.Writer.Written())
-		// Model availability is per account: the caller can select another
-		// credential class without changing the request's model or reasoning.
-		apiAccount := newOpenAIRejectedFieldTestAccount()
-		apiAccount.Extra["openai_passthrough"] = passthrough
-		result, err = svc.Forward(context.Background(), c, apiAccount, request)
+		require.Error(t, err)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Len(t, upstream.bodies, 1)
+		require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+
+		c, rec = newOpenAIUpstreamErrorTestContext(t)
+		result, err = svc.Forward(context.Background(), c, account, ReplaceModelInBody(request, "gpt-6.2-sol"))
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		require.Equal(t, OpenAIUsage{InputTokens: 2, OutputTokens: 1}, result.Usage)
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Len(t, upstream.bodies, 2)
-		for _, body := range upstream.bodies {
-			require.Equal(t, "gpt-5.4-mini", gjson.GetBytes(body, "model").String())
-			require.False(t, gjson.GetBytes(body, "reasoning.effort").Exists())
-		}
+		require.Equal(t, "gpt-6.2-sol", gjson.GetBytes(upstream.lastBody, "model").Str)
 	}
 }
 

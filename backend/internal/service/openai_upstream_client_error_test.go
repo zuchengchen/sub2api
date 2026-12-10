@@ -56,8 +56,8 @@ func TestOpenAICompatibleModelNotFound400FailoverScope(t *testing.T) {
 		account *Account
 		want    bool
 	}{
-		{name: "openai api key", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, want: true},
-		{name: "compatible provider", account: &Account{Platform: PlatformDeepseek, Type: AccountTypeAPIKey}, want: true},
+		{name: "openai api key", account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, want: false},
+		{name: "compatible provider", account: &Account{Platform: PlatformDeepseek, Type: AccountTypeAPIKey}, want: false},
 		{name: "anthropic account", account: &Account{Platform: PlatformAnthropic, Type: AccountTypeAPIKey}, want: false},
 		{name: "missing account", account: nil, want: false},
 	} {
@@ -94,7 +94,7 @@ func TestOpenAICompatibleModelNotFound400WithoutManagedCandidatesRemainsTerminal
 	))
 }
 
-func TestFailoverOpenAIUpstreamHTTPError_ModelNotFoundIsNextAccountEligible(t *testing.T) {
+func TestFailoverOpenAIUpstreamHTTPError_ModelNotFoundStopsAccountRotation(t *testing.T) {
 	c, _ := newOpenAIUpstreamErrorTestContext(t)
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: &modelNotFoundManagedAccountRepo{}}
 	account := &Account{ID: 42, Name: "compatible", Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
@@ -105,11 +105,8 @@ func TestFailoverOpenAIUpstreamHTTPError_ModelNotFoundIsNextAccountEligible(t *t
 		context.Background(), c, account, resp, body, "model not found", "missing-model",
 	)
 
-	require.NotNil(t, failoverErr)
-	require.Equal(t, http.StatusBadRequest, failoverErr.StatusCode)
-	require.Equal(t, body, failoverErr.ResponseBody)
-	require.True(t, failoverErr.ShouldRetryNextAccount())
-	require.False(t, IsResponseCommitted(c), "failover must remain eligible before writing downstream")
+	require.Nil(t, failoverErr)
+	require.False(t, IsResponseCommitted(c), "the caller owns the protocol-specific error response")
 }
 
 // 主复现：原生 Responses 路径必须回真实的 400 与上游诊断信息，而不是可重试的 502。

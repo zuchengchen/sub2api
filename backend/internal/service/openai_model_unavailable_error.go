@@ -1,172 +1,17 @@
 package service
 
 import (
-	"context"
-	"crypto/sha256"
-	"encoding/json"
-	"log/slog"
-	"maps"
+	"bytes"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/tidwall/gjson"
 )
 
-type OpenAIModelUnavailableDisableRepository interface {
-	GetByID(context.Context, int64) (*Account, error)
-	DisableOpenAIModelUnavailableIfUnchanged(context.Context, *Account) (bool, error)
-}
-
-func snapshotOpenAIModelAttemptAccount(account *Account) *Account {
-	snapshot := snapshotOAuthRefreshAccount(account)
-	for key, value := range snapshot.Credentials {
-		snapshot.Credentials[key] = cloneOpenAIModelCredentialValue(value)
-	}
-	snapshot.Extra = maps.Clone(account.Extra)
-	return snapshot
-}
-
-// Keep the numeric types of the credential document for the JSONB comparison.
-func cloneOpenAIModelCredentialValue(value any) any {
-	switch value := value.(type) {
-	case map[string]any:
-		result := maps.Clone(value)
-		for key, field := range result {
-			result[key] = cloneOpenAIModelCredentialValue(field)
-		}
-		return result
-	case []any:
-		result := slices.Clone(value)
-		for i, field := range result {
-			result[i] = cloneOpenAIModelCredentialValue(field)
-		}
-		return result
-	case map[string]string:
-		return maps.Clone(value)
-	case []string:
-		return slices.Clone(value)
-	case json.RawMessage:
-		return slices.Clone(value)
-	default:
-		return value
-	}
-}
-func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUnavailableDisableRepository {
-	if s == nil {
-		return nil
-	}
-	repo := s.accountRepo
-	if repo == nil && s.openAITokenProvider != nil {
-		repo = s.openAITokenProvider.accountRepo
-	}
-	if repo == nil && s.rateLimitService != nil {
-		repo = s.rateLimitService.accountRepo
-	}
-	writer, _ := repo.(OpenAIModelUnavailableDisableRepository)
-	return writer
-}
-
-func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.Context, attempted *Account) bool {
-	if !attempted.IsOpenAICompatible() {
-		return false
-	}
-	writer := s.modelUnavailableAccountRepository()
-	if writer == nil {
-		return false
-	}
-	stateCtx, cancel := openAIAccountStateContext(ctx)
-	defer cancel()
-	applied, err := writer.DisableOpenAIModelUnavailableIfUnchanged(stateCtx, attempted)
-	if err != nil {
-		slog.Error("openai_model_unavailable_disable_failed", "account_id", attempted.ID, "error", err)
-		return false
-	}
-	if applied {
-		s.BlockAccountScheduling(attempted, time.Time{}, string(OpenAIModelUnavailableReason))
-		slog.Info("openai_model_unavailable_account_disabled", "account_id", attempted.ID)
-	}
-	return applied
-}
-
-// Pooled sockets can outlive a credential rotation. Keep a digest of the
-// authenticated handshake so a later terminal cannot disable its replacement.
-func openAIModelUnavailableAccountDigest(a *Account) [sha256.Size]byte {
-	if !a.IsOpenAICompatible() {
-		return [sha256.Size]byte{}
-	}
-	route := make(map[string]any, 3)
-	for _, key := range []string{"openai_passthrough", "openai_oauth_passthrough", "openai_passthrough_model_filter"} {
-		if value, present := a.Extra[key]; present {
-			route[key] = value
-		}
-	}
-	data, err := json.Marshal([]any{a.ID, a.Platform, a.Type, a.Credentials, a.ProxyID, route})
-	if err != nil {
-		return [sha256.Size]byte{}
-	}
-	return sha256.Sum256(data)
-}
-
-func (s *OpenAIGatewayService) observeOpenAIHTTPModelUnavailable(resp *http.Response, status int, payload []byte) bool {
-	attempt, ok := openAIInferenceHTTPAttempt(resp)
-	if !ok || attempt.account == nil || resp.Request.Context().Value(openAIModelUnverifiedResponseKey{}) != nil ||
-		!isOpenAIModelUnavailableError(status, payload) {
-		return false
-	}
-	attempt.modelUnavailableOnce.Do(func() {
-		attempt.modelDisabled = s.disableOpenAIModelUnavailableAccount(resp.Request.Context(), attempt.account)
-	})
-	return attempt.modelDisabled
-}
-
-type openAIModelUnverifiedResponseKey struct{}
-
-func (s *OpenAIGatewayService) disableOpenAIWSModelUnavailable(ctx context.Context, account *Account, version [sha256.Size]byte) {
-	if version == [sha256.Size]byte{} || account == nil {
-		return
-	}
-	// A refreshed dial may already have used a newer bearer, whereas a reused
-	// connection may still belong to a superseded credential.
-	if openAIModelUnavailableAccountDigest(account) != version {
-		repo := s.modelUnavailableAccountRepository()
-		if repo == nil {
-			return
-		}
-		stateCtx, cancel := openAIAccountStateContext(ctx)
-		defer cancel()
-		current, err := repo.GetByID(stateCtx, account.ID)
-		if err != nil || openAIModelUnavailableAccountDigest(current) != version {
-			return
-		}
-		account = current
-	}
-	s.disableOpenAIModelUnavailableAccount(ctx, account)
-}
-
-func openAIWSModelAttemptVersion(selected, owner *Account, headers http.Header, conn openAIWSClientConn) [sha256.Size]byte {
-	if selected == nil {
-		return [sha256.Size]byte{}
-	}
-	if owner == nil {
-		owner = selected
-	}
-	if native, ok := conn.(*coderOpenAIWSClientConn); ok && native.authAttemptChanged {
-		return [sha256.Size]byte{}
-	}
-	if !owner.IsOpenAICompatible() || selected.ID != owner.ID || selected.Type != owner.Type || selected.Platform != owner.Platform ||
-		valueOrZero(selected.ProxyID) != valueOrZero(owner.ProxyID) || !openAIInferenceBearerMatches(owner, headers) {
-		return [sha256.Size]byte{}
-	}
-	return openAIModelUnavailableAccountDigest(owner)
-}
-
 const (
-	// OpenAIModelUnavailableReason preserves account-specific model availability
-	// after the existing account-selection budget is exhausted. It does not grant
-	// another attempt, change the model, or establish an account's capabilities.
+	// OpenAIModelUnavailableReason identifies a rejection of this request's model.
+	// It supplies the client error for transports that return a typed failure.
 	OpenAIModelUnavailableReason        = GatewayFailureReason("openai_model_unavailable")
 	OpenAIModelUnavailableClientMessage = "The requested model is unavailable for this request. Check the model name and account access."
 )
@@ -185,16 +30,28 @@ func OpenAIModelUnavailableClientErrorBody() []byte {
 	return []byte(`{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"` + OpenAIModelUnavailableClientMessage + `"}}`)
 }
 
-// isOpenAIModelUnavailableError intentionally differs from the older routing
-// heuristic: final client semantics require unambiguous structured evidence.
-// Only a transport 400 or an intermediary's 502 wrapping the same model error
-// qualifies. HTTP 200, auth failures, rate limits and arbitrary 5xx do not.
-func isOpenAIModelUnavailableError(statusCode int, body []byte) bool {
-	if statusCode != http.StatusBadRequest && statusCode != http.StatusBadGateway {
+// Client normalization requires an unambiguous structured rejection.
+func isOpenAIModelUnavailableError(status int, body []byte) bool {
+	return openAIModelRejection(status, body, false)
+}
+
+// Providers can describe an unknown model without a standardized error code.
+// Those hints suffice to stop account rotation or credential penalties.
+func isOpenAIRequestScopedModelError(status int, body []byte) bool {
+	return openAIModelRejection(status, body, true)
+}
+
+func openAIModelRejection(status int, body []byte, includeProviderHints bool) bool {
+	if !openAIModelErrorStatus(status) || len(body) > maxOpenAIErrorNormalizationBytes {
 		return false
 	}
-	if len(body) == 0 || len(body) > maxOpenAIErrorNormalizationBytes || !openAIUnambiguousJSONObject(body) {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 {
 		return false
+	}
+	if body[0] != '{' {
+		message := string(body)
+		return includeProviderHints && (isOpenAICodexUnsupportedModelSentence(message) || isOpenAIUnroutableModelMessage(message))
 	}
 	root := parseRawJSONView(body)
 	if response := root.Get("response"); response.Exists() {
@@ -206,12 +63,15 @@ func isOpenAIModelUnavailableError(statusCode int, body []byte) bool {
 		}
 	}
 	if normalized, ok := normalizeOpenAIUpstreamError(body); ok {
-		if normalized.StatusCode != 0 && normalized.StatusCode != http.StatusBadRequest {
+		if normalized.StatusCode != 0 && (!openAIModelErrorStatus(normalized.StatusCode) || normalized.StatusCode == http.StatusBadGateway) {
 			return false
 		}
 		typ := strings.TrimSpace(normalized.Type)
 		param := strings.TrimSpace(normalized.Param)
-		if (typ != "" && typ != "invalid_request_error") || (param != "" && param != "model") {
+		if param != "" && param != "model" {
+			return false
+		}
+		if !openAIModelErrorType(typ) && !includeProviderHints {
 			return false
 		}
 		// A second provider error field may not contradict the selected error.
@@ -220,12 +80,20 @@ func isOpenAIModelUnavailableError(statusCode int, body []byte) bool {
 			return false
 		}
 		switch strings.TrimSpace(normalized.Code) {
-		case "model_not_found":
+		case "model_not_found", "unknown_model", "model_access_denied", "model_permission_denied", "model_not_allowed":
 			return true
-		case "model_not_available", "unsupported_model", "invalid_model":
+		case "model_not_available", "unsupported_model", "model_not_supported":
+			return param == "model" || includeProviderHints
+		case "invalid_model":
 			return param == "model"
+		case "permission_denied", "insufficient_permissions", "forbidden", "access_denied":
+			return param == "model" || isOpenAIModelAccessMessage(normalized.Message)
 		case "", "invalid_value":
-			return isOpenAICodexUnsupportedModelSentence(normalized.Message)
+			return isOpenAICodexUnsupportedModelSentence(normalized.Message) || isOpenAIModelAccessMessage(normalized.Message) ||
+				(param == "model" && (typ == "permission_error" || typ == "permission_denied")) ||
+				(includeProviderHints && isOpenAIUnroutableModelMessage(normalized.Message))
+		case "invalid_request_error":
+			return includeProviderHints && isOpenAIUnroutableModelMessage(normalized.Message)
 		default:
 			return false
 		}
@@ -233,17 +101,22 @@ func isOpenAIModelUnavailableError(statusCode int, body []byte) bool {
 	// ChatGPT's HTTP API also emits {"detail":"..."}. Accept this observed
 	// schema only, not a detail field embedded in response data or another error.
 	detail := root.Get("detail")
-	if detail.Type != gjson.String || !isOpenAICodexUnsupportedModelSentence(detail.String()) {
+	if detail.Type != gjson.String || !openAIUnambiguousJSONObject(body) ||
+		(!isOpenAICodexUnsupportedModelSentence(detail.String()) && !isOpenAIModelAccessMessage(detail.String()) &&
+			!(includeProviderHints && isOpenAIUnroutableModelMessage(detail.String()))) {
 		return false
 	}
 	valid := true
+	detailStatus := 0
 	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "detail":
 		case "status", "status_code":
 			if value.Type != gjson.Null {
 				status, err := strconv.Atoi(value.String())
-				valid = (value.Type == gjson.Number || value.Type == gjson.String) && err == nil && status == http.StatusBadRequest
+				valid = (value.Type == gjson.Number || value.Type == gjson.String) && err == nil && openAIModelErrorStatus(status) && status != http.StatusBadGateway &&
+					(detailStatus == 0 || detailStatus == status)
+				detailStatus = status
 			}
 		default:
 			valid = false
@@ -251,6 +124,52 @@ func isOpenAIModelUnavailableError(statusCode int, body []byte) bool {
 		return valid
 	})
 	return valid
+}
+
+func openAIModelErrorStatus(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusBadGateway:
+		return true
+	default:
+		return false
+	}
+}
+
+func openAIModelErrorType(typ string) bool {
+	switch typ {
+	case "", "invalid_request_error", "permission_error", "permission_denied", "forbidden", "not_found_error", "model_not_found":
+		return true
+	default:
+		return false
+	}
+}
+
+func isOpenAIModelAccessMessage(message string) bool {
+	msg := strings.ToLower(strings.TrimSpace(message))
+	if !strings.HasPrefix(msg, "you ") && !strings.HasPrefix(msg, "your ") &&
+		!strings.HasPrefix(msg, "project ") && !strings.HasPrefix(msg, "this account ") &&
+		!strings.HasPrefix(msg, "the account ") && !strings.HasPrefix(msg, "the model ") {
+		return false
+	}
+	if strings.HasPrefix(msg, "the model ") && strings.Contains(msg, " does not exist or you do not have access to it") {
+		return true
+	}
+	for _, phrase := range []string{"do not have access to", "don't have access to", "does not have access to", "doesn't have access to", "not authorized to use"} {
+		if _, object, ok := strings.Cut(msg, phrase+" "); ok {
+			return strings.HasPrefix(object, "this model") || strings.HasPrefix(object, "the requested model") ||
+				strings.HasPrefix(object, "the model") || strings.HasPrefix(object, "model ")
+		}
+	}
+	return false
+}
+
+func isOpenAIUnroutableModelMessage(message string) bool {
+	msg := strings.ToLower(strings.TrimSpace(message))
+	return strings.TrimSpace(message) == OpenAIModelUnavailableClientMessage || msg == "unknown model" || msg == "model not found" ||
+		strings.HasPrefix(msg, "unknown model: ") || strings.HasPrefix(msg, "unknown model ") ||
+		strings.HasPrefix(msg, "model not found: ") || strings.HasPrefix(msg, "unknown provider for model ") ||
+		strings.HasPrefix(msg, "unsupported model: ") || strings.HasPrefix(msg, "the requested model is not supported") ||
+		isOpenAIModelAccessMessage(msg)
 }
 
 // The full provider sentence is the evidence; the token is bounded syntax,

@@ -105,6 +105,8 @@ type GatewayErrorWriter func(c *gin.Context, status int, message string)
 func AnthropicErrorWriter(c *gin.Context, status int, message string) {
 	errorType := "api_error"
 	switch status {
+	case http.StatusBadRequest:
+		errorType = "invalid_request_error"
 	case http.StatusNotFound:
 		errorType = "not_found_error"
 	case http.StatusForbidden:
@@ -129,13 +131,11 @@ func GoogleErrorWriter(c *gin.Context, status int, message string) {
 
 // OpenAIErrorWriter 按 OpenAI API 规范输出模型级错误（model_not_found）。
 func OpenAIErrorWriter(c *gin.Context, status int, message string) {
-	c.JSON(status, gin.H{
-		"error": gin.H{
-			"message": message,
-			"type":    "invalid_request_error",
-			"code":    "model_not_found",
-		},
-	})
+	modelError := gin.H{"message": message, "type": "invalid_request_error", "code": "model_not_found"}
+	if status == http.StatusBadRequest {
+		modelError["param"] = "model"
+	}
+	c.JSON(status, gin.H{"error": modelError})
 }
 
 // RequireGroupAssignment 检查 API Key 是否已分配到分组，

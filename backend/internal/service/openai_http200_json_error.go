@@ -60,7 +60,6 @@ func (s *OpenAIGatewayService) handleOpenAIHTTP200JSONFailure(
 		}
 		status = openAIStreamFailureStatus(body, upstreamError.Message)
 		if isOpenAIModelUnavailableError(http.StatusBadRequest, body) {
-			s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, body)
 			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
 			return usage, fmt.Errorf("upstream model unavailable"), true
 		}

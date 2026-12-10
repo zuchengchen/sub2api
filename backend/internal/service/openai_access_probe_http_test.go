@@ -35,6 +35,7 @@ func TestRejectedOpenAIAccessProbeHTTP(t *testing.T) {
 		{name: "failed terminal", code: 200, body: delta + strings.ReplaceAll(terminal, "completed", "failed"), want: openAIAccessProbeRetry},
 		{name: "bounded input", code: 200, body: strings.Repeat("x", openAIAccessProbeBodyLimit) + "\n" + final, want: openAIAccessProbeRetry},
 		{name: "same credential rejected", code: 401, want: openAIAccessProbeUnauthorized},
+		{name: "only model permission rejected", code: 401, body: `{"error":{"code":"model_not_found","param":"model"}}`, want: openAIAccessProbeSkipped},
 		{name: "rate limit", code: 429, want: openAIAccessProbeRetry},
 		{name: "provider unavailable", code: 503, want: openAIAccessProbeRetry},
 		{name: "permanent non-auth request failure", code: 400, want: openAIAccessProbeSkipped},

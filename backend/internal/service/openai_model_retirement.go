@@ -112,9 +112,6 @@ func filterRetiredOpenAIPublicModelsBody(body []byte, accounts []Account, codex 
 // Compact-only administrator mappings are evaluated against their actual
 // target, without treating an old client-visible name as a retired target.
 func supportsOpenAIRequestModel(account *Account, requestedModel string, requireCompact bool) bool {
-	if !account.AllowsOpenAIOAuthModelPolicy(requestedModel) {
-		return false
-	}
 	if validateRetiredOpenAIRequestModel(account, requestedModel, requireCompact, "") != nil {
 		return false
 	}
@@ -122,7 +119,7 @@ func supportsOpenAIRequestModel(account *Account, requestedModel string, require
 	if isRetiredOpenAISubscriptionModel(account, target) {
 		return false
 	}
-	if account.IsOpenAIOAuthLike() && account.IsOpenAIPassthroughEnabled() && !isOpenAICodexPassthroughModel(target) {
+	if account.RejectsOpenAICodexModel(target) {
 		return false
 	}
 	return account.isModelMappingSupported(requestedModel)

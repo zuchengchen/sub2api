@@ -331,33 +331,13 @@ func (s *OpenAIGatewayService) shouldFailoverOpenAIUpstreamResponse(account *Acc
 	if isOpenAIEncryptedContentError(upstreamMsg, upstreamBody) {
 		return false
 	}
-	modelUnavailable := isOpenAIModelUnavailableError(statusCode, upstreamBody)
-	if modelUnavailable {
-		// A semantic model error does not authorize replay after model/tool
-		// work or real usage, even if an intermediary wrapped it in HTTP 502.
-		var guard openAIResponseReplayGuard
-		guard.Observe(upstreamBody, "response.failed")
-		if !guard.CanReplay(nil) {
-			return false
-		}
+	if isOpenAIRequestScopedModelError(statusCode, upstreamBody) {
+		return false
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, upstreamMsg, upstreamBody) {
 		return true
 	}
 	if isOpenAIRequestBodyTooLargeError(statusCode, upstreamMsg, upstreamBody) {
-		return true
-	}
-	// A missing model is account/provider availability, not a malformed client
-	// request. Keep this unconditional exception inside the OpenAI-compatible
-	// gateway and require an eligible account so Anthropic/Gemini paths retain
-	// their existing opt-in 400 behavior.
-	// A bare forwarding service has no account-selection owner to consume a
-	// failover sentinel. In that mode (used by direct/single-account callers),
-	// preserve the deterministic upstream 400 instead of returning an unwritten
-	// retry signal. Managed gateway instances always have an account repository;
-	// their handler can exclude this account and actually select another one.
-	if s != nil && s.accountRepo != nil && account != nil && account.IsOpenAICompatible() && statusCode == http.StatusBadRequest &&
-		(isOpenAICompatibleModelNotFound400(upstreamBody) || modelUnavailable) {
 		return true
 	}
 	if s.shouldFailoverUpstreamError(statusCode) {
@@ -387,7 +367,7 @@ func isOpenAICompatibleModelNotFoundBody(respBody []byte) bool {
 }
 
 // IsOpenAICompatibleModelNotFound400 reports whether an OpenAI-compatible 400
-// is an account-specific missing-model response eligible for failover.
+// names a missing model in an OpenAI-compatible upstream response.
 func IsOpenAICompatibleModelNotFound400(respBody []byte) bool {
 	return isOpenAICompatibleModelNotFound400(respBody)
 }
@@ -409,7 +389,7 @@ func newOpenAIUpstreamFailoverError(
 	upstreamMsg string,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
-	modelUnavailable := isOpenAIModelUnavailableError(statusCode, responseBody)
+	modelUnavailable := isOpenAIRequestScopedModelError(statusCode, responseBody)
 	requestScopedCapacity := !modelUnavailable && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
@@ -431,14 +411,12 @@ func newOpenAIUpstreamFailoverError(
 		failoverErr.ClientMessage = OpenAIRequestBodyTooLargeClientMessage
 	}
 	if modelUnavailable {
-		// Model support can differ by account/provider. Preserve existing
-		// next-account routing, but never retry this deterministic rejection on
-		// the same account or present an exhausted request as an upstream 502.
+		// A rejected model cannot establish a failure of the chosen credential.
 		failoverErr.RetryableOnSameAccount = false
 		failoverErr.RequestScopedTransient = false
-		failoverErr.Scope = GatewayFailureScopeAccount
+		failoverErr.Scope = GatewayFailureScopeRequest
 		failoverErr.Reason = OpenAIModelUnavailableReason
-		failoverErr.NextAccountAction = NextAccountRetry
+		failoverErr.NextAccountAction = NextAccountStop
 		failoverErr.ClientStatusCode = http.StatusBadRequest
 		failoverErr.ClientMessage = OpenAIModelUnavailableClientMessage
 	} else if isOpenAIHTTPUpstreamAccessStateError(statusCode, upstreamMsg, responseBody) {
@@ -748,12 +726,9 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 		cfg = s.cfg
 	}
 	limit := openAIUpstreamErrorBodyReadLimitForConfig(cfg)
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if int64(len(body)) > limit {
 		return body[:limit]
-	}
-	if err == nil && resp.StatusCode != http.StatusOK {
-		s.observeOpenAIHTTPModelUnavailable(resp, resp.StatusCode, body)
 	}
 	return body
 }
@@ -840,6 +815,10 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		upstreamDetail = truncateString(string(body), maxBytes)
 	}
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
+	modelRejection := isOpenAIRequestScopedModelError(resp.StatusCode, body)
+	if modelRejection {
+		MarkOpenAIRequestModelRejection(c)
+	}
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	if isOpenAIModelUnavailableError(resp.StatusCode, body) {
 		model := firstRequestedModel(requestedModel)
@@ -955,7 +934,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		reqModel, _, _ = extractOpenAIRequestMetaFromBody(requestBody)
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
-	shouldDisable := inference401 || s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, reqModel)
+	shouldDisable := !modelRejection && (inference401 || s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, reqModel))
 	kind := "http_error"
 	if shouldDisable {
 		kind = "failover"
@@ -1117,6 +1096,10 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		upstreamDetail = truncateString(string(body), maxBytes)
 	}
 	setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, upstreamDetail)
+	modelRejection := isOpenAIRequestScopedModelError(resp.StatusCode, body)
+	if modelRejection {
+		MarkOpenAIRequestModelRejection(c)
+	}
 	if isOpenAIModelUnavailableError(resp.StatusCode, body) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
@@ -1187,7 +1170,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		modelForCooldown = requestedModel[0]
 	}
 	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp) // already handled in the shared CC pipeline
-	shouldDisable := !inference401 && s.handleOpenAIHTTPAccountUpstreamError(
+	shouldDisable := !modelRejection && !inference401 && s.handleOpenAIHTTPAccountUpstreamError(
 		c.Request.Context(), account, resp, body, modelForCooldown,
 	)
 	kind := "http_error"

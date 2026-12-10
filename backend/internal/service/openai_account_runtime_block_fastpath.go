@@ -138,6 +138,15 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return true
 	}
 
+	if account.IsOpenAICompatible() && isOpenAIRequestScopedModelError(statusCode, responseBody) {
+		// Preserve the existing model-specific cooldown for an attributed
+		// rejection. Never pass a model error to account or team suspension.
+		if s != nil && s.rateLimitService != nil && firstRequestedModel(canonicalModel) != "" {
+			s.rateLimitService.HandleUpstreamModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody)
+		}
+		return false
+	}
+
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIContextWindowError("", responseBody) {
 		return false
 	}

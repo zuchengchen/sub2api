@@ -56,6 +56,9 @@ func openAIWSDialForbiddenIsEdge(dialErr *openAIWSDialError) bool {
 }
 
 func openAIWSDialRejectClass(dialErr *openAIWSDialError) string {
+	if dialErr != nil && isOpenAIRequestScopedModelError(dialErr.StatusCode, dialErr.ResponseBody) {
+		return string(OpenAIModelUnavailableReason)
+	}
 	if dialErr != nil && dialErr.StatusCode == http.StatusForbidden {
 		if openAIWSDialForbiddenIsEdge(dialErr) {
 			return "edge_forbidden"

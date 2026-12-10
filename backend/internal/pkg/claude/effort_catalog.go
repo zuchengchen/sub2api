@@ -67,6 +67,16 @@ func IsMythos52(model string) bool {
 	return normalizeEffortModelID(model) == "claude-mythos-5-2"
 }
 
+// IsClaudeModelID accepts Claude family IDs and their provider or Bedrock
+// spellings. Match the model component so unrelated custom aliases stay valid.
+func IsClaudeModelID(model string) bool {
+	if slash := strings.LastIndexByte(model, '/'); slash >= 0 {
+		model = model[slash+1:]
+	}
+	id := normalizeEffortModelID(model)
+	return id == "claude" || strings.HasPrefix(id, "claude-")
+}
+
 func normalizeEffortModelID(model string) string {
 	id := strings.ToLower(strings.TrimSpace(model))
 	id = strings.TrimPrefix(id, "models/")

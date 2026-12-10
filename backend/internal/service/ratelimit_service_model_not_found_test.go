@@ -59,7 +59,7 @@ func TestRateLimitService_HandleUpstreamError_ModelNotFoundUsesModelRateLimit(t 
 		"gpt-5.4",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Zero(t, repo.tempCalls)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	call := repo.modelRateLimitCalls[0]
@@ -83,7 +83,7 @@ func TestRateLimitService_HandleUpstreamError_APIKeyModel401UsesModelRateLimit(t
 		"definitely-not-real",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Zero(t, repo.tempCalls)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	call := repo.modelRateLimitCalls[0]
@@ -106,7 +106,7 @@ func TestRateLimitService_HandleUpstreamError_ModelNotFoundWriteFailureDoesNotTe
 		"gpt-5.4",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Zero(t, repo.tempCalls)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 }
@@ -356,7 +356,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedModelUsesModelRateLi
 		"gpt-5.6-sol",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Zero(t, repo.tempCalls)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	call := repo.modelRateLimitCalls[0]
@@ -381,7 +381,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedModelIgnoresOldOAuth
 		"gpt-5.6-sol",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	require.Equal(t, "gpt-5.6-sol", repo.modelRateLimitCalls[0].scope)
 }
@@ -421,7 +421,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedImageModelSkipsCoold
 				model,
 			)
 
-			require.True(t, handled, "attempt should still fail over")
+			require.False(t, handled, "the account remains available to other models")
 			require.Empty(t, repo.modelRateLimitCalls,
 				"image models must not be cooled down: the account still serves them over /v1/images/*")
 			require.Zero(t, repo.tempCalls)
@@ -443,7 +443,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedTextModelStillCoolsD
 		"gpt-5.6-sol",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1, "non-image plan-gated models keep the existing cooldown")
 	require.Equal(t, upstreamCodexPlanGatedModelReason, repo.modelRateLimitCalls[0].reason)
 }
@@ -481,7 +481,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedImageModelKeepsCoold
 		"gpt-image-2",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1,
 		"/v1/images/* 上的 plan-gated 拒绝是真实的能力缺失，必须保留冷却刹车")
 	require.Equal(t, "gpt-image-2", repo.modelRateLimitCalls[0].scope)
@@ -504,7 +504,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedImageModelSkipsCoold
 		"gpt-image-2",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Empty(t, repo.modelRateLimitCalls)
 }
 
@@ -525,7 +525,7 @@ func TestRateLimitService_HandleUpstreamError_CodexPlanGatedOldOAuthImageAliasDo
 		"my-draw-alias",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1)
 	require.Equal(t, "my-draw-alias", repo.modelRateLimitCalls[0].scope, "旧 OAuth 映射不再把此模型转换为图片")
 }
@@ -545,7 +545,7 @@ func TestRateLimitService_HandleUpstreamError_ModelNotFoundImageModelStillCoolsD
 		"gpt-image-2",
 	)
 
-	require.True(t, handled)
+	require.False(t, handled)
 	require.Len(t, repo.modelRateLimitCalls, 1, "守卫只作用于 codex plan-gated 分支")
 	require.Equal(t, upstreamModelNotFoundReason, repo.modelRateLimitCalls[0].reason)
 }

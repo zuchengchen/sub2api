@@ -28,10 +28,8 @@ func TestIsModelSupported_OpenAIOAuthEmptyMapping_ServableModels(t *testing.T) {
 		"gpt-5.1-codex-mini",
 		"gpt-5",
 		"codex-mini-latest",
-		"gpt5.3codex",       // 别名拼写
-		"gpt-image-1",       // 图像生成模型
-		"claude-sonnet-4-6", // /v1/messages 调度默认映射兜底
-		"claude-3-opus-20240229",
+		"gpt5.3codex",     // 别名拼写
+		"gpt-image-1",     // 图像生成模型
 		"gpt-4o",          // 保守 fail-open：非黑名单模型保持允许
 		"my-custom-alias", // 自定义别名可能由渠道级映射在转发前改写，保持允许
 	}
@@ -46,6 +44,10 @@ func TestIsModelSupported_OpenAIOAuthEmptyMapping_RejectsForeignModels(t *testin
 	// Codex 上游必然以不可重试的 400 拒绝这些厂商家族；调度阶段就应跳过
 	// 该账号，让显式声明支持的 API Key 账号接手（#3662）。
 	foreign := []string{
+		"claude-sonnet-4-6",
+		"claude-3-opus-20240229",
+		"claude-opus-5.5",
+		"provider/Claude-opus-5.5",
 		"deepseek-v4",
 		"deepseek-chat",
 		"glm-4.7",
@@ -63,6 +65,35 @@ func TestIsModelSupported_OpenAIOAuthEmptyMapping_RejectsForeignModels(t *testin
 	}
 	for _, model := range foreign {
 		require.False(t, account.IsModelSupported(model), "expected %q to be rejected by empty-mapping OpenAI OAuth account", model)
+	}
+}
+
+func TestIsOpenAIGroupClaudeRequestUsesSiteGroupAndOriginalModel(t *testing.T) {
+	gpt := &APIKey{Group: &Group{Platform: PlatformOpenAI}}
+	composite := &APIKey{Group: &Group{Platform: PlatformComposite}}
+	for _, model := range []string{"claude", " CLAUDE-OPUS-5.5 ", "anthropic/claude-opus-5.5", "anthropic.claude-opus-5.5",
+		"us.anthropic.claude-sonnet-5-5", "arn:aws:bedrock:us-east-1:999:inference-profile/global.anthropic.claude-opus-5-5-v1:0"} {
+		require.True(t, IsOpenAIGroupClaudeRequest(gpt, model), model)
+		require.False(t, IsOpenAIGroupClaudeRequest(composite, model), model)
+	}
+	for _, model := range []string{"gpt-6.2-sol", "provider/gpt-6.2-sol", "my-claude-alias", "claudette", "anthropic.gpt-custom"} {
+		require.False(t, IsOpenAIGroupClaudeRequest(gpt, model), model)
+	}
+	require.False(t, IsOpenAIGroupClaudeRequest(nil, "claude-opus-5.5"))
+}
+
+func TestCodexModelEligibilityUsesCompactTarget(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		account := newOpenAIOAuthAccountForModelTest()
+		account.Type = AccountTypeSetupToken // setup-token accounts honor stored compact rules.
+		account.Extra["openai_passthrough"] = passthrough
+		account.Credentials = map[string]any{"compact_model_mapping": map[string]any{
+			"claude-opus-5.5": "gpt-5.6-sol", "deepseek-team": "gpt-5.6-sol", "team-alias": "claude-opus-5.5",
+		}}
+		require.True(t, supportsOpenAIRequestModel(account, "claude-opus-5.5", true))
+		require.True(t, supportsOpenAIRequestModel(account, "deepseek-team", true))
+		require.False(t, supportsOpenAIRequestModel(account, "team-alias", true))
+		require.False(t, supportsOpenAIRequestModel(account, "claude-opus-5.5", false))
 	}
 }
 
@@ -154,8 +185,8 @@ func TestIsModelSupported_NonOpenAIPlatformsUnchanged(t *testing.T) {
 func TestIsOpenAIOAuthServableModel(t *testing.T) {
 	require.True(t, isOpenAIOAuthServableModel("gpt-5.4-high"))
 	require.True(t, isOpenAIOAuthServableModel("  gpt-5.3-codex  "))
-	require.False(t, isOpenAICodexPassthroughModel("claude-3-5-haiku-20241022"))
-	require.False(t, isOpenAICodexPassthroughModel("provider/claude-fable-5-1"))
+	require.False(t, isOpenAIOAuthServableModel("claude-3-5-haiku-20241022"))
+	require.False(t, isOpenAIOAuthServableModel("provider/claude-fable-5-1"))
 	require.True(t, isOpenAIOAuthServableModel("DeepThink-x"))  // 非黑名单前缀，保持允许
 	require.False(t, isOpenAIOAuthServableModel("DeepSeek-V4")) // 大小写不敏感
 	require.False(t, isOpenAIOAuthServableModel("qwen3-235b-thinking"))

@@ -97,9 +97,6 @@ func (s *OpenAIGatewayService) readOpenAIUpstreamErrorWithCompleteness(resp *htt
 	}
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	complete := readErr == nil && int64(len(respBody)) <= limit
-	if complete && resp.StatusCode != http.StatusOK {
-		s.observeOpenAIHTTPModelUnavailable(resp, resp.StatusCode, respBody)
-	}
 	if int64(len(respBody)) > limit {
 		respBody = respBody[:limit]
 	}
@@ -125,21 +122,15 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 ) *UpstreamFailoverError {
 	inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
-	modelReplayAllowed := true
-	if (account == nil || account.Platform != PlatformGrok) && isOpenAIModelUnavailableError(resp.StatusCode, respBody) {
-		var guard openAIResponseReplayGuard
-		guard.Observe(respBody, "response.failed")
-		modelReplayAllowed = guard.CanReplay(c) && !IsResponseCommitted(c) && !openAIStreamClientOutputStarted(c, false) && (ctx == nil || ctx.Err() == nil)
-		shouldFailover = shouldFailover && modelReplayAllowed
+	if (account == nil || account.Platform != PlatformGrok) && isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
+		return nil
 	}
 	tempUnscheduled := false
 	if !inference401 && c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		stateCtx, cancelState := openAIAccountStateContext(ctx)
 		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(stateCtx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
 		cancelState()
-		// Preserve the configured scheduling side effect without allowing it
-		// to replay work which already produced output/usage or was canceled.
-		shouldFailover = tempUnscheduled && modelReplayAllowed
+		shouldFailover = tempUnscheduled
 	}
 	if account != nil && account.Platform == PlatformGrok {
 		shouldFailover = s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)

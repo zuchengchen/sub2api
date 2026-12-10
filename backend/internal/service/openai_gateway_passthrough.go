@@ -393,15 +393,6 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		if actualModel == "" {
 			actualModel = reqModel
 		}
-		if account.IsOpenAIOAuthLike() && !isOpenAICodexPassthroughModel(actualModel) {
-			headers := http.Header{"Authorization": {"Bearer " + token}}
-			if attempted := s.openAIInferenceAuthAttemptAccount(ctx, account, headers); attempted != nil {
-				s.disableOpenAIModelUnavailableAccount(ctx, attempted)
-			}
-			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalModelConfiguration)
-			writeOpenAIModelUnavailableTerminal(c, http.StatusBadRequest, openAIModelErrorResponses)
-			return nil, fmt.Errorf("unsupported Codex passthrough model %q", actualModel)
-		}
 		if validationErr := validateOpenAIOAuthFinalRequest(c, account, actualModel, c.GetHeader(responsesLiteHeader), body); validationErr != nil {
 			writeOpenAIProtocolValidationError(c, validationErr, false)
 			return nil, validationErr
@@ -451,7 +442,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			}
 			upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(probeBody)))
 			if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
-				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried, resp,
+				c, account, requestedModel, body, resp.StatusCode, upstreamMsg, probeBody, compactModelFallbackRetried,
 			); retry {
 				s.appendOpenAICompactFallbackRetryOps(c, account, resp, probeBody, upstreamMsg, true)
 				fromModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
@@ -470,7 +461,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// 透传模式默认保持原样代理；容量错误以及 API-key 上游的瞬时
 			// 5xx 应先触发多账号 failover，且此时尚未写入下游响应。
 			// probeBody 已在上方任务探测时读取过一次，直接复用避免重复读取。
-			if s.shouldFailoverOpenAIPassthroughResponse(c, account, resp.StatusCode, probeBody) {
+			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
 				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 			}
 			handleErr := s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
@@ -516,7 +507,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
 					_ = resp.Body.Close()
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if s.shouldFailoverOpenAIPassthroughResponse(c, account, compactResp.StatusCode, compactBody) {
+					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
 						return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
 					}
 					handleErr := s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
@@ -565,7 +556,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 				if signal, ok := asOpenAICompactFallbackSignal(handleErr); ok {
 					_ = resp.Body.Close()
 					compactResp, compactBody := openAICompactFallbackErrorResponse(resp, signal)
-					if s.shouldFailoverOpenAIPassthroughResponse(c, account, compactResp.StatusCode, compactBody) {
+					if shouldFailoverOpenAIPassthroughResponse(account, compactResp.StatusCode, compactBody) {
 						return nil, s.handleFailoverErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
 					}
 					handleErr := s.handleErrorResponsePassthrough(ctx, compactResp, c, account, body, compactBody)
@@ -854,26 +845,6 @@ func stripOpenAILegacyResponsesBeta(headers http.Header) {
 	}
 }
 
-// Managed passthrough has the same bounded next-account selection owner as
-// native Responses. A precise model rejection can select another account even
-// for OAuth (which cannot enable API-key pool mode). Do not create a new retry
-// signal for standalone callers or after cancellation/downstream commitment.
-func (s *OpenAIGatewayService) shouldFailoverOpenAIPassthroughResponse(c *gin.Context, account *Account, statusCode int, responseBody []byte) bool {
-	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
-		return false
-	}
-	if isOpenAIContextWindowError("", responseBody) {
-		return false
-	}
-	if s != nil && s.accountRepo != nil && account != nil && account.IsOpenAICompatible() &&
-		isOpenAIModelUnavailableError(statusCode, responseBody) {
-		var guard openAIResponseReplayGuard
-		guard.Observe(responseBody, "response.failed")
-		return guard.CanReplay(c) && !openAIStreamClientOutputStarted(c, false)
-	}
-	return shouldFailoverOpenAIPassthroughResponse(account, statusCode, responseBody)
-}
-
 func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, responseBody []byte) bool {
 	if hit, _, _ := detectOpenAICyberPolicy(responseBody); hit {
 		return false
@@ -881,14 +852,8 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	if isOpenAIContextWindowError("", responseBody) {
 		return false
 	}
-	if isOpenAIModelUnavailableError(statusCode, responseBody) {
-		// A pool status override cannot replay work already represented in
-		// the rejection envelope. Observe only upstream output/actual usage.
-		var guard openAIResponseReplayGuard
-		guard.Observe(responseBody, "response.failed")
-		if !guard.CanReplay(nil) {
-			return false
-		}
+	if isOpenAIRequestScopedModelError(statusCode, responseBody) {
+		return false
 	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		return true
@@ -1245,7 +1210,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	logOpenAIInstructionsRequiredDebug(ctx, c, account, resp.StatusCode, upstreamMsg, requestBody, body)
 	// 错误体虽不会原样透传，运行态账号状态仍需更新，避免粘性路由继续复用
 	// 刚被限流的账号。cyber 不冷却账号；真实推理的 HTTP 401 单独按鉴权失败处理。
-	if _, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp); !cyberHit || inference401 {
+	if isOpenAIRequestScopedModelError(resp.StatusCode, body) {
+		MarkOpenAIRequestModelRejection(c)
+	} else if _, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp); inference401 || !cyberHit {
 		reqModel, _, _ := extractOpenAIRequestMetaFromBody(requestBody)
 		canonicalModel := canonicalOpenAIAccountSchedulingModel(account, reqModel)
 		_ = s.handleOpenAIInferenceHTTPError(ctx, account, resp, body, canonicalModel)
@@ -1953,6 +1920,9 @@ func ApplyOpenAIStreamFailedFrameRule(c *gin.Context, failoverErr *UpstreamFailo
 }
 
 func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIRequestScopedModelError(openAIStreamFailureStatus(payload, message), payload) {
+		return false
+	}
 	upstreamError, ok := normalizeOpenAIUpstreamError(payload)
 	if !ok {
 		return false
@@ -2019,6 +1989,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 }
 
 func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
+	if isOpenAIRequestScopedModelError(openAIStreamFailureStatus(payload, message), payload) {
+		return false
+	}
 	upstreamError, ok := normalizeOpenAIUpstreamError(payload)
 	if !ok {
 		return false
@@ -2083,8 +2056,9 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForRe
 	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
-	if isOpenAIModelUnavailableTerminalEvent(payload) {
-		return http.StatusBadRequest, s.observeOpenAIHTTPModelUnavailable(response, http.StatusBadRequest, payload)
+	if isOpenAIRequestScopedModelError(statusCode, payload) {
+		MarkOpenAIRequestModelRejection(c)
+		return http.StatusBadRequest, false
 	}
 	if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI) {
 		return statusCode, false
@@ -2123,7 +2097,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForRe
 }
 
 func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []byte, message string) bool {
-	if account == nil {
+	if account == nil || isOpenAIRequestScopedModelError(openAIStreamFailureStatus(payload, message), payload) {
 		return false
 	}
 	// 容量降载是请求级信号，不是账号级故障：上游只是让本次请求稍后再试。
@@ -2271,7 +2245,7 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverErrorWithModelAndReplayBou
 	if len(payload) > 0 && account != nil {
 		failoverErr.StreamFailedFrame = &OpenAIStreamFailedFrame{Platform: account.Platform, Payload: payload, Message: message}
 	}
-	if failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient || failoverErr.Reason == OpenAIQuotaExhaustedReason {
+	if failoverErr.Scope == GatewayFailureScopeRequest || failoverErr.IsCredentialFailure() || failoverErr.RequestScopedTransient || failoverErr.Reason == OpenAIQuotaExhaustedReason {
 		return failoverErr
 	}
 	// Preserve the existing generic envelope for unclassified stream failures;
@@ -2482,6 +2456,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, bareErrorPayload, failedMessage, resp, resp.Header, mappedModel)
 			bareErrorAccountSideEffectsPending = false
 		}
+		if isOpenAIRequestScopedModelError(openAIStreamFailureStatus(bareErrorPayload, failedMessage), bareErrorPayload) {
+			MarkOpenAIRequestModelRejection(c)
+		}
+		if !clientDisconnected && !openAIStreamClientOutputStarted(c, clientOutputStarted) && isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
+			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+			failureDelivered = true
+			return
+		}
 		if clientDisconnected || !writePendingLines() {
 			return
 		}
@@ -2629,9 +2611,6 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						UpstreamOutTok: usage.OutputTokens,
 					})
 				}
-				if !cyberHit && (eventType == "response.failed" || !codexFailureTerminal) {
-					s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, dataBytes)
-				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				upstreamFailureRecorded := false
 				if !outputStarted && !cyberHit && replayGuard.CanReplay(c) {
@@ -2641,6 +2620,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					if compactErr := newOpenAICompactFallbackSignal(c, dataBytes, failedMessage); compactErr != nil {
 						return resultWithUsage(), compactErr
 					}
+				}
+				if !cyberHit && (!codexFailureTerminal || eventType == "response.failed") && isOpenAIRequestScopedModelError(openAIStreamFailureStatus(dataBytes, failedMessage), dataBytes) {
+					MarkOpenAIRequestModelRejection(c)
+				}
+				if !outputStarted && !cyberHit && (!codexFailureTerminal || eventType == "response.failed") && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
+					s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+					writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+					return resultWithUsage(), errors.New("upstream rejected the requested model")
 				}
 				if (outputStarted || !replayGuard.CanReplay(c)) && !cyberHit {
 					if codexFailureTerminal && eventType == "error" && !openAIReportsFreePlan(http.StatusTooManyRequests, dataBytes) {

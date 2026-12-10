@@ -418,9 +418,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		zap.Int64("api_key_id", apiKey.ID),
 		zap.Any("group_id", apiKey.GroupID),
 	)
-	if !h.ensureResponsesDependencies(c, reqLog) {
-		return
-	}
 
 	// Read request body
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
@@ -431,6 +428,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	if len(body) == 0 {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", userfacing.RequestBodyEmpty)
+		return
+	}
+	if rejectOpenAIGroupClaudeBody(c, apiKey, body, false) {
+		return
+	}
+	if !h.ensureResponsesDependencies(c, reqLog) {
 		return
 	}
 	service.TraceOpenAIRequestIngress(c, body)
@@ -762,11 +765,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			if len(failedAccountIDs) == 0 {
-				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) {
-					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", userfacing.NoAvailableCompactAccounts, streamStarted)
-					return
-				}
 				if imageSizeRouted {
 					if tier, unsupported := h.gatewayService.OpenAIImageSizeTierUnsupported(c.Request.Context(), apiKey.GroupID, forwardModel, imageSize, requiredCapability, ""); unsupported {
 						service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
@@ -775,11 +773,16 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					}
 				}
 				cls := classifyNoAccountErrorFromGin(c, h.gatewayService, apiKey, forwardModel, reqModel, requestPlatform)
+				if legacyCompact && errors.Is(err, service.ErrNoAvailableCompactAccounts) && cls.Status != http.StatusBadRequest {
+					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "compact_not_supported", userfacing.NoAvailableCompactAccounts, streamStarted)
+					return
+				}
 				cls = classifySelectionFailureError(err, cls)
 				if !cls.ModelNotFound {
 					markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 				}
-				h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+				h.writeOpenAISelectionError(c, cls, streamStarted, false)
 				return
 			}
 			if lastFailoverErr != nil {
@@ -804,7 +807,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
-			h.handleStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			h.writeOpenAISelectionError(c, cls, streamStarted, false)
 			return
 		}
 		if previousResponseID != "" && selection != nil && selection.Account != nil {
@@ -1110,7 +1113,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if schedulingSucceeded && result != nil {
 					schedulingFirstToken = result.FirstTokenMs
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), schedulingSucceeded, schedulingFirstToken, err)
+				if !service.OpenAIRequestModelRejected(c) {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), schedulingSucceeded, schedulingFirstToken, err)
+				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
@@ -1322,6 +1327,19 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		zap.Any("group_id", apiKey.GroupID),
 	)
 
+	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
+	if err != nil {
+		writeRequestBodyReadFailure(c, reqLog, err, h.anthropicErrorResponse)
+		return
+	}
+	if len(body) == 0 {
+		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", userfacing.RequestBodyEmpty)
+		return
+	}
+
+	if rejectOpenAIGroupClaudeBody(c, apiKey, body, true) {
+		return
+	}
 	// 检查分组是否允许 /v1/messages 调度
 	if !allowOpenAICompatibleMessagesDispatch(c, apiKey) {
 		h.anthropicErrorResponse(c, http.StatusForbidden, "permission_error",
@@ -1330,16 +1348,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	}
 
 	if !h.ensureResponsesDependencies(c, reqLog) {
-		return
-	}
-
-	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
-	if err != nil {
-		writeRequestBodyReadFailure(c, reqLog, err, h.anthropicErrorResponse)
-		return
-	}
-	if len(body) == 0 {
-		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", userfacing.RequestBodyEmpty)
 		return
 	}
 
@@ -1497,7 +1505,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if !cls.ModelNotFound {
 						markOpsRoutingCapacityLimitedIfNoAvailable(c, err)
 					}
-					h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+					h.writeOpenAISelectionError(c, cls, streamStarted, true)
 					return
 				}
 			} else {
@@ -1518,7 +1526,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			if !cls.ModelNotFound {
 				markOpsRoutingCapacityLimited(c)
 			}
-			h.anthropicStreamingAwareError(c, cls.Status, cls.ErrType, cls.Message, streamStarted)
+			h.writeOpenAISelectionError(c, cls, streamStarted, true)
 			return
 		}
 		account := selection.Account
@@ -1724,7 +1732,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					submitMessagesUsage(result)
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				if !service.OpenAIRequestModelRejected(c) {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				}
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
 				reqLog.Warn("openai_messages.forward_failed",
 					zap.Int64("account_id", account.ID),
@@ -2820,15 +2830,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	reqModel := strings.TrimSpace(gjson.GetBytes(firstMessage, "model").String())
-	if reqModel == "" {
-		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "model is required in first response.create payload")
-		return
-	}
 	// 分组级模型白名单：首帧校验客户端模型，不通过则关闭连接并标记运维原因。
 	// 必须在合成路由解析和上游模型映射之前执行。
 	// 与 HTTP 准入一致：帧内重复 model 键/大小写变体可能被上游按末值绑定，
 	// 全部候选值逐一校验，任一未命中即拒绝。
 	firstModelCandidates := requestmodel.FromBodyCandidates("", "application/json", firstMessage)
+	if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, 1, firstModelCandidates); err != nil {
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "requested model unavailable")
+		return
+	}
+	if reqModel == "" {
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "model is required in first response.create payload")
+		return
+	}
 	if blocked := blockedModelAllowlistCandidate(apiKey.Group, firstModelCandidates); blocked != "" {
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 		middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
@@ -3165,20 +3179,19 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
-			if lastFailoverErr != nil {
-				logOpenAIQuotaRouting(c, lastFailoverErr, "no_eligible_account", 0, switchCount+1)
-				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
-			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
-			}
-			return
 		}
-		if selection == nil || selection.Account == nil {
+		if err != nil || selection == nil || selection.Account == nil {
 			if lastFailoverErr != nil {
 				logOpenAIQuotaRouting(c, lastFailoverErr, "no_eligible_account", 0, switchCount+1)
 				closeOpenAIWSFailoverExhausted(c, wsConn, lastFailoverErr)
 			} else {
-				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, wsForwardModel, reqModel)
+				if cls.Status == http.StatusBadRequest && cls.ModelNotFound {
+					writeOpenAIWSModelError(c, wsConn, 0, cls.Message)
+					closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "requested model unavailable")
+				} else {
+					closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "no available account")
+				}
 			}
 			return
 		}
@@ -3332,6 +3345,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			MaxReasoningEffortOverLimit: maxReasoningEffortOverLimit,
 			ReasoningEffortMappings:     reasoningEffortMappings,
 			TurnStarted:                 recordTurnStart,
+			CheckFrameModel: func(turn int, payload []byte) error {
+				route := ""
+				// Realtime session.update binds session.model even if a separate
+				// top-level model is present on the same frame.
+				if gjson.GetBytes(payload, "type").String() == "session.update" {
+					route = "/v1/live"
+				}
+				candidates := requestmodel.FromBodyCandidates(route, "application/json", payload)
+				return rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, candidates)
+			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
 				c.Set(contentModerationWSTurnContextKey, turn)
 				service.BeginOpsStreamTurn(c, turn)
@@ -3356,6 +3379,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = reqModel
 				}
 				candidates := append([]string{model}, requestmodel.FromBodyCandidates("", "application/json", payload)...)
+				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, candidates); err != nil {
+					return err
+				}
 				if blocked := blockedModelAllowlistCandidate(apiKey.Group, candidates); blocked != "" {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
@@ -3379,6 +3405,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = reqModel
 				}
 				setOpsRequestContext(c, model, true)
+				// Native ingress resolves the next frame before its BeforeRequest hook.
+				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, []string{model}); err != nil {
+					return "", err
+				}
 				routeModel := model
 				if apiKey.Group != nil && apiKey.Group.Platform == service.PlatformComposite {
 					// The account, target platform and route context are connection-scoped.
@@ -3400,6 +3430,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					!apiKeyCanAccessAccountModels(c, apiKey, account, false, forwardModel) {
 					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 					return "", service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, service.VipExclusiveModelAccessMessage, nil)
+				}
+				target := service.ResolveOpenAIAccountUpstreamModelForRequest(account, forwardModel, false)
+				if account.RejectsOpenAICodexModel(target) {
+					service.MarkOpenAIRequestModelRejection(c)
+					service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					writeOpenAIWSModelError(c, wsConn, 0, service.OpenAICodexUnsupportedModelMessage(target))
+					return "", service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "requested model unavailable", errOpenAIWSUnsupportedModelSwitch)
 				}
 				mappedModelUnchanged := false
 				if err := h.gatewayService.CheckOpenAIAstraModelPolicy(ctx, account, forwardModel); err != nil {
@@ -3537,7 +3574,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if scheduleModel == "" {
 					scheduleModel = turnRequestedModel
 				}
-				if openAIForwardHasSchedulingSample(result) {
+				if openAIForwardHasSchedulingSample(result) && !service.OpenAIRequestModelRejected(c) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, turnErr == nil && openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 				}
 				inboundEndpoint := GetInboundEndpoint(c)
@@ -3693,7 +3730,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 
-			if shouldReportOpenAIWSProxyAccountFailure(err) {
+			if shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsForwardModel, false, nil), false, nil, err)
 			}
 			closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
