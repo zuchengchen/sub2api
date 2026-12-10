@@ -119,8 +119,14 @@ func (s *OpenAIGatewayService) openAIInferenceAuthAttemptAccount(ctx context.Con
 	if !account.IsOpenAICompatible() {
 		return nil
 	}
-	repo := s.modelUnavailableAccountRepository()
-	if repo == nil {
+	// Read the sent credential only when its owner can apply a guarded state
+	// update. A rate-limit repository alone has no inference or model tracker.
+	var readAccount func(context.Context, int64) (*Account, error)
+	if repo := s.openAIInferenceAccountRepository(); account.IsOpenAI() && repo != nil {
+		readAccount = repo.GetByID
+	} else if repo := s.modelUnavailableAccountRepository(); repo != nil {
+		readAccount = repo.GetByID
+	} else {
 		return nil
 	}
 	if openAIInferenceBearerMatches(account, sentHeaders) {
@@ -131,7 +137,7 @@ func (s *OpenAIGatewayService) openAIInferenceAuthAttemptAccount(ctx context.Con
 	}
 	ctx, cancel := context.WithTimeout(ctx, openAIAccountStateUpdateTimeout)
 	defer cancel()
-	latest, err := repo.GetByID(ctx, account.ID)
+	latest, err := readAccount(ctx, account.ID)
 	if err != nil || latest == nil || latest.ID != account.ID || latest.Platform != account.Platform || latest.Type != account.Type ||
 		valueOrZero(latest.ProxyID) != valueOrZero(account.ProxyID) || !openAIInferenceBearerMatches(latest, sentHeaders) {
 		return nil
