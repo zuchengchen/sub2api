@@ -16,6 +16,7 @@ import (
 )
 
 type OpenAIModelUnavailableDisableRepository interface {
+	GetByID(context.Context, int64) (*Account, error)
 	DisableOpenAIModelUnavailableIfUnchanged(context.Context, *Account) (bool, error)
 }
 
@@ -53,28 +54,27 @@ func cloneOpenAIModelCredentialValue(value any) any {
 		return value
 	}
 }
-func (s *OpenAIGatewayService) modelUnavailableAccountRepository() AccountRepository {
+func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUnavailableDisableRepository {
 	if s == nil {
 		return nil
 	}
-	if s.accountRepo != nil {
-		return s.accountRepo
+	repo := s.accountRepo
+	if repo == nil && s.openAITokenProvider != nil {
+		repo = s.openAITokenProvider.accountRepo
 	}
-	if s.openAITokenProvider != nil && s.openAITokenProvider.accountRepo != nil {
-		return s.openAITokenProvider.accountRepo
+	if repo == nil && s.rateLimitService != nil {
+		repo = s.rateLimitService.accountRepo
 	}
-	if s.rateLimitService != nil {
-		return s.rateLimitService.accountRepo
-	}
-	return nil
+	writer, _ := repo.(OpenAIModelUnavailableDisableRepository)
+	return writer
 }
 
 func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.Context, attempted *Account) bool {
 	if !attempted.IsOpenAICompatible() {
 		return false
 	}
-	writer, ok := s.modelUnavailableAccountRepository().(OpenAIModelUnavailableDisableRepository)
-	if !ok {
+	writer := s.modelUnavailableAccountRepository()
+	if writer == nil {
 		return false
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
