@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -3298,6 +3299,7 @@ func (s *oauthPendingFlowDefaultSubAssignerStub) AssignOrExtendSubscription(
 }
 
 type oauthPendingFlowTotpCacheStub struct {
+	mu             sync.Mutex
 	setupSessions  map[int64]*service.TotpSetupSession
 	loginSessions  map[string]*service.TotpLoginSession
 	verifyAttempts map[int64]int
@@ -3324,13 +3326,17 @@ func (s *oauthPendingFlowTotpCacheStub) DeleteSetupSession(_ context.Context, us
 }
 
 func (s *oauthPendingFlowTotpCacheStub) GetLoginSession(_ context.Context, tempToken string) (*service.TotpLoginSession, error) {
-	if s == nil || s.loginSessions == nil {
+	if s == nil {
 		return nil, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.loginSessions[tempToken], nil
 }
 
 func (s *oauthPendingFlowTotpCacheStub) SetLoginSession(_ context.Context, tempToken string, session *service.TotpLoginSession, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.loginSessions == nil {
 		s.loginSessions = map[string]*service.TotpLoginSession{}
 	}
@@ -3339,28 +3345,39 @@ func (s *oauthPendingFlowTotpCacheStub) SetLoginSession(_ context.Context, tempT
 }
 
 func (s *oauthPendingFlowTotpCacheStub) DeleteLoginSession(_ context.Context, tempToken string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.loginSessions[tempToken]; !exists {
+		return service.ErrInvalidTotpLoginSession
+	}
 	delete(s.loginSessions, tempToken)
 	return nil
 }
 
-func (s *oauthPendingFlowTotpCacheStub) IncrementVerifyAttempts(_ context.Context, userID int64) (int, error) {
-	if s.verifyAttempts == nil {
-		s.verifyAttempts = map[int64]int{}
-	}
-	s.verifyAttempts[userID]++
-	return s.verifyAttempts[userID], nil
-}
-
 func (s *oauthPendingFlowTotpCacheStub) GetVerifyAttempts(_ context.Context, userID int64) (int, error) {
-	if s == nil || s.verifyAttempts == nil {
+	if s == nil {
 		return 0, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.verifyAttempts[userID], nil
 }
 
-func (s *oauthPendingFlowTotpCacheStub) ClearVerifyAttempts(_ context.Context, userID int64) error {
-	delete(s.verifyAttempts, userID)
-	return nil
+func (s *oauthPendingFlowTotpCacheStub) RecordVerifyResult(_ context.Context, userID int64, valid bool, maxAttempts int, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.verifyAttempts[userID] >= maxAttempts {
+		return true, nil
+	}
+	if valid {
+		delete(s.verifyAttempts, userID)
+	} else {
+		if s.verifyAttempts == nil {
+			s.verifyAttempts = map[int64]int{}
+		}
+		s.verifyAttempts[userID]++
+	}
+	return false, nil
 }
 
 func (s *oauthPendingFlowTotpCacheStub) SetStepUpGrant(_ context.Context, _ int64, _ string, _ time.Duration) error {
