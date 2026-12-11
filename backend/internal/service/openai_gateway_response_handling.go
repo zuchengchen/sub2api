@@ -464,6 +464,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			bareErrorAccountSideEffectsPending = false
 		}
 		if codexFailureTerminal && sawBareError && !sawResponseFailed && !clientDisconnected {
+			s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, bareErrorPayload)
 			applyAttemptResponseHeaders()
 			if _, err := writePendingString(buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtStamper.Value(), bareErrorPayload, failedMessage)); err != nil {
 				handlePendingWriteError(err)
@@ -656,6 +657,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			cyberHit := false
 			if eventType == "response.failed" || eventType == "error" {
+				if !codexFailureTerminal || eventType == "response.failed" {
+					s.observeForwardedOpenAIErrorEnvelope(resp, dataBytes)
+				}
 				if openAIImageGenerationUserError(dataBytes) != nil {
 					imageErrorPayload = append(imageErrorPayload[:0], dataBytes...)
 				} else {
@@ -822,6 +826,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				eventType,
 				openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
+				if !suppressCurrentEvent && !failureDelivered && !clientDisconnected && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
+					s.disableOpenAIHTTPModelUnavailable(resp)
+				}
 				dataBytes = sanitizedData
 				data = string(sanitizedData)
 				line = "data: " + data
@@ -2080,6 +2087,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 	replayGuard := openAIResponseReplayGuardForSSE(bodyText)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
+		s.observeForwardedOpenAIErrorEnvelope(resp, terminalPayload)
 		cyberHit := markOpenAICyberPolicyEvent(c, terminalPayload, resp.StatusCode, usage)
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {
@@ -2224,7 +2232,9 @@ func buildOpenAIResponseFailedEvent(responseID, model string, createdAt int64, s
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
 	errorSource := []byte(nil)
-	if normalized, ok := normalizeOpenAIUpstreamError(source); ok {
+	if isOpenAIModelUnavailableTerminalEvent(source) {
+		errorSource = OpenAIModelUnavailableClientErrorBody()
+	} else if normalized, ok := normalizeOpenAIUpstreamError(source); ok {
 		errorSource = normalized.ErrorBody
 	}
 
@@ -2364,7 +2374,7 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 
 func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string, payload []byte) error {
 	if isOpenAIModelUnavailableTerminalEvent(payload) {
-		writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+		s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 		return fmt.Errorf("upstream model unavailable")
 	}
 	if upstreamErr := openAIImageGenerationUserError(payload); upstreamErr != nil {

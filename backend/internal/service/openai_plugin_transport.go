@@ -19,25 +19,41 @@ func (s *OpenAIGatewayService) SetPluginManager(manager *PluginManager) {
 // doOpenAIUpstream 只在 OpenAI OAuth 能力绑定已启用时把真实请求交给插件。
 // 插件返回标准 http.Response，响应解析、错误映射、SSE 和计费仍由现有核心链处理。
 func (s *OpenAIGatewayService) doOpenAIUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false)
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false, false)
 }
 
 func (s *OpenAIGatewayService) doOpenAIInferenceUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
-	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, account != nil && account.IsOpenAI())
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, account != nil && account.IsOpenAI(), account.IsOpenAICompatible())
 }
 
-func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference bool) (response *http.Response, err error) {
+// Tool calls can report a model rejection without establishing an inference 401.
+func (s *OpenAIGatewayService) doOpenAIModelUpstream(request *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	return s.doOpenAIUpstreamWithAuthTracking(request, proxyURL, account, false, account.IsOpenAICompatible())
+}
+
+func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference, modelRequest bool) (response *http.Response, err error) {
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err
 	}
 	probeRoute, cooldownProbe := request.Context().Value(openAICooldownAuthProbeKey{}).(openAIAuthProbeProxy)
-	attempt := request
+	var attempt *http.Request
 	var attemptedAccount *Account
-	if inference {
+	if inference || modelRequest {
+		// Transports can mutate their input request in place before returning
+		// it as response.Request. Keep the original URL, workspace and headers.
+		attempt = request.Clone(request.Context())
 		attemptedAccount = s.openAIInferenceAuthAttemptAccount(request.Context(), account, request.Header)
+		selected := attemptedAccount
+		if s.modelUnavailableAccountRepository() != nil && (selected == nil || !openAIInferenceBearerMatches(account, request.Header)) {
+			selected = snapshotOpenAIInferenceAttemptAccount(account)
+		}
 		defer func() {
 			if err == nil {
-				markOpenAIInferenceAuthAttempt(response, attempt, attemptedAccount)
+				if attemptedAccount != nil && !sameOpenAIModelAttemptRoute(selected, attemptedAccount) {
+					// A newer bearer was sent using routing chosen for the older account.
+					markOpenAIModelUnverifiedResponse(response)
+				}
+				markOpenAIUpstreamAttempt(response, attempt, attemptedAccount, inference)
 			}
 		}()
 	}
@@ -100,8 +116,8 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	}
 	retry.Header = reloadedHeaders
 	sentAuthorization = reloadedHeaders.Get("Authorization")
-	if inference {
-		attempt = retry
+	if inference || modelRequest {
+		attempt = retry.Clone(retry.Context())
 		attemptedAccount = nil
 		if valueOrZero(reloadedOwner.ProxyID) == valueOrZero(account.ProxyID) && openAIInferenceBearerMatches(reloadedOwner, retry.Header) {
 			attemptedAccount = snapshotOpenAIInferenceAttemptAccount(reloadedOwner)
@@ -144,8 +160,8 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		_ = response.Body.Close()
 	}
 	retry.Header.Set("Authorization", "Bearer "+token)
-	if inference || responses {
-		attempt = retry
+	if inference || modelRequest || responses {
+		attempt = retry.Clone(retry.Context())
 		attemptedAccount = nil
 		if valueOrZero(credentialAccount.ProxyID) == valueOrZero(account.ProxyID) {
 			attemptedAccount = s.openAIInferenceAuthAttemptAccount(retry.Context(), credentialAccount, retry.Header)
@@ -293,12 +309,15 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxy
 			if response != nil && response.Request == nil {
 				response.Request = request
 			}
+			// Plugins expose their input, not the authenticated upstream hop.
+			markOpenAIModelUnverifiedResponse(response)
 			return response, err
 		}
 	}
 	response, err := s.doOpenAIHTTPTransport(request, proxyURL, account, account)
 	if response != nil && response.Request == nil {
 		response.Request = request
+		markOpenAIModelUnverifiedResponse(response)
 	}
 	return response, err
 }

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -894,6 +895,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	oauthRecoveryStep := 0
 	var oauthCredentialOwner *Account
 	var upstreamConn openAIWSClientConn
+	var modelAttempt openAIWSModelAttempt
 	statusCode := 0
 	var handshakeHeaders http.Header
 	for {
@@ -905,10 +907,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
 		sentHeaders := cloneHeader(headers)
 		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
+		modelAttempt = openAIWSModelAttemptForDial(account, attempted, sentHeaders)
 		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
 			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
 		}, headers, dialer)
 		cancelDial()
+		modelAttempt = modelAttempt.verified(upstreamConn, err)
 		if err == nil {
 			break
 		}
@@ -919,6 +923,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
 		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
+			s.disableOpenAIWSModelUnavailable(ctx, account, modelAttempt)
 			recordOpenAIWSDialRejected(c, account, dialErr)
 			return newOpenAIUpstreamFailoverError(statusCode, handshakeHeaders, responseBody, err.Error(), false)
 		}
@@ -1314,6 +1319,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
+	lastModelRejectionTurn := int32(-1)
+	disableForModelRejection := func() {
+		if turn := completedTurns.Load(); turn != lastModelRejectionTurn {
+			s.disableOpenAIWSModelUnavailable(ctx, account, modelAttempt)
+			lastModelRejectionTurn = turn
+		}
+	}
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1446,14 +1458,28 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			},
 			BeforeWriteClient: func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error {
 				if msgType != coderws.MessageText {
+					// Binary frames are passed through unchanged.
+					if msgType == coderws.MessageBinary && bytes.Contains(payload, []byte(OpenAIModelUnavailableClientMessage)) {
+						eventType := gjson.GetBytes(payload, "type").String()
+						if (eventType == "error" || eventType == "response.failed") && openAIErrorHasFixedModelMessage(http.StatusBadRequest, payload) {
+							disableForModelRejection()
+						}
+					}
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}
-				if (eventType == "error" || eventType == "response.failed") && markOpenAIWSV2PassthroughCyberPolicy(c, payload) {
-					return nil
+				if eventType == "error" || eventType == "response.failed" {
+					cyberHit := markOpenAIWSV2PassthroughCyberPolicy(c, payload)
+					if openAIWSModelUnavailableFrame(eventType, payload) {
+						disableForModelRejection()
+						return nil
+					}
+					if cyberHit {
+						return nil
+					}
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
 				var guard openAIResponseReplayGuard

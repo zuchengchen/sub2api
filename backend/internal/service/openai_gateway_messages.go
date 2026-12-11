@@ -806,6 +806,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
 		if len(prior.failurePayload) > 0 {
 			payload = prior.failurePayload
+			s.observeForwardedOpenAIErrorEnvelope(resp, payload)
+		} else if !prior.verifiedModelRejection {
+			markOpenAIModelUnverifiedResponse(resp)
 		}
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
@@ -838,7 +841,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
-			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorMessages)
+			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorMessages)
 			return partialResult(), fmt.Errorf("upstream model unavailable")
 		}
 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
@@ -992,8 +995,11 @@ type openAICompatPriorModelAudit struct {
 	// Keep the exact failed envelope for semantic classification and strict
 	// parameter repair. Bounded to avoid retaining oversized terminal output.
 	failurePayload []byte
-	enabled        bool
-	observer       upstreamResponseModelObserver
+	// Larger frames are projected into ResponsesError, which drops param,
+	// type and duplicate keys. Verify the model verdict before that projection.
+	verifiedModelRejection bool
+	enabled                bool
+	observer               upstreamResponseModelObserver
 }
 
 func newOpenAICompatPriorModelAudit(account *Account) openAICompatPriorModelAudit {
@@ -1045,6 +1051,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			prior.failurePayload = nil
 			if len(payload) <= 64*1024 {
 				prior.failurePayload = append([]byte(nil), payload...)
+			} else {
+				prior.verifiedModelRejection = isOpenAIModelUnavailableTerminalEvent(payload) || openAIErrorHasFixedModelMessage(http.StatusBadRequest, payload)
 			}
 		}
 	}
@@ -1474,7 +1482,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 					if !clientDisconnected {
-						writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorMessages)
+						s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorMessages)
 						clientOutputStarted = true
 					}
 					streamNonFailoverErr = fmt.Errorf("upstream model unavailable")

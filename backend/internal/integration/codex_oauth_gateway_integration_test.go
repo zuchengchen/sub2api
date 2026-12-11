@@ -126,6 +126,64 @@ func TestCodexOAuthQuotaFailoverIntegration(t *testing.T) {
 	}
 }
 
+func TestCodexOAuthFirstModelRejectionDisablesStickyAccount(t *testing.T) {
+	require.NoError(t, timezone.Init("UTC"))
+	gin.SetMode(gin.TestMode)
+	store := newCodexIntegrationStore(t)
+	for _, mode := range []string{"http", "ctx_pool", "passthrough"} {
+		t.Run(mode, func(t *testing.T) {
+			upstream := newCodexIntegrationUpstream(t)
+			f := newCodexIntegrationGateway(t, store, upstream, mode)
+			ctx := context.Background()
+			if mode == "http" {
+				resp, err := f.post(ctx, f.failoverKey.Key, "model-denied", "/v1/responses")
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s", body)
+				require.Equal(t, service.OpenAIModelUnavailableClientMessage, gjson.GetBytes(body, "error.message").String())
+			} else {
+				require.ErrorContains(t, f.runWS(f.failoverKey, "model-denied"), service.OpenAIModelUnavailableClientMessage)
+			}
+			attempts := upstream.requestsFor("model-denied")
+			require.Len(t, attempts, 1)
+			id := attempts[0].accountID
+			account, err := f.accountRepo.GetByID(ctx, id)
+			require.NoError(t, err)
+			require.Equal(t, service.AccountStatusInactive, account.Status)
+			require.False(t, account.Schedulable)
+			cached, err := repository.NewSchedulerCache(store.redis).GetAccount(ctx, id)
+			require.NoError(t, err)
+			require.NotNil(t, cached)
+			require.Equal(t, service.AccountStatusInactive, cached.Status)
+			require.False(t, cached.Schedulable)
+			f.drain(t)
+			for _, row := range f.rows(t, f.failoverKey.ID) {
+				require.Equal(t, id, row.accountID)
+				require.Zero(t, row.input+row.output)
+				require.Zero(t, row.actual)
+			}
+
+			// The same key, model and session must be routed to a healthy account.
+			if mode == "http" {
+				f.completedHTTP(t, f.failoverKey, "model-followup", "/v1/responses")
+			} else {
+				f.completedWS(t, f.failoverKey, "model-followup")
+			}
+			next := upstream.requestsFor("model-followup")
+			require.Len(t, next, 1)
+			require.NotEqual(t, id, next[0].accountID)
+			f.drain(t)
+			rows := f.rows(t, f.failoverKey.ID)
+			require.NotEmpty(t, rows)
+			require.Equal(t, next[0].accountID, rows[len(rows)-1].accountID)
+			require.Equal(t, 120, rows[len(rows)-1].input+rows[len(rows)-1].output)
+			require.Empty(t, upstream.errorsSnapshot())
+		})
+	}
+}
+
 func TestCodexOAuthQuotaHTTPAndSSE(t *testing.T) {
 	require.NoError(t, timezone.Init("UTC"))
 	gin.SetMode(gin.TestMode)

@@ -93,6 +93,8 @@ type UpgradeResult struct {
 	ServerMaxWindowBits int
 	// Body carries the non-101 response body (bounded).
 	Body []byte
+	// BodyIncomplete marks a truncated or interrupted non-101 response.
+	BodyIncomplete bool
 }
 
 // ReadUpgradeResponse reads the server's handshake reply from br. On a 101 the
@@ -115,8 +117,9 @@ func ReadUpgradeResponse(br *bufio.Reader, maxBodyBytes int64) (*UpgradeResult, 
 	}
 	// Honor Content-Length/chunked framing. Waiting for socket EOF on a rejected
 	// persistent HTTP connection would consume the entire handshake timeout.
-	body, _ := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes))
-	res.Body = body
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
+	res.BodyIncomplete = err != nil || int64(len(body)) > maxBodyBytes
+	res.Body = body[:min(int64(len(body)), maxBodyBytes)]
 	return res, nil
 }
 

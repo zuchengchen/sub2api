@@ -291,6 +291,12 @@ func (u *codexIntegrationUpstream) serve(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "unknown synthetic account/body", 400)
 		return
 	}
+	if record.marker == "model-denied" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"detail":"The 'gpt-5.2' model is not supported when using Codex with a ChatGPT account."}`)
+		return
+	}
 	if record.marker == "http-quota-json" || record.marker == "http-quota-sse" {
 		u.mu.Lock()
 		if u.quotaFirst == 0 {
@@ -389,6 +395,11 @@ func (u *codexIntegrationUpstream) serveWS(w http.ResponseWriter, r *http.Reques
 		record, ok := u.capture(r, body, true)
 		if !ok {
 			_ = conn.Close(websocket.StatusPolicyViolation, "unknown synthetic account/body")
+			return
+		}
+		if record.marker == "model-denied" {
+			frame := []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"model_not_found","param":"model","message":"The 'gpt-5.2' model is not supported when using Codex with a ChatGPT account."}}}`)
+			_ = conn.Write(ctx, websocket.MessageText, frame)
 			return
 		}
 		if !u.waitIsolation(ctx, record.marker) {

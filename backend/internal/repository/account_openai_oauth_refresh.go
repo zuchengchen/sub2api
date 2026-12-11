@@ -15,6 +15,7 @@ var _ service.OpenAIOAuthRefreshErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIInferenceAuthErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIFreePlanRepository = (*accountRepository)(nil)
 var _ service.OpenAICredentialDisableRepository = (*accountRepository)(nil)
+var _ service.OpenAIModelUnavailableDisableRepository = (*accountRepository)(nil)
 
 // GetOpenAICachedInferenceAccount reads the current credential owner and
 // scheduling state without loading the account's groups or proxy records.
@@ -84,19 +85,38 @@ func (r *accountRepository) ApplyOpenAIFreePlanIfUnchanged(ctx context.Context, 
 	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query, service.AccountStatusInactive)
 }
 
-func (r *accountRepository) DisableOpenAICredentialIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
-	if !attempted.IsOpenAIOAuthLike() {
-		return false, nil
-	}
-	// An inactive snapshot may predate a manual reactivation with the same credentials.
-	const query = `
+// An inactive snapshot may predate a manual reactivation with the same credentials.
+const disableOpenAIAccountIfUnchanged = `
 		WITH updated AS (
 		UPDATE accounts AS a
 		SET status = $1, schedulable = FALSE, updated_at = NOW()` + openAIRefreshAccountMatch + `
 			AND (a.status <> $1 OR a.schedulable)
-			AND (NOT $8::boolean OR a.status = $1)` + openAIRefreshAccountChangedOutbox
+			AND (NOT $8::boolean OR a.status = $1)`
+
+func (r *accountRepository) DisableOpenAICredentialIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
+	if !attempted.IsOpenAIOAuthLike() {
+		return false, nil
+	}
+	const query = disableOpenAIAccountIfUnchanged + openAIRefreshAccountChangedOutbox
 	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
 		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive)
+}
+
+func (r *accountRepository) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
+	if !attempted.IsOpenAICompatible() {
+		return false, nil
+	}
+	// Model mappings and endpoint keys live in credentials. Match the passthrough
+	// settings as well, without depending on volatile usage metadata.
+	const query = disableOpenAIAccountIfUnchanged + `
+			AND jsonb_build_array(a.extra->'openai_passthrough', a.extra->'openai_oauth_passthrough',
+				a.extra->'openai_passthrough_model_filter') = $9::jsonb` + openAIRefreshAccountChangedOutbox
+	route, err := json.Marshal(service.OpenAIModelUnavailableRoute(attempted))
+	if err != nil {
+		return false, err
+	}
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
+		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive, string(route))
 }
 
 func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {

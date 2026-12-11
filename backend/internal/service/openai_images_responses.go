@@ -32,12 +32,13 @@ type openAIResponsesImageResult struct {
 }
 
 type OpenAIImagesUpstreamError struct {
-	StatusCode        int
-	ErrorType         string
-	Code              string
-	Message           string
-	Param             string
-	UpstreamRequestID string
+	StatusCode            int
+	ErrorType             string
+	Code                  string
+	Message               string
+	Param                 string
+	UpstreamRequestID     string
+	modelRejectionPayload []byte
 
 	// SynthesizedFromModelText marks an error the gateway inferred from the
 	// model's plain-text output instead of reading it off a structured upstream
@@ -651,10 +652,10 @@ func openAIImagesUpstreamErrorFromSSEPayload(payload []byte) *OpenAIImagesUpstre
 	}
 	switch gjson.GetBytes(payload, "type").String() {
 	case "error":
-		return openAIImagesUpstreamErrorFromGJSON(gjson.GetBytes(payload, "error"), "")
+		return openAIImagesStructuredUpstreamError(payload, gjson.GetBytes(payload, "error"), "")
 	case "response.failed":
 		response := gjson.GetBytes(payload, "response")
-		return openAIImagesUpstreamErrorFromGJSON(response.Get("error"), response.Get("id").String())
+		return openAIImagesStructuredUpstreamError(payload, response.Get("error"), response.Get("id").String())
 	case "response.incomplete":
 		// 上游在生成预算内未产出图片（超时/被截断），返回 response.incomplete 而非 error。
 		// 旧逻辑识别不到，统一报成模糊的 "upstream did not return image output" + 502，
@@ -663,6 +664,14 @@ func openAIImagesUpstreamErrorFromSSEPayload(payload []byte) *OpenAIImagesUpstre
 	default:
 		return nil
 	}
+}
+
+func openAIImagesStructuredUpstreamError(payload []byte, errorObject gjson.Result, requestID string) *OpenAIImagesUpstreamError {
+	upstreamErr := openAIImagesUpstreamErrorFromGJSON(errorObject, requestID)
+	if upstreamErr != nil && (openAIErrorHasFixedModelMessage(http.StatusBadRequest, payload) || isOpenAIRequestScopedModelError(http.StatusBadRequest, payload)) {
+		upstreamErr.modelRejectionPayload = bytes.Clone(payload)
+	}
+	return upstreamErr
 }
 
 // extractOpenAIImagesModelText collects textual terminal output from an image
@@ -976,6 +985,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 			Message:           errMsg,
 			UpstreamRequestID: strings.TrimSpace(resp.Header.Get("x-request-id")),
 		}
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, upErr.clientMessage())
 		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
 		return nil, upErr
 	}
@@ -1009,6 +1019,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 	// 主控不可用不代表图片模型配额耗尽，直接透传，避免误冷却整个图片账号池。
 	if account.IsOpenAIOAuthLike() && isOpenAIImagesMainModelError(resp.StatusCode, body) {
 		upErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, upErr.clientMessage())
 		writeOpenAIImagesUpstreamErrorResponse(c, upErr)
 		return nil, upErr
 	}
@@ -1050,6 +1061,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesErrorResponse(
 
 	// Surface the real upstream error to the client.
 	upErr := openAIImagesUpstreamErrorFromHTTP(resp.StatusCode, resp.Header, body)
+	s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, upErr.clientMessage())
 	writeOpenAIImagesUpstreamErrorResponse(c, upErr)
 	return nil, upErr
 }
@@ -1621,6 +1633,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthStreamingResponse(
 			if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
 				retryable := IsOpenAIImagesRetryableUpstreamError(upstreamErr)
 				if !clientDisconnected && (!retryable || c.Writer.Size() != writerSizeBeforeResponse) {
+					s.observeForwardedOpenAIModelMessage(resp, http.StatusBadRequest, dataBytes, upstreamErr.clientMessage())
 					s.tryWriteOpenAIImagesStreamEvent(c, flusher, &clientDisconnected, &lastDownstreamWriteAt, "error", buildOpenAIImagesStreamErrorBodyFromUpstream(upstreamErr))
 				}
 				setOpsUpstreamError(c, upstreamErr.clientStatusCode(), upstreamErr.clientMessage(), "")
@@ -1950,7 +1963,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
@@ -2261,6 +2274,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 	if !errors.As(err, &upstreamErr) {
 		return err
 	}
+	s.observeForwardedOpenAIModelMessage(resp, http.StatusBadRequest, upstreamErr.modelRejectionPayload, upstreamErr.clientMessage())
 	if isOpenAIImagesMainModelError(upstreamErr.StatusCode, openAIImagesUpstreamErrorResponseBody(upstreamErr)) {
 		if !responseWritten {
 			writeOpenAIImagesUpstreamErrorResponse(c, upstreamErr)
@@ -2323,7 +2337,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 		return err
 	}
 	shouldDisable := s.handleOpenAIAccountUpstreamError(ctx, account, upstreamErr.StatusCode, headers, responseBody, requestedModel)
-	return s.newOpenAIAccountFailoverError(
+	failover := s.newOpenAIAccountFailoverError(
 		account,
 		upstreamErr.StatusCode,
 		headers,
@@ -2332,4 +2346,5 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 		shouldDisable,
 		!shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(upstreamErr.StatusCode),
 	)
+	return s.trackOpenAIModelFailover(resp, failover, http.StatusBadRequest, upstreamErr.modelRejectionPayload)
 }

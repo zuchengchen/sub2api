@@ -127,7 +127,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 	reasoningEffort := NormalizeClaudeOutputEffort(gjson.GetBytes(forwardedBody, "output_config.effort").String())
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, forwardedBody, upstreamModel)
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 	}
@@ -144,6 +144,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaNativeAnthropic(
 			return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 		}
 		recordConvertedUpstreamHTTPError(c, account, resp, upstreamMsg)
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, respBody, upstreamMsg)
 		writeResponsesError(c, mapUpstreamStatusCode(resp.StatusCode), convertedUpstreamErrorCode(resp.StatusCode), upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
@@ -276,6 +277,7 @@ func (s *OpenAIGatewayService) handleResponsesBufferedFromNativeAnthropic(
 
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
+		s.observeForwardedOpenAIModelMessage(resp, http.StatusBadRequest, []byte(streamStatus.upstreamErrPayload), failure.message)
 		writeResponsesError(c, http.StatusBadGateway, "server_error", failure.message)
 		return &OpenAIForwardResult{
 			RequestID: requestID, UpstreamHeaders: resp.Header, Usage: claudeUsageToOpenAIUsage(&usage),
@@ -505,6 +507,7 @@ func (s *OpenAIGatewayService) handleResponsesStreamingFromNativeAnthropic(
 	if failure := streamStatus.failure(); failure != nil {
 		_ = resp.Body.Close()
 		if !clientDisconnected {
+			s.observeForwardedOpenAIModelMessage(resp, http.StatusBadRequest, []byte(streamStatus.upstreamErrPayload), failure.message)
 			writeAnthropicCompatResponsesStreamFailure(c, state, clientToolRestorer, failure)
 		}
 		return resultWithUsage(), failure.err

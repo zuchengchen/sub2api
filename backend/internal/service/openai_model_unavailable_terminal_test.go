@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +20,28 @@ import (
 const oauthReliabilityModelError = `{"type":"invalid_request_error","code":"unsupported_model","param":"model","message":"synthetic upstream detail"}`
 const oauthReliabilityModelUsage = `{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":4}}`
 
-func newOpenAIModelUnavailableAccountRepo(account *Account) *stubOpenAIAccountRepo {
-	return &stubOpenAIAccountRepo{accounts: []Account{*snapshotOAuthRefreshAccount(account)}}
+type openAIModelUnavailableAccountRepo struct {
+	stubOpenAIAccountRepo
+	attempts []*Account
+}
+
+func newOpenAIModelUnavailableAccountRepo(account *Account) *openAIModelUnavailableAccountRepo {
+	return &openAIModelUnavailableAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*snapshotOpenAIInferenceAttemptAccount(account)}}}
+}
+
+func (r *openAIModelUnavailableAccountRepo) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *Account) (bool, error) {
+	r.attempts = append(r.attempts, snapshotOpenAIInferenceAttemptAccount(attempted))
+	current, err := r.GetByID(ctx, attempted.ID)
+	if err != nil {
+		return false, err
+	}
+	if !current.Schedulable || current.Type != attempted.Type || current.Platform != attempted.Platform ||
+		!reflect.DeepEqual(current.Credentials, attempted.Credentials) || !reflect.DeepEqual(current.ProxyID, attempted.ProxyID) ||
+		!reflect.DeepEqual(OpenAIModelUnavailableRoute(current), OpenAIModelUnavailableRoute(attempted)) {
+		return false, nil
+	}
+	current.Status, current.Schedulable = AccountStatusInactive, false
+	return true, nil
 }
 
 func TestOpenAIModelUnavailablePreservesSelectedPassthroughAccount(t *testing.T) {
@@ -38,6 +59,7 @@ func TestOpenAIModelUnavailablePreservesSelectedPassthroughAccount(t *testing.T)
 			require.Empty(t, upstream.requests)
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Equal(t, OpenAICodexUnsupportedModelMessage("deepseek-v4-pro"), gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
+			require.Empty(t, repo.attempts)
 			require.True(t, repo.accounts[0].IsSchedulable())
 		})
 	}
@@ -210,7 +232,9 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 		require.Equal(t, 4, result.Usage.CacheReadInputTokens)
 		require.Equal(t, 3, result.Usage.OutputTokens)
 		require.Empty(t, upstream.bodies)
-		require.True(t, repo.accounts[0].IsSchedulable())
+		require.Len(t, repo.attempts, 1)
+		require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
+		require.False(t, repo.accounts[0].Schedulable)
 		capture.mu.Lock()
 		require.Len(t, capture.writes, 1)
 		capture.mu.Unlock()
@@ -223,7 +247,7 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 	}
 }
 
-func TestOpenAIModelUnavailablePooledWebSocketPreservesAccount(t *testing.T) {
+func TestOpenAIModelUnavailablePooledWebSocketPreservesReplacementAccount(t *testing.T) {
 	cfg := newOpenAIWSExecutionScopeTestConfig()
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
 	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
@@ -257,6 +281,7 @@ func TestOpenAIModelUnavailablePooledWebSocketPreservesAccount(t *testing.T) {
 	require.Equal(t, 1, dialer.DialCount(), "the second turn used the first turn's connection: %v", err)
 	require.NotNil(t, result, "the second turn must reach its upstream model rejection: %v", err)
 	require.Equal(t, 11, result.Usage.InputTokens)
+	require.Empty(t, repo.attempts)
 	require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot disable the replacement credential")
 	require.Equal(t, current.Credentials, repo.accounts[0].Credentials)
 }
