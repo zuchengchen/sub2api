@@ -16,8 +16,21 @@ const (
 	totpLoginKeyPrefix    = "totp:login:"
 	totpAttemptsKeyPrefix = "totp:attempts:"
 	totpStepUpKeyPrefix   = "totp:stepup:"
-	totpAttemptsTTL       = 15 * time.Minute
 )
+
+// A code checked while another request was in flight must respect any lock
+// established before its result is recorded. Locked requests do not extend it.
+var recordTotpVerifyResult = redis.NewScript(`
+local attempts = tonumber(redis.call('GET', KEYS[1]) or '0')
+if attempts >= tonumber(ARGV[2]) then return 1 end
+if ARGV[1] == '1' then
+  redis.call('DEL', KEYS[1])
+else
+  redis.call('INCR', KEYS[1])
+  redis.call('PEXPIRE', KEYS[1], ARGV[3])
+end
+return 0
+`)
 
 // TotpCache implements service.TotpCache using Redis
 type TotpCache struct {
@@ -103,31 +116,17 @@ func (c *TotpCache) SetLoginSession(ctx context.Context, tempToken string, sessi
 	return nil
 }
 
-// DeleteLoginSession deletes a TOTP login session
+// DeleteLoginSession consumes the session for exactly one caller.
 func (c *TotpCache) DeleteLoginSession(ctx context.Context, tempToken string) error {
 	key := totpLoginKeyPrefix + tempToken
-	return c.rdb.Del(ctx, key).Err()
-}
-
-// IncrementVerifyAttempts increments the verify attempt counter
-func (c *TotpCache) IncrementVerifyAttempts(ctx context.Context, userID int64) (int, error) {
-	key := fmt.Sprintf("%s%d", totpAttemptsKeyPrefix, userID)
-
-	// Use pipeline for atomic increment and set TTL
-	pipe := c.rdb.Pipeline()
-	incrCmd := pipe.Incr(ctx, key)
-	pipe.Expire(ctx, key, totpAttemptsTTL)
-
-	if _, err := pipe.Exec(ctx); err != nil {
-		return 0, fmt.Errorf("increment verify attempts: %w", err)
-	}
-
-	count, err := incrCmd.Result()
+	deleted, err := c.rdb.Del(ctx, key).Result()
 	if err != nil {
-		return 0, fmt.Errorf("get increment result: %w", err)
+		return fmt.Errorf("consume totp login session: %w", err)
 	}
-
-	return int(count), nil
+	if deleted == 0 {
+		return service.ErrInvalidTotpLoginSession
+	}
+	return nil
 }
 
 // GetVerifyAttempts gets the current verify attempt count
@@ -143,10 +142,14 @@ func (c *TotpCache) GetVerifyAttempts(ctx context.Context, userID int64) (int, e
 	return count, nil
 }
 
-// ClearVerifyAttempts clears the verify attempt counter
-func (c *TotpCache) ClearVerifyAttempts(ctx context.Context, userID int64) error {
+// RecordVerifyResult uses the same key and rolling TTL as existing TOTP counters.
+func (c *TotpCache) RecordVerifyResult(ctx context.Context, userID int64, valid bool, maxAttempts int, ttl time.Duration) (bool, error) {
 	key := fmt.Sprintf("%s%d", totpAttemptsKeyPrefix, userID)
-	return c.rdb.Del(ctx, key).Err()
+	locked, err := recordTotpVerifyResult.Run(ctx, c.rdb, []string{key}, valid, maxAttempts, ttl.Milliseconds()).Bool()
+	if err != nil {
+		return false, fmt.Errorf("record totp verification result: %w", err)
+	}
+	return locked, nil
 }
 
 func totpStepUpKey(userID int64, sessionKey string) string {

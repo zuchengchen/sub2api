@@ -122,7 +122,28 @@ server {
         sub_filter 'https://imgen.x.ai/' 'https://$host/v1/media/imgen/';
     }
 
-    # 防爆破：登录/注册/找回密码
+    # 登录和二次验证由应用核验管理员身份后决定是否执行限流。
+    location ~ ^/api/v1/auth/login(?:/2fa)?$ {
+        limit_req zone=sub2api_auth burst=5 nodelay;
+        limit_req_dry_run on;
+
+        proxy_pass http://sub2api_backend;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Sub2api-Login-Limit $limit_req_status;
+
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # 注册、找回密码等入口继续在 Nginx 执行限流。
     location ~ ^/api/v1/auth/(login|register|reset-password|forgot-password) {
         limit_req zone=sub2api_auth burst=5 nodelay;
 

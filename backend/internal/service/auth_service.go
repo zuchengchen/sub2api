@@ -548,6 +548,16 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 	return token, user, nil
 }
 
+// ActiveAdminLoginCandidate looks up the current role before the rate-limited
+// login path spends a password verification attempt. It does not authenticate.
+func (s *AuthService) ActiveAdminLoginCandidate(ctx context.Context, email string) *User {
+	user, err := s.userRepo.GetByEmail(ctx, email)
+	if err != nil || user == nil || !user.IsActive() || !user.IsAdmin() {
+		return nil
+	}
+	return user
+}
+
 // LoginOrRegisterOAuth 用于第三方 OAuth/SSO 登录：
 // - 如果邮箱已存在：直接登录（不需要本地密码）
 // - 如果邮箱不存在：创建新用户并登录

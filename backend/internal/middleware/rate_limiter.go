@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 )
 
 // RateLimitFailureMode Redis 故障策略
@@ -65,15 +67,18 @@ var rateLimitRun = func(ctx context.Context, client *redis.Client, key string, w
 
 // RateLimiter Redis 速率限制器
 type RateLimiter struct {
-	redis  *redis.Client
-	prefix string
+	redis               *redis.Client
+	prefix              string
+	loginPasswordChecks singleflight.Group
+	loginFlightSecret   string
 }
 
 // NewRateLimiter 创建速率限制器实例
 func NewRateLimiter(redisClient *redis.Client) *RateLimiter {
 	return &RateLimiter{
-		redis:  redisClient,
-		prefix: "rate_limit:",
+		redis:             redisClient,
+		prefix:            "rate_limit:",
+		loginFlightSecret: rand.Text(),
 	}
 }
 
