@@ -2,12 +2,223 @@ package service
 
 import (
 	"bytes"
+	"context"
+	"log/slog"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
+
+// The model decision applies to the credential and route used for this attempt.
+type OpenAIModelUnavailableDisableRepository interface {
+	GetByID(context.Context, int64) (*Account, error)
+	DisableOpenAIModelUnavailableIfUnchanged(context.Context, *Account) (bool, error)
+}
+
+// OpenAIModelUnavailableRoute contains the account routing settings that live
+// outside the credential document. Its order also matches the repository CAS.
+func OpenAIModelUnavailableRoute(account *Account) [3]any {
+	if account == nil {
+		return [3]any{}
+	}
+	return [3]any{
+		account.Extra["openai_passthrough"],
+		account.Extra["openai_oauth_passthrough"],
+		account.Extra["openai_passthrough_model_filter"],
+	}
+}
+
+// Token refresh may change the bearer between scheduling and dispatch.
+// The selected endpoint, protocol and model mapping still describe the
+// original request. A new configuration must not inherit its rejection.
+func sameOpenAIModelAttemptRoute(selected, actual *Account) bool {
+	if selected == nil || actual == nil || selected.ID != actual.ID || selected.Platform != actual.Platform || selected.Type != actual.Type ||
+		valueOrZero(selected.ProxyID) != valueOrZero(actual.ProxyID) || !reflect.DeepEqual(OpenAIModelUnavailableRoute(selected), OpenAIModelUnavailableRoute(actual)) {
+		return false
+	}
+	for _, key := range [...]string{"base_url", "api_base_urls", "api_protocol", "account_mode", "model_mapping", "compact_model_mapping"} {
+		if !reflect.DeepEqual(selected.Credentials[key], actual.Credentials[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUnavailableDisableRepository {
+	if s == nil {
+		return nil
+	}
+	repo := s.accountRepo
+	if repo == nil && s.openAITokenProvider != nil {
+		repo = s.openAITokenProvider.accountRepo
+	}
+	if repo == nil && s.rateLimitService != nil {
+		repo = s.rateLimitService.accountRepo
+	}
+	writer, _ := repo.(OpenAIModelUnavailableDisableRepository)
+	return writer
+}
+
+func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.Context, attempted *Account) bool {
+	if !attempted.IsOpenAICompatible() {
+		return false
+	}
+	writer := s.modelUnavailableAccountRepository()
+	if writer == nil {
+		return false
+	}
+	stateCtx, cancel := openAIAccountStateContext(ctx)
+	defer cancel()
+	applied, err := writer.DisableOpenAIModelUnavailableIfUnchanged(stateCtx, attempted)
+	if err != nil {
+		slog.Error("openai_model_unavailable_disable_failed", "account_id", attempted.ID, "error", err)
+		return false
+	}
+	if applied {
+		s.BlockAccountScheduling(attempted, time.Time{}, string(OpenAIModelUnavailableReason))
+		slog.Info("openai_model_unavailable_account_disabled", "account_id", attempted.ID)
+	}
+	return applied
+}
+
+// Call at the point where the upstream error is presented as the fixed model
+// rejection. A stream can report the same failure in more than one frame.
+func (s *OpenAIGatewayService) disableOpenAIHTTPModelUnavailable(resp *http.Response) bool {
+	attempt, ok := openAIUpstreamHTTPAttempt(resp)
+	if !ok || attempt.account == nil || resp.Request.Context().Value(openAIModelUnverifiedResponseKey{}) != nil {
+		return false
+	}
+	attempt.modelUnavailableOnce.Do(func() {
+		attempt.modelDisabled = s.disableOpenAIModelUnavailableAccount(resp.Request.Context(), attempt.account)
+	})
+	return attempt.modelDisabled
+}
+
+type openAIModelUnverifiedResponseKey struct{}
+
+func markOpenAIModelUnverifiedResponse(resp *http.Response) {
+	if resp != nil && resp.Request != nil {
+		req := resp.Request
+		resp.Request = req.WithContext(context.WithValue(req.Context(), openAIModelUnverifiedResponseKey{}, true))
+	}
+}
+
+func (s *OpenAIGatewayService) observeOpenAIHTTPModelUnavailable(resp *http.Response, status int, payload []byte) bool {
+	return (isOpenAIModelUnavailableError(status, payload) || openAIErrorHasFixedModelMessage(status, payload)) && s.disableOpenAIHTTPModelUnavailable(resp)
+}
+
+func (s *OpenAIGatewayService) observeLiteralOpenAIHTTPModelMessage(resp *http.Response, body []byte) {
+	attempt, ok := openAIUpstreamHTTPAttempt(resp)
+	if !ok || attempt.account == nil {
+		return
+	}
+	if openAIErrorHasFixedModelMessage(resp.StatusCode, body) || (attempt.account.IsGrok() && grokErrorHasFixedModelMessage(body)) {
+		s.disableOpenAIHTTPModelUnavailable(resp)
+	}
+}
+
+// A protocol that forwards an upstream error verbatim can deliver the same
+// message without using the gateway's model-error writer.
+func openAIErrorHasFixedModelMessage(status int, body []byte) bool {
+	if status < http.StatusBadRequest || len(body) == 0 || len(body) > maxOpenAIErrorNormalizationBytes {
+		return false
+	}
+	body = bytes.TrimSpace(body)
+	if bytes.Equal(body, []byte(OpenAIModelUnavailableClientMessage)) {
+		return true
+	}
+	if normalized, ok := normalizeOpenAIUpstreamError(body); ok {
+		root := parseRawJSONView(body)
+		if response := root.Get("response"); response.Exists() && !response.Get("error").IsObject() {
+			return false
+		}
+		detail := root.Get("detail")
+		return normalized.Message == OpenAIModelUnavailableClientMessage && (normalized.Param == "" || normalized.Param == "model") &&
+			(!detail.Exists() || detail.Type == gjson.Null || (detail.Type == gjson.String && detail.Str == normalized.Message))
+	}
+	// ChatGPT uses {"detail":"…"}. Some providers use just {"message":"…"}.
+	// Accept a standalone error envelope, never a field from normal output.
+	root := parseRawJSONView(body)
+	message, detail := root.Get("message"), root.Get("detail")
+	if (message.Type != gjson.String || message.Str != OpenAIModelUnavailableClientMessage) &&
+		(detail.Type != gjson.String || detail.Str != OpenAIModelUnavailableClientMessage) {
+		return false
+	}
+	if !openAIUnambiguousJSONObject(body) {
+		return false
+	}
+	valid := true
+	embeddedStatus := 0
+	root.ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "message", "detail":
+			valid = value.Type == gjson.String && value.Str == OpenAIModelUnavailableClientMessage
+		case "status", "status_code":
+			n, err := strconv.Atoi(value.String())
+			valid = (value.Type == gjson.Number || value.Type == gjson.String) && err == nil && n >= 400 && n <= 599 && (embeddedStatus == 0 || embeddedStatus == n)
+			embeddedStatus = n
+		case "code":
+			valid = value.Type == gjson.String || value.Type == gjson.Null
+		case "param":
+			valid = value.Type == gjson.Null || (value.Type == gjson.String && value.Str == "model")
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid
+}
+
+func (s *OpenAIGatewayService) observeForwardedOpenAIModelMessage(resp *http.Response, status int, body []byte, clientMessage string) {
+	if clientMessage == OpenAIModelUnavailableClientMessage && (openAIErrorHasFixedModelMessage(status, body) || isOpenAIModelUnavailableError(status, body)) {
+		s.disableOpenAIHTTPModelUnavailable(resp)
+	}
+}
+
+// Some protocols retry a buffered error even when the Responses classifier
+// describes it as a terminal model failure. A provider hint alone becomes
+// actionable only if the handler ultimately sends the fixed message.
+func (s *OpenAIGatewayService) trackOpenAIModelFailover(resp *http.Response, failure *UpstreamFailoverError, status int, payload []byte) *UpstreamFailoverError {
+	if !IsOpenAIModelUnavailableFailover(failure) {
+		return failure
+	}
+	if openAIErrorHasFixedModelMessage(status, payload) || isOpenAIModelUnavailableError(status, payload) {
+		s.disableOpenAIHTTPModelUnavailable(resp)
+	} else if isOpenAIRequestScopedModelError(status, payload) {
+		failure.modelUnavailableDelivery = func() { s.disableOpenAIHTTPModelUnavailable(resp) }
+	}
+	return failure
+}
+
+func (e *UpstreamFailoverError) RecordOpenAIModelUnavailableDelivery() {
+	if IsOpenAIModelUnavailableFailover(e) && e.modelUnavailableDelivery != nil {
+		e.modelUnavailableDelivery()
+	}
+}
+
+// On an HTTP 200 data stream, only a provider error field can supply the
+// literal message. Text generated by a model can contain the same sentence.
+func (s *OpenAIGatewayService) observeForwardedOpenAIErrorEnvelope(resp *http.Response, body []byte) {
+	if len(body) < len(OpenAIModelUnavailableClientMessage) || len(body) > maxOpenAIErrorNormalizationBytes {
+		return
+	}
+	message := gjson.GetBytes(body, "error.message")
+	if message.Type != gjson.String {
+		switch gjson.GetBytes(body, "type").String() {
+		case "response.failed":
+			message = gjson.GetBytes(body, "response.error.message")
+		case "error":
+			message = gjson.GetBytes(body, "message")
+		}
+	}
+	if message.Type == gjson.String {
+		s.observeForwardedOpenAIModelMessage(resp, http.StatusBadRequest, body, message.Str)
+	}
+}
 
 const (
 	// OpenAIModelUnavailableReason identifies a rejection of this request's model.

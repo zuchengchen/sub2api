@@ -1094,6 +1094,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if acquireErr != nil {
 			var modelDialErr *openAIWSDialError
 			if errors.As(acquireErr, &modelDialErr) && modelDialErr != nil && isOpenAIRequestScopedModelError(modelDialErr.StatusCode, modelDialErr.ResponseBody) {
+				s.disableOpenAIWSModelUnavailable(ctx, account, modelDialErr.modelAttempt)
 				recordOpenAIWSDialRejected(c, account, acquireErr)
 				return nil, newOpenAIUpstreamFailoverError(modelDialErr.StatusCode, modelDialErr.ResponseHeaders, modelDialErr.ResponseBody, acquireErr.Error(), false)
 			}
@@ -1215,6 +1216,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		defer interruptReader.close()
 		var interruptStarted time.Time
 		var terminalResult *OpenAIForwardResult
+		modelRejectionHandled := false
 		sendInterrupt := func(raw []byte) error {
 			interruptStarted = time.Now()
 			interruptReader.deadline = time.Time{}
@@ -1478,6 +1480,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			replayGuard.Observe(upstreamMessage, eventType)
 			if eventType == "error" || eventType == "response.failed" {
+				if !modelRejectionHandled && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
+					s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt)
+					modelRejectionHandled = true
+				}
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 			}
 			if eventType == "response.failed" && GetOpsCyberPolicy(c) == nil {

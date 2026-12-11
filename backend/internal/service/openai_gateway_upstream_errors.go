@@ -726,7 +726,12 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 		cfg = s.cfg
 	}
 	limit := openAIUpstreamErrorBodyReadLimitForConfig(cfg)
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil || int64(len(body)) > limit {
+		markOpenAIModelUnverifiedResponse(resp)
+	} else {
+		s.observeLiteralOpenAIHTTPModelMessage(resp, body)
+	}
 	if int64(len(body)) > limit {
 		return body[:limit]
 	}
@@ -835,7 +840,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 			UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"), Kind: "http_error", Message: OpenAIModelUnavailableClientMessage})
-		writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+		s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 		return openAIModelUnavailablePartialResult(c, resp, body, model), fmt.Errorf("upstream model unavailable: HTTP %d", resp.StatusCode)
 	}
 
@@ -882,6 +887,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		"upstream_error",
 		"Upstream request failed",
 	); matched {
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, errMsg)
 		MarkResponseCommitted(c)
 		writeOpenAIResponsesErrorJSON(c, status, gin.H{
 			"error": gin.H{
@@ -986,6 +992,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 	// 回真实状态码 + invalid_request_error + 真实 message；/v1/images 还额外透传
 	// code/param。原生 Responses 是唯一漏掉的一条。
 	if isOpenAIDeterministicClientError(resp.StatusCode) {
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, upstreamMsg)
 		writeOpenAIUpstreamClientError(c, resp.StatusCode, body, upstreamMsg)
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d", resp.StatusCode)
@@ -1104,7 +1111,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 			UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"), Kind: "http_error", Message: OpenAIModelUnavailableClientMessage})
-		writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorProtocol(c))
+		s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorProtocol(c))
 		model := ""
 		if len(requestedModel) > 0 {
 			model = requestedModel[0]
@@ -1130,6 +1137,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		c, account.Platform, resp.StatusCode, body,
 		http.StatusBadGateway, "api_error", "Upstream request failed",
 	); matched {
+		s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, errMsg)
 		MarkResponseCommitted(c)
 		writeError(c, status, errType, errMsg)
 		if upstreamMsg == "" {
@@ -1215,6 +1223,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		errType = "api_error"
 	}
 
+	s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, upstreamMsg)
 	writeError(c, resp.StatusCode, errType, upstreamMsg)
 	return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 }

@@ -107,16 +107,21 @@ func TestOAuthReliabilityModelUnavailableStreamProgressRemainsTerminal(t *testin
 	}
 }
 
-func TestOpenAIModelUnavailableNativeWebSocketPreservesAccount(t *testing.T) {
+func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
 	for _, usage := range []string{"", oauthReliabilityModelUsage} {
 		t.Run(fmt.Sprintf("metered=%t", usage != ""), func(t *testing.T) {
 			account := newOpenAIOAuthNamespaceTestAccount()
 			repo := newOpenAIModelUnavailableAccountRepo(account)
-			conn := &openAIWSCaptureConn{events: [][]byte{[]byte(oauthReliabilityContractFailed(oauthReliabilityModelError, usage))}}
+			conn := &openAIWSCaptureConn{events: [][]byte{
+				[]byte(`{"type":"error","error":{"message":"The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account."}}`),
+				[]byte(oauthReliabilityContractFailed(oauthReliabilityModelError, usage)),
+			}}
 			result, err, dials := oauthReliabilityNativeBoundaryTurnWithAccount(t, []openAIWSClientConn{conn}, false, nil, account, repo)
 			require.Error(t, err)
 			require.Equal(t, 1, dials)
-			require.True(t, repo.accounts[0].IsSchedulable())
+			require.Len(t, repo.attempts, 1)
+			require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
+			require.False(t, repo.accounts[0].Schedulable)
 			var closeErr *OpenAIWSClientCloseError
 			require.ErrorAs(t, err, &closeErr, "the native client has already received its terminal")
 			require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())
@@ -176,20 +181,37 @@ func TestOpenAIModelUnavailableSessionUpdateRejectsRawModelBeforeForward(t *test
 	require.True(t, account.IsSchedulable())
 }
 
-func TestOpenAIModelUnavailableWebSocketHandshakeStopsRetryAndPreservesOAuth(t *testing.T) {
-	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
+func TestOpenAIModelUnavailableWebSocketHandshakeDisablesOnlyDialedAccount(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    int
+		body      string
+		redirect  bool
+		truncated bool
+	}{
+		{"model 401", http.StatusUnauthorized, `{"error":{"type":"permission_error","param":"model","code":"model_access_denied"}}`, false, false},
+		{"model 403", http.StatusForbidden, `{"error":{"type":"permission_error","param":"model","code":"model_access_denied"}}`, false, false},
+		{"provider model hint", http.StatusNotFound, "unknown provider for model gpt-6-astra", false, false},
+		{"redirected model 403", http.StatusForbidden, `{"error":{"param":"model","code":"model_not_found"}}`, true, false},
+		{"truncated model 403", http.StatusForbidden, `{"error":{"param":"model","code":"model_not_found"}}` + strings.Repeat(" ", 1024) + `{"different":"error"}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				if tc.redirect && r.URL.Path == "/responses" {
+					http.Redirect(w, r, "/other", http.StatusTemporaryRedirect)
+					return
+				}
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				_, _ = w.Write([]byte(`{"error":{"type":"permission_error","param":"model","code":"model_access_denied"}}`))
+				w.WriteHeader(tc.status)
+				w.(http.Flusher).Flush() // Exercise chunked transfer without a declared length.
+				_, _ = w.Write([]byte(tc.body))
 			}))
 			t.Cleanup(upstream.Close)
 			account, stored, executor, provider := newOpenAIRecoveryFixture()
-			repo := &openAIWSRecoveryAccountRepo{openAIRecoveryRepo: stored}
 			account.Extra = map[string]any{"responses_websockets_v2_enabled": true, "openai_oauth_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool}
+			repo := newOpenAIModelUnavailableAccountRepo(account)
 			cfg := passthroughLifecycleConfig()
 			cfg.Gateway.OpenAIWS.OAuthEnabled = true
 			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
@@ -209,10 +231,21 @@ func TestOpenAIModelUnavailableWebSocketHandshakeStopsRetryAndPreservesOAuth(t *
 			require.True(t, IsOpenAIModelUnavailableFailover(failure))
 			require.False(t, failure.ShouldRetryNextAccount())
 			require.Empty(t, httpCalls.requests)
-			require.EqualValues(t, 1, calls.Load())
 			require.Zero(t, executor.calls.Load())
 			require.Zero(t, stored.setError)
-			require.True(t, stored.account.IsSchedulable())
+			wantCalls := 1
+			if tc.redirect {
+				wantCalls++
+			}
+			require.EqualValues(t, wantCalls, calls.Load())
+			if tc.redirect || tc.truncated {
+				require.Empty(t, repo.attempts)
+				require.True(t, repo.accounts[0].IsSchedulable())
+			} else {
+				require.Len(t, repo.attempts, 1)
+				require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
+				require.False(t, repo.accounts[0].Schedulable)
+			}
 		})
 	}
 }

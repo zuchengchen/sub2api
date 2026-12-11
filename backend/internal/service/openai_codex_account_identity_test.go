@@ -376,9 +376,10 @@ func TestCodexForkKeepsParentPromptCacheKeyUpstream(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader("data: [DONE]\n\n")),
 				}}
 				svc := &OpenAIGatewayService{
-					cfg:           &config.Config{},
-					httpUpstream:  upstream,
-					toolCorrector: NewCodexToolCorrector(),
+					cfg:               &config.Config{},
+					httpUpstream:      upstream,
+					toolCorrector:     NewCodexToolCorrector(),
+					tiboRouteDisabled: true, // Only the forwarded conversation may write this recorder.
 				}
 				account := newTestOAuthAccount(4501, map[string]any{"openai_oauth_passthrough": passthrough})
 				account.Status = StatusActive

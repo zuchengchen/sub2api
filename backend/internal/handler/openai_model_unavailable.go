@@ -21,7 +21,9 @@ func writeOpenAIModelUnavailableExhausted(c *gin.Context, failoverErr *service.U
 	if !service.IsOpenAIModelUnavailableFailover(failoverErr) {
 		return false
 	}
-	writeOpenAIModelError(c, streamStarted, anthropic, failoverErr.StatusCode, service.OpenAIModelUnavailableClientMessage)
+	if writeOpenAIModelError(c, streamStarted, anthropic, failoverErr.StatusCode, service.OpenAIModelUnavailableClientMessage) {
+		failoverErr.RecordOpenAIModelUnavailableDelivery()
+	}
 	return true
 }
 
@@ -90,24 +92,24 @@ func markOpenAIModelStreamError(c *gin.Context, message string, upstreamStatus i
 	})
 }
 
-func writeOpenAIModelError(c *gin.Context, streamStarted, anthropic bool, upstreamStatus int, message string) {
+func writeOpenAIModelError(c *gin.Context, streamStarted, anthropic bool, upstreamStatus int, message string) bool {
 	if c == nil || c.Writer == nil {
-		return
+		return false
 	}
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		streamStarted = true
 	}
 	imagePadding := service.StopOpenAIImagesJSONKeepaliveCommitted(c)
 	if c.Request != nil && c.Request.Context().Err() != nil {
-		return
+		return false
 	}
 	if service.IsResponseCommitted(c) {
-		return
+		return false
 	}
 	if _, recorded := service.GetOpsStreamError(c); recorded && c.Writer.Written() {
 		// A service has already emitted the authoritative error. Do not append
 		// another terminal or replace its root cause with exhaustion metadata.
-		return
+		return false
 	}
 	if upstreamStatus > 0 {
 		service.SetOpsUpstreamError(c, upstreamStatus, message, "")
@@ -123,11 +125,11 @@ func writeOpenAIModelError(c *gin.Context, streamStarted, anthropic bool, upstre
 	if imagePadding {
 		markOpenAIModelStreamError(c, message, upstreamStatus, true)
 		c.Data(c.Writer.Status(), "application/json; charset=utf-8", body)
-		return
+		return true
 	}
 	if !streamStarted {
 		c.Data(http.StatusBadRequest, "application/json; charset=utf-8", body)
-		return
+		return true
 	}
 
 	markOpenAIModelStreamError(c, message, upstreamStatus, false)
@@ -148,9 +150,10 @@ func writeOpenAIModelError(c *gin.Context, streamStarted, anthropic bool, upstre
 	}
 	if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, body); err != nil {
 		_ = c.Error(err)
-		return
+		return false
 	}
 	c.Writer.Flush()
+	return true
 }
 
 // The error frame is the useful protocol response; the policy close terminates
@@ -160,18 +163,20 @@ func closeOpenAIWSModelUnavailable(c *gin.Context, conn *coderws.Conn, failoverE
 	if !service.IsOpenAIModelUnavailableFailover(failoverErr) {
 		return false
 	}
-	writeOpenAIWSModelError(c, conn, failoverErr.StatusCode, service.OpenAIModelUnavailableClientMessage)
+	if writeOpenAIWSModelError(c, conn, failoverErr.StatusCode, service.OpenAIModelUnavailableClientMessage) {
+		failoverErr.RecordOpenAIModelUnavailableDelivery()
+	}
 	closeOpenAIClientWS(conn, coderws.StatusPolicyViolation, "requested model unavailable")
 	return true
 }
 
-func writeOpenAIWSModelError(c *gin.Context, conn *coderws.Conn, upstreamStatus int, message string) {
+func writeOpenAIWSModelError(c *gin.Context, conn *coderws.Conn, upstreamStatus int, message string) bool {
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
 	}
 	if ctx.Err() != nil {
-		return
+		return false
 	}
 	alreadySent := upstreamStatus > 0 && c != nil && service.IsResponseCommitted(c)
 	if c != nil {
@@ -181,19 +186,21 @@ func writeOpenAIWSModelError(c *gin.Context, conn *coderws.Conn, upstreamStatus 
 			alreadySent = alreadySent || previous.Turn == turn
 		}
 	}
-	if !alreadySent {
-		if upstreamStatus > 0 {
-			service.SetOpsUpstreamError(c, upstreamStatus, message, "")
-		}
-		markOpenAIModelStreamError(c, message, upstreamStatus, false)
-		if c != nil {
-			service.MarkResponseCommitted(c)
-		}
-		if conn != nil {
-			payload, _ := json.Marshal(gin.H{"type": "error", "status": http.StatusBadRequest, "error": openAIModelErrorObject(message)})
-			writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			_ = conn.Write(writeCtx, coderws.MessageText, payload)
-			cancel()
-		}
+	if alreadySent {
+		return false
 	}
+	if upstreamStatus > 0 {
+		service.SetOpsUpstreamError(c, upstreamStatus, message, "")
+	}
+	markOpenAIModelStreamError(c, message, upstreamStatus, false)
+	if c != nil {
+		service.MarkResponseCommitted(c)
+	}
+	if conn == nil {
+		return false
+	}
+	payload, _ := json.Marshal(gin.H{"type": "error", "status": http.StatusBadRequest, "error": openAIModelErrorObject(message)})
+	writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return conn.Write(writeCtx, coderws.MessageText, payload) == nil
 }

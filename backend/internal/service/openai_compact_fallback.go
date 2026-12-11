@@ -158,14 +158,17 @@ func isExplicitOpenAIModelAvailabilityMessage(value string) bool {
 
 func openAICompactFallbackErrorResponse(resp *http.Response, signal *openAICompactFallbackSignal) (*http.Response, []byte) {
 	headers := make(http.Header)
+	var request *http.Request
 	if resp != nil {
 		headers = resp.Header.Clone()
+		request = resp.Request
 	}
 	if headers.Get("Content-Type") == "" {
 		headers.Set("Content-Type", "application/json")
 	}
 	payload := normalizeOpenAICompactFallbackHTTPErrorPayload(signal)
 	return &http.Response{
+		Request:    request,
 		StatusCode: http.StatusBadRequest,
 		Header:     headers,
 		Body:       io.NopCloser(bytes.NewReader(payload)),

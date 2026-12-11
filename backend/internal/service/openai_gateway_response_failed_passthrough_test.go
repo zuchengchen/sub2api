@@ -171,7 +171,7 @@ func TestResponsesStreamFreePlanUsesSentCredential(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(stream)),
 				Request:    responseRequest,
 			}
-			markOpenAIInferenceAuthAttempt(resp, request, attempted)
+			markOpenAIUpstreamAttempt(resp, request, attempted, true)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 			repo := &openAI429SnapshotRepo{}

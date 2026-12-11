@@ -1092,6 +1092,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			// Keep the original type/param and duplicate-key evidence. The
 			// typed compatibility response intentionally retains fewer fields.
 			payload = priorModels.failurePayload
+			s.observeForwardedOpenAIErrorEnvelope(resp, payload)
+		} else if !priorModels.verifiedModelRejection {
+			markOpenAIModelUnverifiedResponse(resp)
 		}
 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
@@ -1126,7 +1129,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		}
 		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
-			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorChat)
+			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorChat)
 			return partialResult(), fmt.Errorf("upstream model unavailable")
 		}
 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
@@ -1510,7 +1513,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 				if !clientDisconnected {
-					writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorChat)
+					s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorChat)
 					clientOutputStarted = true
 				}
 				streamNonFailoverErr = fmt.Errorf("upstream model unavailable")
