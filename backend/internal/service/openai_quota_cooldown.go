@@ -246,13 +246,20 @@ func (s *OpenAIGatewayService) quotaCooldownFailure(a *Account) *UpstreamFailove
 // Long-lived sockets can retain an account snapshot from before another replica
 // disabled the account or saw a quota error. Recheck it before sending a new turn.
 func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Account, payload []byte, originalModel string) error {
-	if !a.IsOpenAIOAuthLike() {
+	if !a.IsOpenAICompatible() {
 		return nil
 	}
-	unavailable := openAIInferenceAccountDisabled(a)
-	if !unavailable && s.schedulerSnapshot != nil {
-		if latest, err := s.schedulerSnapshot.GetAccount(ctx, a.ID); err == nil && latest != nil {
-			unavailable = openAIInferenceAccountDisabled(latest)
+	unavailable := a.Status == AccountStatusInactive || a.IsOpenAIFreePlan()
+	if !unavailable {
+		var latest *Account
+		var err error
+		if s.schedulerSnapshot != nil {
+			latest, err = s.schedulerSnapshot.GetAccount(ctx, a.ID)
+		} else if repo := s.modelUnavailableAccountRepository(); repo != nil {
+			latest, err = repo.GetByID(ctx, a.ID)
+		}
+		if err == nil && latest != nil && latest.ID == a.ID {
+			unavailable = latest.Status == AccountStatusInactive || latest.IsOpenAIFreePlan()
 			recoveredAt, _ := resolveAccountExtraNumber(latest.Extra, OpenAIQuotaRecoveredAtExtraKey)
 			if persistedOpenAIQuotaDeadline(a, time.Now()).IsZero() ||
 				!persistedOpenAIQuotaDeadline(latest, time.Now()).IsZero() ||
@@ -269,7 +276,7 @@ func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Acc
 			Reason:            OpenAIUpstreamAccessStateReason,
 			NextAccountAction: NextAccountRetry,
 		}
-	} else {
+	} else if a.IsOpenAIOAuthLike() {
 		failure = s.quotaCooldownFailure(a)
 	}
 	if failure == nil {

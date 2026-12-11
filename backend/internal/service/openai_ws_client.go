@@ -91,9 +91,40 @@ type coderOpenAIWSClientDialer struct {
 // Agent Identity recovery path can distinguish an invalid task from other
 // 401 handshake failures.
 type openAIWSHandshakeError struct {
-	Body               []byte
-	Err                error
-	authAttemptChanged bool
+	Body                []byte
+	Err                 error
+	authAttemptChanged  bool
+	modelBodyIncomplete bool
+}
+
+// coder/websocket keeps a bounded diagnostic prefix and discards read errors.
+// Observe the original reader so that only a complete rejection can stop the
+// account, including when the server uses chunked HTTP transfer encoding.
+type openAIWSHandshakeTransport struct {
+	http.RoundTripper
+	reachedEOF bool
+}
+
+func (t *openAIWSHandshakeTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(r)
+	t.reachedEOF = false
+	if err == nil && resp != nil && resp.StatusCode >= http.StatusBadRequest && resp.Body != nil {
+		resp.Body = &openAIWSHandshakeBody{ReadCloser: resp.Body, transport: t}
+	}
+	return resp, err
+}
+
+type openAIWSHandshakeBody struct {
+	io.ReadCloser
+	transport *openAIWSHandshakeTransport
+}
+
+func (b *openAIWSHandshakeBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err == io.EOF {
+		b.transport.reachedEOF = true
+	}
+	return n, err
 }
 
 func (e *openAIWSHandshakeError) Error() string {
@@ -110,8 +141,8 @@ func (e *openAIWSHandshakeError) Unwrap() error {
 	return e.Err
 }
 
-// The compatibility dialer can follow a redirect. Its final 401 only proves
-// credential rejection if it came from the original authenticated handshake.
+// The compatibility dialer can follow a redirect. A rejection belongs to the
+// selected account only if it came from its original authenticated handshake.
 func openAIWSDialAuthAttemptUnchanged(err error) bool {
 	var handshakeErr *openAIWSHandshakeError
 	return !errors.As(err, &handshakeErr) || handshakeErr == nil || !handshakeErr.authAttemptChanged
@@ -172,6 +203,10 @@ func (d *coderOpenAIWSClientDialer) Dial(
 		opts.HTTPClient = d.directHTTPClient()
 	}
 
+	client := *opts.HTTPClient
+	transport := &openAIWSHandshakeTransport{RoundTripper: client.Transport}
+	client.Transport = transport
+	opts.HTTPClient = &client
 	conn, resp, err := coderws.Dial(ctx, targetURL, opts)
 	if err != nil {
 		status := 0
@@ -185,10 +220,9 @@ func (d *coderOpenAIWSClientDialer) Dial(
 			body, _ = io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 			_ = resp.Body.Close()
 		}
-		handshakeErr := &openAIWSHandshakeError{Body: body, Err: err}
-		if status == http.StatusUnauthorized {
-			handshakeErr.authAttemptChanged = !openAIWSHandshakeMatchesRequest(targetURL, headers, resp)
-		}
+		complete := transport.reachedEOF || (resp != nil && resp.ContentLength >= 0 && resp.ContentLength == int64(len(body)))
+		handshakeErr := &openAIWSHandshakeError{Body: body, Err: err,
+			authAttemptChanged: !openAIWSHandshakeMatchesRequest(targetURL, headers, resp), modelBodyIncomplete: !complete}
 		return nil, status, respHeaders, handshakeErr
 	}
 	// coder/websocket 默认单消息读取上限为 32KB，Codex WS 事件（如 rate_limits/大 delta）
@@ -198,6 +232,7 @@ func (d *coderOpenAIWSClientDialer) Dial(
 	if resp != nil {
 		respHeaders = cloneHeader(resp.Header)
 	}
+	wrapped.authAttemptChanged = !openAIWSHandshakeMatchesRequest(targetURL, headers, resp)
 	wrapped.conn = conn
 	return wrapped, 0, respHeaders, nil
 }
@@ -338,8 +373,9 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
-	conn          *coderws.Conn
-	upstreamPings atomic.Int64
+	conn               *coderws.Conn
+	upstreamPings      atomic.Int64
+	authAttemptChanged bool
 }
 
 func (c *coderOpenAIWSClientConn) UpstreamPingCount() int64 {

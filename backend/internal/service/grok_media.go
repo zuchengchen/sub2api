@@ -738,7 +738,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()
-	resp, err := s.httpUpstream.Do(upstreamReq, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -756,6 +756,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 	if err != nil {
 		return nil, err
 	}
+	s.observeGrokMediaJSONModelError(resp, respBody)
 	if endpoint == GrokMediaEndpointImagesGenerations || endpoint == GrokMediaEndpointImagesEdits {
 		if countOpenAIResponseImageOutputsFromJSONBytes(respBody) <= 0 {
 			setOpsUpstreamError(c, http.StatusBadGateway, "xAI upstream returned no image output", truncateString(string(respBody), 512))
@@ -845,7 +846,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		proxyURL = account.Proxy.URL()
 	}
 	upstreamStart := time.Now()
-	statusResp, err := s.httpUpstream.Do(statusReq, proxyURL, account.ID, account.Concurrency)
+	statusResp, err := s.doOpenAIModelUpstream(statusReq, proxyURL, account)
 	if err != nil {
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -865,6 +866,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		return nil, err
 	}
+	s.observeGrokMediaJSONModelError(statusResp, statusBody)
 
 	contentURL, err := grokMediaSignedVideoContentURL(statusBody, requestID)
 	if err != nil {
@@ -904,7 +906,12 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 		account.ApplyHeaderOverrides(contentReq.Header)
 	}
 
-	contentResp, err := s.httpUpstream.Do(contentReq, proxyURL, account.ID, account.Concurrency)
+	var contentResp *http.Response
+	if signedContent {
+		contentResp, err = s.httpUpstream.Do(contentReq, proxyURL, account.ID, account.Concurrency)
+	} else {
+		contentResp, err = s.doOpenAIModelUpstream(contentReq, proxyURL, account)
+	}
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -919,7 +926,7 @@ func (s *OpenAIGatewayService) forwardGrokMediaVideoContent(
 	}
 
 	s.updateGrokUsageFromResponse(withGrokTeamRateLimitModel(ctx, ""), account, contentResp.Header, contentResp.StatusCode)
-	if err := writeGrokMediaContentResponse(c, contentResp); err != nil {
+	if err := s.writeGrokMediaContentResponse(c, contentResp); err != nil {
 		return nil, err
 	}
 	// Content download is an alternate completion observation: when status body is
@@ -1488,6 +1495,88 @@ func writeGrokMediaErrorResponse(c *gin.Context, statusCode int, errType, messag
 	c.JSON(statusCode, gin.H{"error": payload})
 }
 
+// xAI also sends a flat {"code":"…","error":"…"} response. Only the
+// provider's error field can establish that a forwarded message came from it.
+func grokErrorHasFixedModelMessage(body []byte) bool {
+	if len(body) > maxOpenAIErrorNormalizationBytes {
+		return false
+	}
+	value := gjson.GetBytes(body, "error")
+	if value.Type != gjson.String {
+		return openAIErrorHasFixedModelMessage(http.StatusBadRequest, body)
+	}
+	if value.Str != OpenAIModelUnavailableClientMessage || !openAIUnambiguousJSONObject(body) {
+		return false
+	}
+	valid := true
+	parseRawJSONView(body).ForEach(func(key, value gjson.Result) bool {
+		switch key.Str {
+		case "error":
+		case "code":
+			valid = value.Type == gjson.String || value.Type == gjson.Number || value.Type == gjson.Null
+		case "type":
+			valid = value.Type == gjson.String && value.Str == "error"
+		case "status":
+			valid = value.Type == gjson.String && value.Str == "failed"
+		case "request_id", "event_id", "id":
+			valid = value.Type == gjson.String
+		default:
+			valid = false
+		}
+		return valid
+	})
+	return valid
+}
+
+// Video status and speech-to-text can forward JSON verbatim even when the
+// provider wraps an error in HTTP 200. Transcripts and audio bytes are output.
+func (s *OpenAIGatewayService) observeGrokMediaJSONModelError(resp *http.Response, body []byte) {
+	if len(body) > maxOpenAIErrorNormalizationBytes || resp.StatusCode == http.StatusPartialContent ||
+		(resp.StatusCode < 400 && resp.Header.Get("Content-Range") != "") {
+		return
+	}
+	if contentType := strings.TrimSpace(resp.Header.Get("Content-Type")); contentType != "" && !grokMediaJSONContentType(contentType) {
+		return
+	}
+	root := parseRawJSONView(body)
+	value := root.Get("error")
+	message := value.Str
+	if value.IsObject() {
+		message = value.Get("message").Str
+	}
+	eventType := root.Get("type").Str
+	if message == "" && eventType == "error" {
+		message = root.Get("message").Str
+	}
+	if message == "" && eventType == "response.failed" {
+		message = root.Get("response.error.message").Str
+	}
+	if message != OpenAIModelUnavailableClientMessage {
+		return
+	}
+	// In a successful transport response the error must be the payload. For
+	// example, a transcript or a completed video may carry unrelated metadata.
+	envelope := true
+	root.ForEach(func(key, _ gjson.Result) bool {
+		switch key.Str {
+		case "error", "type", "code", "param", "message", "detail", "status", "status_code", "request_id", "event_id", "id", "usage":
+		case "response":
+			envelope = eventType == "response.failed"
+		default:
+			envelope = false
+		}
+		return envelope
+	})
+	if envelope && grokErrorHasFixedModelMessage(body) {
+		s.disableOpenAIHTTPModelUnavailable(resp)
+	}
+}
+
+func grokMediaJSONContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && (mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"))
+}
+
 func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, filter *responseheaders.CompiledHeaderFilter) {
 	if c == nil || resp == nil {
 		return
@@ -1500,7 +1589,7 @@ func writeGrokMediaResponse(c *gin.Context, resp *http.Response, body []byte, fi
 	c.Data(resp.StatusCode, contentType, body)
 }
 
-func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
+func (s *OpenAIGatewayService) writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
 	if c == nil || resp == nil || resp.Body == nil {
 		return fmt.Errorf("grok media content response is incomplete")
 	}
@@ -1524,6 +1613,20 @@ func writeGrokMediaContentResponse(c *gin.Context, resp *http.Response) error {
 	}
 	c.Status(resp.StatusCode)
 	MarkResponseCommitted(c)
+	// Download responses stream directly to the client. A credentialed media
+	// endpoint may return a JSON diagnostic instead of the requested bytes.
+	if attempt, tracked := openAIUpstreamHTTPAttempt(resp); tracked && attempt.account != nil && resp.StatusCode != http.StatusPartialContent &&
+		resp.ContentLength <= maxOpenAIErrorNormalizationBytes && grokMediaJSONContentType(c.Writer.Header().Get("Content-Type")) {
+		var captured bytes.Buffer
+		n, err := io.Copy(io.MultiWriter(c.Writer, &captured), io.LimitReader(resp.Body, maxOpenAIErrorNormalizationBytes+1))
+		if err != nil {
+			return err
+		}
+		if n <= maxOpenAIErrorNormalizationBytes {
+			s.observeGrokMediaJSONModelError(resp, captured.Bytes())
+			return nil
+		}
+	}
 	_, err := io.Copy(c.Writer, resp.Body)
 	return err
 }

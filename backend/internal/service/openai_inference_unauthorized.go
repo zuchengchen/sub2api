@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -25,39 +26,46 @@ func isOpenAIUnauthorizedError(status int, body []byte) bool {
 type openAIInferenceAttemptKey struct{}
 
 type openAIInferenceAttempt struct {
-	account *Account
+	account              *Account
+	inference            bool
+	modelUnavailableOnce sync.Once
+	modelDisabled        bool
 }
 
 // Associate account-state evidence with the credential actually sent, after
 // any recovery. A successful HTTP stream can carry a later account-level error.
-func markOpenAIInferenceAuthAttempt(response *http.Response, attempt *http.Request, account *Account) {
+func markOpenAIUpstreamAttempt(response *http.Response, attempt *http.Request, account *Account, inference bool) {
 	if response == nil || response.Request == nil {
 		return
 	}
-	switch response.StatusCode {
-	case http.StatusOK, http.StatusUnauthorized, http.StatusTooManyRequests:
-	default:
+	if response.StatusCode < http.StatusOK {
 		return
 	}
 	// A redirect cannot establish which credential was rejected.
-	if account != nil && (attempt == nil || !sameOpenAIResponsesAuthAttempt(attempt, response.Request, attempt.Header.Get("Authorization"))) {
+	if account != nil && (attempt == nil || !sameOpenAIResponsesAuthAttempt(attempt, response.Request, attempt.Header.Get("Authorization")) ||
+		getHeaderRaw(attempt.Header, "x-api-key") != getHeaderRaw(response.Request.Header, "x-api-key")) {
 		account = nil
 	}
 	response.Request = response.Request.WithContext(context.WithValue(response.Request.Context(),
-		openAIInferenceAttemptKey{}, openAIInferenceAttempt{account: account}))
+		openAIInferenceAttemptKey{}, &openAIInferenceAttempt{account: account, inference: inference}))
 }
 
-func openAIInferenceHTTPAttempt(response *http.Response) (openAIInferenceAttempt, bool) {
+func openAIUpstreamHTTPAttempt(response *http.Response) (*openAIInferenceAttempt, bool) {
 	if response == nil || response.Request == nil {
-		return openAIInferenceAttempt{}, false
+		return nil, false
 	}
-	attempt, tracked := response.Request.Context().Value(openAIInferenceAttemptKey{}).(openAIInferenceAttempt)
+	attempt, tracked := response.Request.Context().Value(openAIInferenceAttemptKey{}).(*openAIInferenceAttempt)
 	return attempt, tracked
 }
 
-func openAIInferenceUnauthorizedHTTPAttempt(response *http.Response) (openAIInferenceAttempt, bool) {
+func openAIInferenceHTTPAttempt(response *http.Response) (*openAIInferenceAttempt, bool) {
+	attempt, tracked := openAIUpstreamHTTPAttempt(response)
+	return attempt, tracked && attempt.inference
+}
+
+func openAIInferenceUnauthorizedHTTPAttempt(response *http.Response) (*openAIInferenceAttempt, bool) {
 	if response == nil || response.StatusCode != http.StatusUnauthorized {
-		return openAIInferenceAttempt{}, false
+		return nil, false
 	}
 	return openAIInferenceHTTPAttempt(response)
 }
@@ -109,8 +117,14 @@ func openAIInferenceBearerMatches(account *Account, headers http.Header) bool {
 			return false
 		}
 		return sentOpenAIAccessTokenMatches(account, authorization)
-	case account.IsOpenAIApiKey():
-		key := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
+	case account.IsOpenAICompatible() && account.Type == AccountTypeAPIKey:
+		key := strings.TrimSpace(account.GetCredential("api_key"))
+		if apiKeyHeader := getHeaderRaw(headers, "x-api-key"); apiKeyHeader != "" {
+			return apiKeyHeader == key && (authorization == "" || authorization == "Bearer "+key)
+		}
+		return key != "" && authorization == "Bearer "+key
+	case account.IsGrokOAuth():
+		key := strings.TrimSpace(account.GetGrokAccessToken())
 		return key != "" && authorization == "Bearer "+key
 	default:
 		return false
@@ -120,22 +134,26 @@ func openAIInferenceBearerMatches(account *Account, headers http.Header) bool {
 // Capture the attempted credential document before sending. Reload only if the
 // transmitted bearer has already changed (e.g. a proactive OAuth refresh).
 func (s *OpenAIGatewayService) openAIInferenceAuthAttemptAccount(ctx context.Context, account *Account, sentHeaders http.Header) *Account {
-	if account == nil || !account.IsOpenAI() {
+	if !account.IsOpenAICompatible() {
 		return nil
 	}
-	repo := s.openAIInferenceAccountRepository()
-	if repo == nil {
+	var readAccount func(context.Context, int64) (*Account, error)
+	if repo := s.openAIInferenceAccountRepository(); account.IsOpenAI() && repo != nil {
+		readAccount = repo.GetByID
+	} else if repo := s.modelUnavailableAccountRepository(); repo != nil {
+		readAccount = repo.GetByID
+	} else {
 		return nil
 	}
 	if openAIInferenceBearerMatches(account, sentHeaders) {
 		return snapshotOpenAIInferenceAttemptAccount(account)
 	}
-	if !account.IsOpenAIOAuthLike() {
+	if !account.IsOpenAIOAuthLike() && !account.IsGrokOAuth() {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, openAIAccountStateUpdateTimeout)
 	defer cancel()
-	latest, err := repo.GetByID(ctx, account.ID)
+	latest, err := readAccount(ctx, account.ID)
 	if err != nil || latest == nil || latest.ID != account.ID || latest.Platform != account.Platform || latest.Type != account.Type ||
 		valueOrZero(latest.ProxyID) != valueOrZero(account.ProxyID) || !openAIInferenceBearerMatches(latest, sentHeaders) {
 		return nil
@@ -147,6 +165,12 @@ func snapshotOpenAIInferenceAttemptAccount(account *Account) *Account {
 	snapshot := snapshotOAuthRefreshAccount(account)
 	for key, value := range snapshot.Credentials {
 		snapshot.Credentials[key] = cloneOpenAIInferenceCredentialValue(value)
+	}
+	snapshot.Extra = maps.Clone(account.Extra)
+	for _, key := range [...]string{"openai_passthrough", "openai_oauth_passthrough", "openai_passthrough_model_filter"} {
+		if value, ok := snapshot.Extra[key]; ok {
+			snapshot.Extra[key] = cloneOpenAIInferenceCredentialValue(value)
+		}
 	}
 	return snapshot
 }

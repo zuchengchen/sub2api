@@ -77,7 +77,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	}
 
 	upstreamStart := time.Now()
-	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(req, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -90,8 +90,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
+		s.observeLiteralOpenAIHTTPModelMessage(resp, respBody)
 		if isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
-			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 			return nil, fmt.Errorf("upstream model unavailable")
 		}
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
@@ -163,7 +164,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	SetActualOpenAIUpstreamEndpoint(c, "/v1/responses")
 
 	upstreamStart := time.Now()
-	resp, err := s.doOpenAIUpstream(req, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(req, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -176,8 +177,9 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 
 	if resp.StatusCode >= http.StatusBadRequest {
+		s.observeLiteralOpenAIHTTPModelMessage(resp, respBody)
 		if isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
-			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 			return nil, fmt.Errorf("upstream model unavailable")
 		}
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))

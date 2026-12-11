@@ -1064,10 +1064,10 @@ func openAIPassthroughClientErrorCode(account *Account, body []byte) string {
 // writeOpenAIPassthroughStructuredErrorEnvelope 在净化后的 OpenAI 错误信封内
 // 仅保留标准的 type/code/param/message 四个字段（不透传任意扩展字段与敏感响应头），
 // 同时兼容 compact SSE 桥接与响应头净化策略。
-func writeOpenAIPassthroughStructuredErrorEnvelope(
+func (s *OpenAIGatewayService) writeOpenAIPassthroughStructuredErrorEnvelope(
 	c *gin.Context,
 	downstreamStatus int,
-	upstreamHeaders http.Header,
+	resp *http.Response,
 	body []byte,
 	account *Account,
 	fallbackType string,
@@ -1104,6 +1104,7 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 		message = "Upstream request failed"
 	}
 	errorPayload["message"] = message
+	s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, message)
 
 	// compact 心跳已把响应头提交为 200 时，错误只能以 response.failed 终止事件
 	// 回传。通用桥接会把 code 固定为 upstream_error，这里直接带上结构化 code，
@@ -1118,7 +1119,7 @@ func writeOpenAIPassthroughStructuredErrorEnvelope(
 	if writeOpenAICompactSSEBridge(c, downstreamStatus, payload) {
 		return
 	}
-	writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), upstreamHeaders)
+	writeOpenAIPassthroughErrorHeaders(c.Writer.Header(), resp.Header)
 	c.Data(downstreamStatus, "application/json; charset=utf-8", payload)
 }
 
@@ -1243,7 +1244,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	nativeCodex := openAICompactClientWantsStream(c) || openai.IsCodexOfficialClientByHeaders(c.GetHeader("User-Agent"), c.GetHeader("originator"))
 	// Recovery errors must retain their code for Codex compaction and retry.
 	if recoveryCode != "" && nativeCodex {
-		writeOpenAIPassthroughStructuredErrorEnvelope(c, resp.StatusCode, resp.Header, body, account,
+		s.writeOpenAIPassthroughStructuredErrorEnvelope(c, resp.StatusCode, resp, body, account,
 			"invalid_request_error", recoveryCode, upstreamMsg, recoveryMessage)
 		return fmt.Errorf("upstream error: %d (Codex recovery response)", resp.StatusCode)
 	}
@@ -1261,8 +1262,8 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		"Upstream request failed",
 	); matched {
 		if rule != nil && rule.PassthroughBody {
-			writeOpenAIPassthroughStructuredErrorEnvelope(
-				c, status, resp.Header, body, account, errType, "", errMsg, "Upstream request failed",
+			s.writeOpenAIPassthroughStructuredErrorEnvelope(
+				c, status, resp, body, account, errType, "", errMsg, "Upstream request failed",
 			)
 		} else {
 			if rule == nil || rule.CustomMessage == nil {
@@ -1271,12 +1272,14 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 					errMsg = "Upstream request failed"
 				}
 			}
+			s.observeForwardedOpenAIModelMessage(resp, resp.StatusCode, body, errMsg)
 			writeOpenAIPassthroughErrorEnvelope(c, status, resp.Header, errMsg)
 		}
 		return fmt.Errorf("upstream error: %d (passthrough rule matched)", resp.StatusCode)
 	}
 
 	if isOpenAIModelUnavailableError(resp.StatusCode, body) {
+		s.disableOpenAIHTTPModelUnavailable(resp)
 		keepaliveCommitted := StopOpenAICompactSSEKeepaliveCommitted(c)
 		if keepaliveCommitted || c.Writer.Written() {
 			var envelope map[string]gin.H
@@ -1288,7 +1291,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 			writeOpenAIUpstreamClientError(c, http.StatusBadRequest, OpenAIModelUnavailableClientErrorBody(), OpenAIModelUnavailableClientMessage)
 		}
 	} else if recoveryCode != "" {
-		writeOpenAIPassthroughStructuredErrorEnvelope(c, resp.StatusCode, resp.Header, body, account,
+		s.writeOpenAIPassthroughStructuredErrorEnvelope(c, resp.StatusCode, resp, body, account,
 			"invalid_request_error", recoveryCode, upstreamMsg, recoveryMessage)
 	} else {
 		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
@@ -2056,6 +2059,7 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffectsForRe
 	canonicalModel ...string,
 ) (int, bool) {
 	statusCode := openAIStreamFailureStatus(payload, message)
+	s.observeForwardedOpenAIErrorEnvelope(response, payload)
 	if isOpenAIRequestScopedModelError(statusCode, payload) {
 		MarkOpenAIRequestModelRejection(c)
 		return http.StatusBadRequest, false
@@ -2460,13 +2464,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			MarkOpenAIRequestModelRejection(c)
 		}
 		if !clientDisconnected && !openAIStreamClientOutputStarted(c, clientOutputStarted) && isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
-			writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 			failureDelivered = true
 			return
 		}
 		if clientDisconnected || !writePendingLines() {
 			return
 		}
+		s.observeOpenAIHTTPModelUnavailable(resp, http.StatusBadRequest, bareErrorPayload)
 		if _, err := fmt.Fprint(w, buildOpenAIResponseFailedSSE(responseID, originalModel, createdAtTracker.Value(), bareErrorPayload, failedMessage)); err != nil {
 			clientDisconnected = true
 			return
@@ -2579,6 +2584,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			cyberHit := false
 			if eventType == "response.failed" || eventType == "error" {
+				if !codexFailureTerminal || eventType == "response.failed" {
+					s.observeForwardedOpenAIErrorEnvelope(resp, dataBytes)
+				}
 				if openAIImageGenerationUserError(dataBytes) != nil {
 					imageErrorPayload = append(imageErrorPayload[:0], dataBytes...)
 				} else {
@@ -2626,7 +2634,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				if !outputStarted && !cyberHit && (!codexFailureTerminal || eventType == "response.failed") && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
 					s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
-					writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, openAIModelErrorResponses)
+					s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 					return resultWithUsage(), errors.New("upstream rejected the requested model")
 				}
 				if (outputStarted || !replayGuard.CanReplay(c)) && !cyberHit {
@@ -2711,6 +2719,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				eventType,
 				openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
+				if !suppressCurrentEvent && !failureDelivered && !clientDisconnected && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
+					s.disableOpenAIHTTPModelUnavailable(resp)
+				}
 				dataBytes = sanitizedData
 				trimmedData = strings.TrimSpace(string(sanitizedData))
 				line = "data: " + string(sanitizedData)
@@ -2954,6 +2965,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 	replayGuard := openAIResponseReplayGuardForSSE(bodyText)
 	terminalType, terminalPayload, terminalOK := extractOpenAISSETerminalEvent(bodyText)
 	if terminalOK && (terminalType == "response.failed" || terminalType == "error") {
+		s.observeForwardedOpenAIErrorEnvelope(resp, terminalPayload)
 		cyberHit := markOpenAICyberPolicyEvent(c, terminalPayload, resp.StatusCode, usage)
 		msg := extractOpenAISSEErrorMessage(terminalPayload)
 		if msg == "" {

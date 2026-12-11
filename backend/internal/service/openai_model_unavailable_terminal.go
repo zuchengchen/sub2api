@@ -84,6 +84,11 @@ func openAIModelErrorProtocol(c *gin.Context) string {
 	return openAIModelErrorResponses
 }
 
+func (s *OpenAIGatewayService) writeOpenAIHTTPModelUnavailableTerminal(c *gin.Context, resp *http.Response, protocol string) {
+	s.disableOpenAIHTTPModelUnavailable(resp)
+	writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, protocol)
+}
+
 // Terminal-only writer: callers have already decided not to replay. A
 // committed header is not an emitted error, so it must not suppress this first
 // terminal. Its own per-turn marker prevents duplicate writes by this helper.

@@ -525,7 +525,18 @@ func TestReadUpgradeResponse_101AndError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 403: %v", err)
 	}
-	if res.StatusCode != 403 || string(res.Body) != "nope!" {
+	if res.StatusCode != 403 || string(res.Body) != "nope!" || res.BodyIncomplete {
 		t.Fatalf("error result wrong: %+v body=%q", res, res.Body)
+	}
+	for _, size := range []int64{5, 4} {
+		res, err = ReadUpgradeResponse(bufio.NewReader(strings.NewReader(raw403)), size)
+		if err != nil || res.BodyIncomplete != (size < 5) || int64(len(res.Body)) != size {
+			t.Fatalf("size %d: result=%+v err=%v", size, res, err)
+		}
+	}
+	torn := "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\n\r\nnope!"
+	res, err = ReadUpgradeResponse(bufio.NewReader(strings.NewReader(torn)), 0)
+	if err != nil || !res.BodyIncomplete || string(res.Body) != "nope!" {
+		t.Fatalf("incomplete body: result=%+v err=%v", res, err)
 	}
 }

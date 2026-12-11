@@ -51,6 +51,7 @@ type openAIWSDialError struct {
 	ResponseHeaders http.Header
 	ResponseBody    []byte
 	Err             error
+	modelAttempt    openAIWSModelAttempt
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -314,6 +315,7 @@ type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
 
+	modelAttempt           openAIWSModelAttempt
 	handshakeHeaders       http.Header
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
 	routingAffinity        string
@@ -2737,7 +2739,13 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 		capture.rejected = nil
 		attempted = capture.resolve(ctx, req.Account, headers)
 	}
+	modelOwner := credentialOwner
+	if attempted != nil {
+		modelOwner = attempted
+	}
+	modelAttempt := openAIWSModelAttemptForDial(req.Account, modelOwner, headers)
 	conn, status, handshakeHeaders, err = dialOpenAIWSForAccount(ctx, p.cfg, req, headers, p.clientDialer)
+	modelAttempt = modelAttempt.verified(conn, err)
 	if err != nil {
 		var handshakeErr *openAIWSHandshakeError
 		var responseBody []byte
@@ -2757,6 +2765,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			ResponseHeaders: cloneHeader(handshakeHeaders),
 			ResponseBody:    responseBody,
 			Err:             err,
+			modelAttempt:    modelAttempt,
 		}
 		edgeLease.Finish(dialErr, time.Now())
 		return nil, dialErr
@@ -2773,6 +2782,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	edgeLease.Finish(nil, time.Now())
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
+	pooledConn.modelAttempt = modelAttempt
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)

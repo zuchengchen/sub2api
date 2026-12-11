@@ -8,14 +8,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type openAIRecoveryUpstream struct {
@@ -34,6 +38,216 @@ func (u *openAIRecoveryUpstream) DoWithTLS(request *http.Request, proxy string, 
 type openAIRecoveryBody struct {
 	io.Reader
 	closed bool
+}
+
+func TestModelUnavailableTracksOnlyVerifiedHTTPAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mutation func(*http.Request, *Account)
+		applies  bool
+	}{
+		{"same credential and route", nil, true},
+		{"transport replaced bearer", func(r *http.Request, _ *Account) { r.Header.Set("Authorization", "Bearer other") }, false},
+		{"transport changed endpoint", func(r *http.Request, _ *Account) { r.URL.Path += "/redirect" }, false},
+		{"credential rotated", func(_ *http.Request, a *Account) { a.Credentials["refresh_token"] = "replacement" }, false},
+		{"passthrough changed", func(_ *http.Request, a *Account) { a.Extra["openai_passthrough"] = false }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := newOpenAIOAuthNamespaceTestAccount()
+			selected.Extra["openai_passthrough"] = true
+			repo := newOpenAIModelUnavailableAccountRepo(selected)
+			svc := &OpenAIGatewayService{accountRepo: repo, httpUpstream: &openAIRecoveryUpstream{do: func(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				if tc.mutation != nil {
+					tc.mutation(r, &repo.accounts[0])
+				}
+				return &http.Response{StatusCode: http.StatusBadRequest, Request: r, Body: http.NoBody}, nil
+			}}}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, chatgptCodexURL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+selected.GetCredential("access_token"))
+			resp, err := svc.doOpenAIInferenceUpstream(req, "", selected)
+			require.NoError(t, err)
+			for i := 0; i < 2; i++ {
+				require.Equal(t, tc.applies, svc.disableOpenAIHTTPModelUnavailable(resp))
+			}
+			require.LessOrEqual(t, len(repo.attempts), 1)
+			require.Equal(t, !tc.applies, repo.accounts[0].IsSchedulable())
+		})
+	}
+}
+
+func TestModelUnavailableOnCompatibleHTTPProtocols(t *testing.T) {
+	fixed := `{"error":{"type":"invalid_request_error","code":"model_not_found","param":"model","message":"` + OpenAIModelUnavailableClientMessage + `"}}`
+	for _, tc := range []struct {
+		name, path, upstreamBody string
+		grok, disable            bool
+	}{
+		{"Anthropic Messages normalized", "/v1/messages", oauthReliabilityModelUnavailableStructured, false, true},
+		{"Anthropic Chat forwarded", "/v1/chat/completions", fixed, false, true},
+		{"Anthropic Chat provider message preserved", "/v1/chat/completions", oauthReliabilityModelUnavailableStructured, false, false},
+		{"Anthropic Responses forwarded", "/v1/responses", fixed, false, true},
+		{"Anthropic Responses provider message preserved", "/v1/responses", oauthReliabilityModelUnavailableStructured, false, false},
+		{"Grok Responses normalized", "/v1/responses", oauthReliabilityModelUnavailableStructured, true, true},
+		{"Grok Chat bridge normalized", "/v1/chat/completions", oauthReliabilityModelUnavailableStructured, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := nativeAnthropicTestAccount()
+			model := "k3"
+			if tc.grok {
+				account = healthyGrokOAuthGatewayTestAccount(942, "test-access-token")
+				model = "grok"
+			}
+			account.Status, account.Schedulable = StatusActive, true
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), accountRepo: repo, grokTokenProvider: NewGrokTokenProvider(repo, nil)}
+			attempts := 0
+			svc.httpUpstream = &openAIRecoveryUpstream{do: func(req *http.Request, _ string, id int64, _ int) (*http.Response, error) {
+				require.Equal(t, account.ID, id)
+				if tc.grok {
+					require.Equal(t, "Bearer "+account.GetGrokAccessToken(), req.Header.Get("Authorization"))
+				} else {
+					require.Equal(t, account.GetCredential("api_key"), getHeaderRaw(req.Header, "x-api-key"))
+				}
+				attempts++
+				return &http.Response{StatusCode: http.StatusBadRequest, Request: req, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(tc.upstreamBody))}, nil
+			}}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+			body := []byte(`{"model":"` + model + `","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+			var err error
+			switch tc.path {
+			case "/v1/messages":
+				_, err = svc.ForwardAsAnthropic(t.Context(), c, account, body, "", "")
+			case "/v1/chat/completions":
+				_, err = svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
+			case "/v1/responses":
+				_, err = svc.Forward(t.Context(), c, account, []byte(`{"model":"`+model+`","input":"hi","stream":false}`))
+			}
+			require.Error(t, err)
+			require.Equal(t, 1, attempts, err)
+			require.Equal(t, tc.disable, gjson.GetBytes(rec.Body.Bytes(), "error.message").String() == OpenAIModelUnavailableClientMessage, rec.Body.String())
+			require.Equal(t, !tc.disable, repo.accounts[0].IsSchedulable())
+		})
+	}
+}
+
+func TestModelUnavailableWithRefreshedBearerAndSelectedRoute(t *testing.T) {
+	for _, change := range []string{"bearer only", "passthrough", "model mapping", "base URL"} {
+		t.Run(change, func(t *testing.T) {
+			account := newOpenAIOAuthNamespaceTestAccount()
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			current := &repo.accounts[0]
+			current.Credentials["access_token"] = "new-bearer"
+			switch change {
+			case "passthrough":
+				current.Extra["openai_passthrough"] = true
+			case "model mapping":
+				current.Credentials["model_mapping"] = map[string]any{"alias": "gpt-5.2"}
+			case "base URL":
+				current.Credentials["base_url"] = "https://changed.example.test"
+			}
+			svc := &OpenAIGatewayService{accountRepo: repo, httpUpstream: &openAIRecoveryUpstream{do: func(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusBadRequest, Request: r, Body: http.NoBody}, nil
+			}}}
+			req := httptest.NewRequest(http.MethodPost, chatgptCodexURL, nil)
+			req.Header.Set("Authorization", "Bearer new-bearer")
+			resp, err := svc.doOpenAIInferenceUpstream(req, "", account)
+			require.NoError(t, err)
+			require.Equal(t, change == "bearer only", svc.disableOpenAIHTTPModelUnavailable(resp))
+			require.Equal(t, change != "bearer only", current.IsSchedulable())
+		})
+	}
+}
+
+func TestModelUnavailableRequiresCompleteProviderError(t *testing.T) {
+	exact := OpenAIModelUnavailableClientMessage
+	for _, tc := range []struct {
+		name, body string
+		want       bool
+	}{
+		{"plain text", exact, true},
+		{"no code", `{"error":{"message":"` + exact + `"}}`, true},
+		{"provider code", `{"error":{"code":"provider_422","message":"` + exact + `"}}`, true},
+		{"conflicting detail", `{"error":{"message":"` + exact + `"},"detail":"another error"}`, false},
+		{"conflicting status", `{"detail":"` + exact + `","status":403,"status_code":429}`, false},
+		{"argument error", `{"error":{"message":"` + exact + `","param":"prompt"}}`, false},
+		{"duplicate message", `{"error":{"message":"` + exact + `","message":"other"}}`, false},
+		{"output", `{"type":"response.output_text.delta","delta":"` + exact + `"}`, false},
+		{"successful response", `{"response":{"status":"completed"},"error":{"message":"` + exact + `"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, openAIErrorHasFixedModelMessage(http.StatusUnprocessableEntity, []byte(tc.body)))
+		})
+	}
+	for _, read := range []string{"stream pipeline", "HTTP error"} {
+		t.Run(read, func(t *testing.T) {
+			account := newOpenAIOAuthNamespaceTestAccount()
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			req := httptest.NewRequest(http.MethodPost, chatgptCodexURL, nil)
+			req.Header.Set("Authorization", "Bearer "+account.GetCredential("access_token"))
+			resp := &http.Response{Request: req, StatusCode: http.StatusBadRequest, Body: io.NopCloser(io.MultiReader(bytes.NewReader(OpenAIModelUnavailableClientErrorBody()), iotest.ErrReader(io.ErrUnexpectedEOF)))}
+			markOpenAIUpstreamAttempt(resp, req, account, true)
+			if read == "HTTP error" {
+				require.NotEmpty(t, svc.readUpstreamErrorBody(resp))
+			} else {
+				_, _, complete := svc.readOpenAIUpstreamErrorWithCompleteness(resp)
+				require.False(t, complete)
+			}
+			require.False(t, svc.disableOpenAIHTTPModelUnavailable(resp))
+			require.Empty(t, repo.attempts)
+		})
+	}
+}
+
+func TestModelUnavailableImageHintIsRecordedOnlyOnDelivery(t *testing.T) {
+	account := newOpenAIOAuthNamespaceTestAccount()
+	repo := newOpenAIModelUnavailableAccountRepo(account)
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	req := httptest.NewRequest(http.MethodPost, chatgptCodexURL, nil)
+	req.Header.Set("Authorization", "Bearer "+account.GetCredential("access_token"))
+	resp := &http.Response{Request: req, StatusCode: http.StatusOK}
+	markOpenAIUpstreamAttempt(resp, req, account, false)
+	payload := []byte(`{"type":"error","error":{"message":"Unknown model: provider-selected"}}`)
+	upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(payload)
+	require.NotNil(t, upstreamErr)
+	c, _ := newOpenAIUpstreamErrorTestContext(t)
+	err := svc.handleOpenAIImagesOAuthResponseError(t.Context(), c, account, "gpt-image-2", "", resp, c.Writer.Size(), upstreamErr)
+	var failover *UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.True(t, IsOpenAIModelUnavailableFailover(failover))
+	require.Empty(t, repo.attempts)
+	failover.RecordOpenAIModelUnavailableDelivery()
+	failover.RecordOpenAIModelUnavailableDelivery()
+	require.Len(t, repo.attempts, 1)
+	require.False(t, repo.accounts[0].IsSchedulable())
+}
+
+func TestModelUnavailableBufferedCompatRetainsOriginalVerdict(t *testing.T) {
+	for _, protocol := range []string{"Chat", "Messages"} {
+		for _, param := range []string{"input", "model"} {
+			t.Run(protocol+"/"+param, func(t *testing.T) {
+				account := newOpenAIOAuthNamespaceTestAccount()
+				repo := newOpenAIModelUnavailableAccountRepo(account)
+				svc := &OpenAIGatewayService{accountRepo: repo}
+				req := httptest.NewRequest(http.MethodPost, chatgptCodexURL, nil)
+				req.Header.Set("Authorization", "Bearer "+account.GetCredential("access_token"))
+				payload := `{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"model_not_found","param":"` + param + `","message":"test provider message"},"padding":"` + strings.Repeat("x", 65*1024) + `"}}`
+				resp := &http.Response{Request: req, Header: http.Header{"Content-Type": {"text/event-stream"}}, StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data: " + payload + "\n\n"))}
+				markOpenAIUpstreamAttempt(resp, req, account, true)
+				c, recorder := newOpenAIUpstreamErrorTestContext(t)
+				forward := svc.handleChatBufferedStreamingResponse
+				if protocol == "Messages" {
+					forward = svc.handleAnthropicBufferedStreamingResponse
+				}
+				_, err := forward(resp, c, account, "gpt-5", "gpt-5", "gpt-5", time.Now())
+				require.Error(t, err)
+				require.Equal(t, OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
+				require.Equal(t, param == "input", repo.accounts[0].IsSchedulable())
+			})
+		}
+	}
 }
 
 func (b *openAIRecoveryBody) Close() error {

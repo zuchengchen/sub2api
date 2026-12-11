@@ -869,7 +869,11 @@ retryHTTPBridge:
 			break
 		}
 
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes))
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, openAIWSHTTPBridgeErrorBodyLimitBytes+1))
+		completeBody := readErr == nil && len(respBody) <= openAIWSHTTPBridgeErrorBodyLimitBytes
+		if len(respBody) > openAIWSHTTPBridgeErrorBodyLimitBytes {
+			respBody = respBody[:openAIWSHTTPBridgeErrorBodyLimitBytes]
+		}
 		_ = resp.Body.Close()
 		appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, httpAttempt)
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
@@ -904,13 +908,20 @@ retryHTTPBridge:
 			shouldFailover = s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
 			s.handleGrokAccountUpstreamError(withGrokTeamRateLimitModel(ctx, resolveGrokWSUpstreamModel(account, body, originalModel)), account, resp.StatusCode, resp.Header, respBody)
 			if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, false)
+				failure := newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, false)
+				if completeBody && IsOpenAIModelUnavailableFailover(failure) {
+					s.disableOpenAIHTTPModelUnavailable(resp)
+				}
+				return nil, failure
 			}
 		} else if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
 			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody)
 		}
 		inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 		if account.Platform == PlatformOpenAI && isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
+			if completeBody {
+				s.disableOpenAIHTTPModelUnavailable(resp)
+			}
 			MarkOpenAIRequestModelRejection(c)
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
 			var progress openAIResponseReplayGuard
@@ -935,6 +946,9 @@ retryHTTPBridge:
 		}
 		if !inference401 && account.Platform != PlatformGrok && (shouldFailover || shouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, actualModel)
+		}
+		if completeBody && upstreamMsg == OpenAIModelUnavailableClientMessage {
+			s.disableOpenAIHTTPModelUnavailable(resp)
 		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
@@ -1055,6 +1069,9 @@ retryHTTPBridge:
 			failureAccountSideEffectsApplied = handleFailureAccountSideEffects(bareErrorPayload)
 		}
 		upstreamTerminalEvent = "response.failed"
+		if openAIWSModelUnavailableFrame("error", bareErrorPayload) {
+			s.disableOpenAIHTTPModelUnavailable(resp)
+		}
 		if isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
 			MarkOpenAIRequestModelRejection(c)
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
@@ -1132,6 +1149,10 @@ retryHTTPBridge:
 			parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 		}
 		if eventType == "error" || eventType == "response.failed" {
+			// Official bare errors are held until the authoritative terminal or EOF.
+			if (eventType == "response.failed" || !officialOpenAIResponses) && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
+				s.disableOpenAIHTTPModelUnavailable(resp)
+			}
 			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}
 		replayGuard.Observe(upstreamMessage, eventType)
@@ -1209,7 +1230,11 @@ retryHTTPBridge:
 			}
 			if (!officialOpenAIResponses || eventType != "error") && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
 				if account.Platform == PlatformGrok {
-					return nil, newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
+					failure := newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
+					if IsOpenAIModelUnavailableFailover(failure) {
+						s.disableOpenAIHTTPModelUnavailable(resp)
+					}
+					return nil, failure
 				}
 				return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), upstreamMessage, errMessage, mappedModel, resp)
 			}

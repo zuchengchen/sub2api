@@ -199,7 +199,7 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			respHeaders = res.Headers
 			body = res.Body
 		}
-		return nil, status, respHeaders, &openAIWSHandshakeError{Body: body, Err: err}
+		return nil, status, respHeaders, &openAIWSHandshakeError{Body: body, Err: err, modelBodyIncomplete: res != nil && res.BodyIncomplete}
 	}
 	return &codexWireClientConn{conn: wsConn}, 0, res.Headers, nil
 }

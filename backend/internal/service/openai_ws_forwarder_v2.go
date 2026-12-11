@@ -460,6 +460,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		var dialErr *openAIWSDialError
 		if errors.As(err, &dialErr) && dialErr != nil && isOpenAIRequestScopedModelError(dialErr.StatusCode, dialErr.ResponseBody) {
+			s.disableOpenAIWSModelUnavailable(ctx, account, dialErr.modelAttempt)
 			recordOpenAIWSDialRejected(c, account, err)
 			return nil, newOpenAIUpstreamFailoverError(dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, err.Error(), false)
 		}
@@ -643,6 +644,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			if ctx.Err() == nil {
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", safePayload, message)
 				status := openAIStreamFailureStatus(safePayload, message)
+				if openAIWSModelUnavailableFrame(gjson.GetBytes(safePayload, "type").String(), safePayload) {
+					s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt)
+				}
 				if !openAIWSKnownParameterError(safePayload) {
 					// The awaited authoritative failure can change family. Apply its
 					// existing account-state transition once, never its retry return.
@@ -1365,6 +1369,9 @@ readLoop:
 		}
 		if isTerminalEvent {
 			pendingParameterError = nil
+			if openAIWSModelUnavailableFrame(eventType, message) {
+				s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt)
+			}
 		}
 
 		if eventType == "response.failed" {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -93,7 +94,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 		proxyURL = account.Proxy.URL()
 	}
 	started := time.Now()
-	resp, err := s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+	resp, err := s.doOpenAIModelUpstream(req, proxyURL, account)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -106,6 +107,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 	if err != nil {
 		return nil, err
 	}
+	s.observeGrokMediaJSONModelError(resp, data)
 	writeGrokMediaResponse(c, resp, data, s.responseHeaderFilter)
 	audioUsage := estimateGrokVoiceAudioUsage(baseEndpoint, body, contentType, data, time.Since(started))
 	upstreamID := firstNonEmpty(resp.Header.Get("x-request-id"), resp.Header.Get("xai-request-id"))
@@ -138,7 +140,11 @@ func (s *OpenAIGatewayService) ProxyGrokRealtime(ctx context.Context, c *gin.Con
 	return s.ProxyGrokRealtimeConn(ctx, c, client, upstream)
 }
 
-type GrokRealtimeUpstream struct{ conn openAIWSClientConn }
+type GrokRealtimeUpstream struct {
+	conn         openAIWSClientConn
+	account      *Account
+	modelAttempt openAIWSModelAttempt
+}
 
 // GrokRealtimeDialError preserves an HTTP status returned before WebSocket
 // upgrade so handlers can apply the normal Grok account policy.
@@ -182,11 +188,21 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	selected := snapshotOpenAIInferenceAttemptAccount(account)
+	owner := s.openAIInferenceAuthAttemptAccount(ctx, selected, headers)
+	var attempt openAIWSModelAttempt
+	if owner != nil && sameOpenAIModelAttemptRoute(selected, owner) {
+		attempt = openAIWSModelAttemptForDial(selected, owner, headers)
+	}
 	conn, status, _, err := s.getOpenAIWSPassthroughDialer().Dial(ctx, u.String(), headers, proxyURL)
 	if err != nil {
+		var handshake *openAIWSHandshakeError
+		if status >= http.StatusBadRequest && errors.As(err, &handshake) && handshake != nil && grokErrorHasFixedModelMessage(handshake.Body) {
+			s.disableOpenAIWSModelUnavailable(ctx, selected, attempt.verified(conn, err))
+		}
 		return nil, &GrokRealtimeDialError{StatusCode: status, Err: err}
 	}
-	return &GrokRealtimeUpstream{conn: conn}, nil
+	return &GrokRealtimeUpstream{conn: conn, account: selected, modelAttempt: attempt.verified(conn, nil)}, nil
 }
 
 // HandleGrokRealtimeUpstreamError applies the shared Grok account policy to a
@@ -211,6 +227,7 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 
 	// Upstream → client
 	go func() {
+		modelErrorObserved := false
 		for {
 			msg, readErr := conn.ReadMessage(ctx)
 			if readErr != nil {
@@ -219,6 +236,13 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 			}
 			if grokRealtimeEventHasAudio(msg) {
 				audioObserved.Store(true)
+			}
+			if !modelErrorObserved && upstream.modelAttempt != (openAIWSModelAttempt{}) {
+				eventType := gjson.GetBytes(msg, "type").Str
+				if (eventType == "error" || eventType == "response.failed") && grokErrorHasFixedModelMessage(msg) {
+					modelErrorObserved = true
+					s.disableOpenAIWSModelUnavailable(ctx, upstream.account, upstream.modelAttempt)
+				}
 			}
 			if writeErr := client.Write(ctx, coderws.MessageText, msg); writeErr != nil {
 				errCh <- writeErr
