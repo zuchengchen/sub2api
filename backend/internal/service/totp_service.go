@@ -15,14 +15,15 @@ import (
 )
 
 var (
-	ErrTotpNotEnabled      = infraerrors.BadRequest("TOTP_NOT_ENABLED", "totp feature is not enabled")
-	ErrTotpAlreadyEnabled  = infraerrors.BadRequest("TOTP_ALREADY_ENABLED", "totp is already enabled for this account")
-	ErrTotpNotSetup        = infraerrors.BadRequest("TOTP_NOT_SETUP", "totp is not set up for this account")
-	ErrTotpInvalidCode     = infraerrors.BadRequest("TOTP_INVALID_CODE", "invalid totp code")
-	ErrTotpSetupExpired    = infraerrors.BadRequest("TOTP_SETUP_EXPIRED", "totp setup session expired")
-	ErrTotpTooManyAttempts = infraerrors.TooManyRequests("TOTP_TOO_MANY_ATTEMPTS", "too many verification attempts, please try again later")
-	ErrVerifyCodeRequired  = infraerrors.BadRequest("VERIFY_CODE_REQUIRED", "email verification code is required")
-	ErrPasswordRequired    = infraerrors.BadRequest("PASSWORD_REQUIRED", "password is required")
+	ErrTotpNotEnabled          = infraerrors.BadRequest("TOTP_NOT_ENABLED", "totp feature is not enabled")
+	ErrTotpAlreadyEnabled      = infraerrors.BadRequest("TOTP_ALREADY_ENABLED", "totp is already enabled for this account")
+	ErrTotpNotSetup            = infraerrors.BadRequest("TOTP_NOT_SETUP", "totp is not set up for this account")
+	ErrTotpInvalidCode         = infraerrors.BadRequest("TOTP_INVALID_CODE", "invalid totp code")
+	ErrInvalidTotpLoginSession = infraerrors.BadRequest("TOTP_INVALID_LOGIN_SESSION", "Invalid or expired 2FA session")
+	ErrTotpSetupExpired        = infraerrors.BadRequest("TOTP_SETUP_EXPIRED", "totp setup session expired")
+	ErrTotpTooManyAttempts     = infraerrors.TooManyRequests("TOTP_TOO_MANY_ATTEMPTS", "too many verification attempts, please try again later")
+	ErrVerifyCodeRequired      = infraerrors.BadRequest("VERIFY_CODE_REQUIRED", "email verification code is required")
+	ErrPasswordRequired        = infraerrors.BadRequest("PASSWORD_REQUIRED", "password is required")
 )
 
 // TotpCache defines cache operations for TOTP service
@@ -38,9 +39,9 @@ type TotpCache interface {
 	DeleteLoginSession(ctx context.Context, tempToken string) error
 
 	// Rate limiting
-	IncrementVerifyAttempts(ctx context.Context, userID int64) (int, error)
 	GetVerifyAttempts(ctx context.Context, userID int64) (int, error)
-	ClearVerifyAttempts(ctx context.Context, userID int64) error
+	// RecordVerifyResult atomically applies a checked code unless the user is already locked.
+	RecordVerifyResult(ctx context.Context, userID int64, valid bool, maxAttempts int, ttl time.Duration) (locked bool, err error)
 
 	// Step-up grant methods (敏感操作 sudo 窗口)
 	SetStepUpGrant(ctx context.Context, userID int64, sessionKey string, ttl time.Duration) error
@@ -388,15 +389,16 @@ func (s *TotpService) VerifyCode(ctx context.Context, userID int64, code string)
 		"secret_prefix", secretPrefix,
 		"server_time", time.Now().UTC().Format(time.RFC3339))
 
+	locked, err := s.cache.RecordVerifyResult(ctx, userID, valid, maxTotpAttempts, totpAttemptsTTL)
+	if err != nil {
+		return infraerrors.InternalServer("TOTP_VERIFY_ERROR", "failed to verify totp code").WithCause(err)
+	}
+	if locked {
+		return ErrTotpTooManyAttempts
+	}
 	if !valid {
-		// Increment failed attempts
-		_, _ = s.cache.IncrementVerifyAttempts(ctx, userID)
 		return ErrTotpInvalidCode
 	}
-
-	// Clear attempt counter on success
-	_ = s.cache.ClearVerifyAttempts(ctx, userID)
-
 	return nil
 }
 
@@ -471,7 +473,7 @@ func (s *TotpService) GetLoginSession(ctx context.Context, tempToken string) (*T
 	return s.cache.GetLoginSession(ctx, tempToken)
 }
 
-// DeleteLoginSession deletes a login session
+// DeleteLoginSession consumes a login session once before issuing tokens.
 func (s *TotpService) DeleteLoginSession(ctx context.Context, tempToken string) error {
 	return s.cache.DeleteLoginSession(ctx, tempToken)
 }

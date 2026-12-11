@@ -2,12 +2,14 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/middleware"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -239,19 +241,52 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
-	if err := h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c)); err != nil {
+	if err := h.verifyLoginCaptcha(c, req); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	token, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
+	_, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-	_ = token // token 由 authService.Login 返回但此处由 respondWithTokenPair 重新生成
+	h.completePasswordLogin(c, user)
+}
 
+func (h *AuthHandler) LoginWhileLimited(c *gin.Context, limit *middleware.LoginRateLimit) {
+	var req LoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		limit.Reject(c)
+		return
+	}
+	user := h.authService.ActiveAdminLoginCandidate(c.Request.Context(), req.Email)
+	if user == nil || !limit.VerifyAdminPassword(c, user.ID, user.PasswordHash, req.Password, func() bool {
+		return user.CheckPassword(req.Password)
+	}) {
+		limit.Reject(c)
+		return
+	}
+	if err := h.verifyLoginCaptcha(c, req); err != nil {
+		limit.Reject(c)
+		return
+	}
+	// The captcha provider can take time. Recheck the current role and
+	// password hash before issuing a challenge or session for this exemption.
+	current := h.authService.ActiveAdminLoginCandidate(c.Request.Context(), req.Email)
+	if current == nil || current.ID != user.ID || current.PasswordHash != user.PasswordHash {
+		limit.Reject(c)
+		return
+	}
+	h.completePasswordLogin(c, current)
+}
+
+func (h *AuthHandler) verifyLoginCaptcha(c *gin.Context, req LoginRequest) error {
+	proof := captchaProof(req.TurnstileToken, req.TencentCaptchaTicket, req.TencentCaptchaRandstr)
+	return h.authService.VerifyCaptcha(c.Request.Context(), proof, ip.GetClientIP(c))
+}
+
+func (h *AuthHandler) completePasswordLogin(c *gin.Context, user *service.User) {
 	if err := h.ensureBackendModeAllowsUser(c.Request.Context(), user); err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -295,8 +330,20 @@ type Login2FARequest struct {
 // Login2FA completes the login with 2FA verification
 // POST /api/v1/auth/login/2fa
 func (h *AuthHandler) Login2FA(c *gin.Context) {
+	h.login2FA(c, nil)
+}
+
+func (h *AuthHandler) Login2FAWhileLimited(c *gin.Context, limit *middleware.LoginRateLimit) {
+	h.login2FA(c, limit)
+}
+
+func (h *AuthHandler) login2FA(c *gin.Context, limit *middleware.LoginRateLimit) {
 	var req Login2FARequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		if limit != nil {
+			limit.Reject(c)
+			return
+		}
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
@@ -308,6 +355,10 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 	// Get the login session
 	session, err := h.totpService.GetLoginSession(c.Request.Context(), req.TempToken)
 	if err != nil || session == nil {
+		if limit != nil {
+			limit.Reject(c)
+			return
+		}
 		tokenPrefix := ""
 		if len(req.TempToken) >= 8 {
 			tokenPrefix = req.TempToken[:8]
@@ -323,11 +374,25 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 		"user_id", session.UserID,
 		"email", session.Email)
 
+	if limit != nil {
+		// The temporary token identifies a server-side login session. Read the
+		// current role because the user may have been demoted since it was issued.
+		candidate, err := h.userService.GetByID(c.Request.Context(), session.UserID)
+		if err != nil || candidate == nil || !candidate.IsActive() || !candidate.IsAdmin() {
+			limit.Reject(c)
+			return
+		}
+	}
+
 	// Verify the TOTP code
 	if err := h.totpService.VerifyCode(c.Request.Context(), session.UserID, req.TotpCode); err != nil {
 		slog.Debug("login_2fa_verify_failed",
 			"user_id", session.UserID,
 			"error", err)
+		if limit != nil && errors.Is(err, service.ErrTotpInvalidCode) {
+			limit.Reject(c)
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -340,6 +405,10 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 	}
 	if err := ensureLoginUserActive(user); err != nil {
 		response.ErrorFrom(c, err)
+		return
+	}
+	if limit != nil && !user.IsAdmin() {
+		limit.Reject(c)
 		return
 	}
 
@@ -405,8 +474,16 @@ func (h *AuthHandler) Login2FA(c *gin.Context) {
 		}
 	}
 
-	// Delete the login session (only after all checks pass)
-	_ = h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken)
+	// A parallel verification may already have consumed this challenge.
+	// Only the request that consumes it may issue a token pair.
+	if err := h.totpService.DeleteLoginSession(c.Request.Context(), req.TempToken); err != nil {
+		if limit != nil && errors.Is(err, service.ErrInvalidTotpLoginSession) {
+			limit.Reject(c)
+			return
+		}
+		response.ErrorFrom(c, err)
+		return
+	}
 
 	if session.PendingOAuthBind == nil {
 		h.authService.RecordSuccessfulLogin(c.Request.Context(), user.ID)
