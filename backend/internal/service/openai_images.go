@@ -1131,6 +1131,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, err
 	}
+	s.observeForwardedOpenAIErrorEnvelope(resp, body)
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := "application/json"
@@ -1139,9 +1140,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 			contentType = upstreamType
 		}
 	}
-	body = prepareOpenAIImageOutput(c, body)
-	s.observeForwardedOpenAIErrorEnvelope(resp, body)
-	c.Data(resp.StatusCode, contentType, body)
+	c.Data(resp.StatusCode, contentType, prepareOpenAIImageOutput(c, body))
 
 	usage, _ := extractOpenAIImagesUsageFromJSONBytes(body, IsGPTImageGenerationModel(upstreamModel))
 	return usage, extractOpenAIImageCountFromJSONBytes(body), collectOpenAIResponseImageOutputSizesFromJSONBytes(body), nil
