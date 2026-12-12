@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/Wei-Shaw/sub2api/internal/util/logredact"
 	"github.com/gin-gonic/gin"
@@ -27,7 +28,7 @@ type intelligentRunContext struct {
 const (
 	// IntelligentTestPublicGroupName is the account group used by the public Pelican test.
 	IntelligentTestPublicGroupName        = TiboHealthyGroupName
-	PelicanTestDefaultModel               = "gpt-6.2-astra"
+	PelicanTestDefaultModel               = openai.GPT63AstraModel
 	intelligentTestDefaultCodexModel      = "gpt-6-astra"
 	intelligentTestDefaultReasoningEffort = "low"
 	intelligentCaptureRawLimit            = 256 << 10
@@ -102,10 +103,14 @@ func pelicanUsesHTTPTransport(ctx context.Context, httpHealthy bool) bool {
 }
 
 func intelligentTestReasoningEffort(testType string) string {
-	if testType == "tibo" {
+	switch testType {
+	case "pelican":
+		return "xhigh"
+	case "tibo":
 		return openAITiboProbeReasoningEffort
+	default:
+		return intelligentTestDefaultReasoningEffort
 	}
-	return intelligentTestDefaultReasoningEffort
 }
 
 func applyIntelligentTestReasoning(payload map[string]any, testType string) {

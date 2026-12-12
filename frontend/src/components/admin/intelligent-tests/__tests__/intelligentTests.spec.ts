@@ -129,10 +129,16 @@ describe('asynchronous quick tests', () => {
 
 describe('independent settings and persisted status', () => {
   it('suggests the Pelican model and shows the OAuth default for each test', () => {
-    const wrapper = mount(TestSettingsPanel, { props: { settings: structuredClone(settings) } })
-    expect(wrapper.get('input[list="intelligent-models-pelican"]').attributes('placeholder')).toContain('gpt-6.2-astra')
+    const testSettings = structuredClone(settings)
+    testSettings.push({ ...testSettings[1], test_type: 'tibo' })
+    const wrapper = mount(TestSettingsPanel, { props: { settings: testSettings } })
+    expect(wrapper.get('input[list="intelligent-models-pelican"]').attributes('placeholder')).toContain('gpt-6.3-astra')
     expect(wrapper.get('input[list="intelligent-models-candy"]').attributes('placeholder')).toContain('gpt-6-astra')
-    expect(wrapper.find('#intelligent-models-pelican option[value="gpt-6.2-astra"]').exists()).toBe(true)
+    expect(wrapper.find('#intelligent-models-pelican option[value="gpt-6.3-astra"]').exists()).toBe(true)
+    for (const [kind, effort] of Object.entries({ pelican: 'xhigh', tibo: 'xhigh', candy: 'low' })) {
+      const field = wrapper.get(`input[list="intelligent-models-${kind}"]`)
+      expect(field.element.closest('label')?.textContent).toContain(`推理强度固定为 ${effort}`)
+    }
     wrapper.unmount()
   })
   it('saves an explicit no-unit rule instead of silently inferring the candy unit', async () => {
