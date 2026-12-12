@@ -53,7 +53,7 @@ func StartOpenAICompactSSEKeepalive(c *gin.Context, interval time.Duration) func
 // Stop before response processing touches headers or starts its own stream
 // pump. HTTP errors after a heartbeat use response.failed, not a second HTTP
 // response; the existing adjusted-size accounting still permits failover.
-func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request *http.Request, proxyURL string, account *Account, stream bool) (*http.Response, error) {
+func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request *http.Request, proxyURL string, account *Account, stream bool, canonicalModel string) (*http.Response, error) {
 	timing := newOpenAIForwardTiming(c, request, account)
 	request = request.WithContext(timing.context(request.Context()))
 	if stream && account != nil && account.Platform == PlatformOpenAI &&
@@ -61,7 +61,7 @@ func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request
 		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)
 		defer stop()
 	}
-	response, err := s.doOpenAIInferenceUpstream(request, proxyURL, account)
+	response, err := s.doOpenAIInferenceUpstream(request, proxyURL, account, canonicalModel)
 	timing.markResponse(response, err)
 	return response, err
 }

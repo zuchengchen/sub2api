@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,11 +13,12 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
-func TestOpenAIWSModelUnavailablePassthroughStopsNextTurn(t *testing.T) {
+func TestOpenAIWSModelUnavailablePassthroughStopsSameModelNextTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	upstream := newStagedPassthroughConn()
@@ -43,13 +45,18 @@ func TestOpenAIWSModelUnavailablePassthroughStopsNextTurn(t *testing.T) {
 	require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"next turn"}`)))
 	select {
 	case err := <-serverErr:
-		require.Error(t, err)
+		var rejection *UpstreamFailoverError
+		require.ErrorAs(t, err, &rejection)
+		require.True(t, IsOpenAIModelUnavailableFailover(rejection))
+		retry, currentTurn := OpenAIWSCurrentTurnRetryPayload(err)
+		require.True(t, currentTurn)
+		require.Equal(t, "next turn", gjson.GetBytes(retry, "input").String())
 	case <-ctx.Done():
 		t.Fatal("relay did not stop before the next turn")
 	}
 	require.Empty(t, upstream.writes)
-	require.Len(t, repo.attempts, 1)
-	require.False(t, repo.accounts[0].IsSchedulable())
+	repo.requireModelCooldown(t, "gpt-5.1")
+	require.True(t, repo.accounts[0].IsSchedulableForModel("gpt-6-astra"))
 }
 
 func TestOpenAIWSModelUnavailableRedirectedHandshakePreservesAccount(t *testing.T) {
@@ -78,7 +85,7 @@ func TestOpenAIWSModelUnavailableRedirectedHandshakePreservesAccount(t *testing.
 	repo := newOpenAIModelUnavailableAccountRepo(account)
 	svc := &OpenAIGatewayService{accountRepo: repo}
 	attempt := openAIWSModelAttemptForDial(account, account, header).verified(conn, nil)
-	svc.disableOpenAIWSModelUnavailable(t.Context(), account, attempt)
+	svc.cooldownOpenAIWSModelUnavailable(t.Context(), account, attempt, "gpt-5.1")
 	require.Empty(t, repo.attempts)
 	require.True(t, repo.accounts[0].IsSchedulable())
 }
@@ -104,17 +111,16 @@ func TestOpenAIWSModelUnavailableHTTPIngressSettlesBareCodexError(t *testing.T) 
 	require.Error(t, err)
 	require.Equal(t, http.StatusBadRequest, c.Writer.Status())
 	require.Equal(t, OpenAIModelUnavailableClientMessage, gjson.Get(recorder.Body.String(), "error.message").String())
-	require.Len(t, repo.attempts, 1)
-	require.False(t, repo.accounts[0].IsSchedulable())
+	repo.requireModelCooldown(t, "gpt-5.2")
 	require.Empty(t, httpUpstream.requests)
 }
 
 func TestOpenAIWSModelUnavailableHTTPBridge(t *testing.T) {
 	bare := `{"type":"error","error":{"message":"The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account."}}`
 	for _, tc := range []struct {
-		name    string
-		resp    *http.Response
-		disable bool
+		name     string
+		resp     *http.Response
+		cooldown bool
 	}{
 		{"HTTP provider model hint", newOpenAIRejectedFieldTestResponse(404, "unknown provider for model gpt-6-astra"), true},
 		{"HTTP access denied", newOpenAIRejectedFieldTestResponse(403, `{"error":{"code":"model_access_denied","param":"model"}}`), true},
@@ -138,18 +144,191 @@ func TestOpenAIWSModelUnavailableHTTPBridge(t *testing.T) {
 				return nil
 			})
 			wire := strings.Join(frames, "\n")
-			if tc.disable {
+			if tc.cooldown {
 				require.Error(t, err)
 				require.Contains(t, wire, OpenAIModelUnavailableClientMessage)
-				require.Len(t, repo.attempts, 1)
-				require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
-				require.False(t, repo.accounts[0].Schedulable)
+				repo.requireModelCooldown(t, "gpt-6-astra")
 			} else {
 				require.NoError(t, err)
 				require.NotContains(t, wire, OpenAIModelUnavailableClientMessage)
 				require.Empty(t, repo.attempts)
 				require.True(t, repo.accounts[0].IsSchedulable())
 			}
+		})
+	}
+}
+
+func TestOpenAIWSModelCooldownChecksFinalRouteBeforeDial(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModePassthrough, OpenAIWSIngressModeHTTPBridge} {
+		t.Run(mode, func(t *testing.T) {
+			account := passthroughLifecycleAccount()
+			account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+			// HTTP and WS passthrough settings are independent.
+			account.Extra["openai_passthrough"] = mode != OpenAIWSIngressModePassthrough
+			account.Credentials["model_mapping"] = map[string]any{"gpt-5.1": "gpt-5.2"}
+			target := "gpt-5.2"
+			if mode == OpenAIWSIngressModePassthrough {
+				target = "gpt-5.1"
+			}
+			now := time.Now()
+			setAccountModelRateLimitSnapshot(account, target, now.Add(time.Minute), string(OpenAIModelUnavailableReason), now)
+			cfg := passthroughLifecycleConfig()
+			svc := newPassthroughLifecycleService(cfg, newStagedPassthroughConn())
+			dialer := &openAIWSCaptureDialer{conn: &openAIWSCaptureConn{}}
+			svc.openaiWSPassthroughDialer = dialer
+			svc.openaiWSPool = newOpenAIWSConnPool(cfg)
+			svc.openaiWSPool.setClientDialerForTest(dialer)
+			defer svc.openaiWSPool.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			server, serverErr := startPassthroughLifecycleServer(t, ctx, svc, account)
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer client.CloseNow()
+			select {
+			case err := <-serverErr:
+				var rejection *UpstreamFailoverError
+				require.ErrorAs(t, err, &rejection)
+				require.True(t, IsOpenAIModelUnavailableFailover(rejection))
+				require.True(t, rejection.ShouldRetryNextAccount())
+				require.False(t, rejection.ShouldReportAccountScheduleFailure())
+			case <-ctx.Done():
+				t.Fatal("cooled first turn did not return")
+			}
+			require.Zero(t, dialer.DialCount())
+			require.Empty(t, svc.httpUpstream.(*httpUpstreamRecorder).requests)
+		})
+	}
+}
+
+// The pooled transport uses WriteJSON while passthrough uses WriteFrame.
+type openAIWSModelTurnConn struct{ *stagedPassthroughConn }
+
+func (c *openAIWSModelTurnConn) WriteJSON(ctx context.Context, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return c.WriteFrame(ctx, coderws.MessageText, payload)
+}
+
+func TestOpenAIWSModelCooldownUsesRejectedTurn(t *testing.T) {
+	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModePassthrough} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+			defer cancel()
+			account := passthroughLifecycleAccount()
+			account.Extra["openai_apikey_responses_websockets_v2_mode"] = mode
+			account.Extra["openai_passthrough"] = mode == OpenAIWSIngressModePassthrough
+			account.Credentials["model_mapping"] = map[string]any{
+				"gpt-5.1": "gpt-5.1",
+				"gpt-5.2": "gpt-5.4",
+				"gpt-5.4": "gpt-5.5", // A second mapping would cool down the wrong model.
+			}
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			upstream := newStagedPassthroughConn()
+			cfg := passthroughLifecycleConfig()
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			svc := newPassthroughLifecycleService(cfg, upstream)
+			svc.accountRepo = repo
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(&stagedPassthroughDialer{conn: &openAIWSModelTurnConn{upstream}})
+			defer pool.Close()
+			svc.openaiWSPool = pool
+
+			var rejectedAtSettlement []bool
+			server, serverErr := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+				return &OpenAIWSIngressHooks{
+					BeforeRequest: func(turn int, _ []byte, _ string) error {
+						BeginOpsStreamTurn(c, turn)
+						return nil
+					},
+					MapRequestModel: func(_ int, model string) (string, error) {
+						if model == "channel-alias" {
+							return "gpt-5.2", nil
+						}
+						return model, nil
+					},
+					AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) {
+						if result != nil {
+							rejectedAtSettlement = append(rejectedAtSettlement, OpenAIRequestModelRejected(c))
+						}
+					},
+				}
+			})
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer client.CloseNow()
+			send := func(frame string) {
+				t.Helper()
+				require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(frame)))
+			}
+			read := func(wantType string) {
+				t.Helper()
+				payload, err := readPassthroughLifecycleFrame(t, client, 2*time.Second)
+				require.NoError(t, err)
+				require.Equal(t, wantType, gjson.GetBytes(payload, "type").String())
+			}
+			expectUpstream := func(model string) {
+				t.Helper()
+				payload := requirePassthroughUpstreamWrite(t, upstream, 2*time.Second)
+				require.Equal(t, model, gjson.GetBytes(payload, "model").String())
+			}
+			expectUpstream("gpt-5.1")
+			upstream.Send(`{"type":"response.completed","response":{"id":"resp_first","model":"gpt-5.1","status":"completed","output":[]}}`)
+			read("response.completed")
+
+			wantModel := "gpt-5.4"
+			if mode == OpenAIWSIngressModePassthrough {
+				// The omitted model inherits the updated session model. This mode
+				// applies only the channel mapping and skips account mapping.
+				wantModel = "gpt-5.2"
+				send(`{"type":"session.update","session":{"model":"channel-alias"}}`)
+				control := requirePassthroughUpstreamWrite(t, upstream, 2*time.Second)
+				require.Equal(t, "channel-alias", gjson.GetBytes(control, "session.model").String())
+				send(`{"type":"response.create","input":"follow-up"}`)
+			} else {
+				send(`{"type":"response.create","model":"channel-alias","input":"follow-up"}`)
+			}
+			expectUpstream(wantModel)
+			// The upstream cites the preceding model. Exercise paired events
+			// on a pooled socket and a standalone terminal on passthrough.
+			if mode == OpenAIWSIngressModeCtxPool {
+				upstream.Send(`{"type":"error","error":{"message":"The 'gpt-5.1' model is not supported when using Codex with a ChatGPT account."}}`)
+				read("error")
+			}
+			upstream.Send(`{"type":"response.failed","response":{"id":"resp_second","model":"gpt-5.1","status":"failed","output":[],"error":` + oauthReliabilityModelError + `}}`)
+			read("response.failed")
+
+			if mode == OpenAIWSIngressModePassthrough {
+				send(`{"type":"response.create","model":"gpt-5.1","input":"still works"}`)
+				expectUpstream("gpt-5.1")
+				upstream.Send(`{"type":"response.completed","response":{"id":"resp_third","model":"gpt-5.1","status":"completed","output":[]}}`)
+				read("response.completed")
+				send(`{"type":"response.create","model":"channel-alias","input":"still cooling"}`)
+			}
+			select {
+			case err := <-serverErr:
+				if mode == OpenAIWSIngressModePassthrough {
+					retry, currentTurn := OpenAIWSCurrentTurnRetryPayload(err)
+					require.True(t, currentTurn, "a cooled model must stop before another upstream write: %v", err)
+					require.Empty(t, retry, "session.update makes this turn connection-bound")
+					require.Equal(t, []bool{false, true, false}, rejectedAtSettlement)
+				} else {
+					var closeErr *OpenAIWSClientCloseError
+					require.ErrorAs(t, err, &closeErr)
+					require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())
+					require.Equal(t, []bool{false, true}, rejectedAtSettlement)
+				}
+			case <-ctx.Done():
+				t.Fatal("websocket relay did not finish")
+			}
+			require.Empty(t, upstream.writes)
+			require.Equal(t, []string{wantModel}, repo.models)
+			require.True(t, repo.accounts[0].IsSchedulableForModel("gpt-5.1"))
+			require.False(t, repo.accounts[0].IsSchedulableForModel("gpt-5.2"))
+			require.True(t, repo.accounts[0].IsSchedulableForModel("gpt-5.4"))
 		})
 	}
 }

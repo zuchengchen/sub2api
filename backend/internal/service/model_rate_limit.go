@@ -65,6 +65,9 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 	if a == nil {
 		return nil
 	}
+	if limits, _ := a.Extra[modelRateLimitsKey].(map[string]any); len(limits) == 0 {
+		return nil
+	}
 
 	modelKey := strings.TrimSpace(a.GetMappedModel(requestedModel))
 	if modelKey == "" {
@@ -72,6 +75,20 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 	}
 
 	keys := []string{modelKey}
+	if a.IsOpenAICompatible() {
+		// Existing limits use GetMappedModel. A verified model rejection is
+		// keyed by the actual outbound model, which may differ on passthrough,
+		// compact requests or Codex aliases. Never apply both scopes to it.
+		target := openAIModelCooldownTarget(ctx, a, requestedModel)
+		if target != modelKey {
+			if a.modelRateLimitReason(modelKey) == string(OpenAIModelUnavailableReason) {
+				keys = keys[:0]
+			}
+			if a.modelRateLimitReason(target) == string(OpenAIModelUnavailableReason) {
+				keys = append(keys, target)
+			}
+		}
+	}
 	switch a.Platform {
 	case PlatformOpenAI:
 		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && modelKey != openAIImageGenerationRateLimitKey {

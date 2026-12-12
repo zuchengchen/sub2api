@@ -124,7 +124,7 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 			gateway.ReportOpenAIAccountScheduleResult(&stale, "gpt-5.2", true, nil)
 			require.True(t, gateway.isOpenAIAccountRequestRuntimeBlocked(&stale, "gpt-5.2", false))
 			raw := []byte(`{"type":"response.create","model":"gpt-5.2","input":"second turn"}`)
-			payload, wrapped := OpenAIWSCurrentTurnRetryPayload(gateway.quotaFailureForWSTurn(ctx, &stale, raw, "gpt-5.2"))
+			payload, wrapped := OpenAIWSCurrentTurnRetryPayload(gateway.quotaFailureForWSTurn(ctx, &stale, raw, "gpt-5.2", "gpt-5.2"))
 			require.True(t, wrapped)
 			require.Equal(t, raw, payload)
 			fail := gateway.newOpenAIAccountFailoverError(&a, 429, nil, body, "", false, true)
@@ -175,7 +175,7 @@ func TestOpenAIQuotaRecoveryInvalidatesOldWebSocketAndReplicaCooldown(t *testing
 	cache := &quotaRecoverySnapshotCache{account: stale}
 	gateway := &OpenAIGatewayService{rateLimitService: replica, schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
 	checkWSTurn := func() error {
-		return gateway.quotaFailureForWSTurn(t.Context(), stale, nil, "gpt-6.2-astra")
+		return gateway.quotaFailureForWSTurn(t.Context(), stale, nil, "gpt-6.2-astra", "gpt-6.2-astra")
 	}
 	require.Error(t, checkWSTurn())
 	cache.account = &Account{ID: recovered.ID, Platform: recovered.Platform, Type: recovered.Type}
@@ -213,14 +213,14 @@ func TestOpenAIWebSocketTurnRechecksAccountAvailability(t *testing.T) {
 			cache := &quotaRecoverySnapshotCache{account: stale}
 			gateway := &OpenAIGatewayService{schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
 			turn := []byte(`{"type":"response.create","model":"gpt-5.2","input":"second turn"}`)
-			require.NoError(t, gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2"))
+			require.NoError(t, gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2", "gpt-5.2"))
 
 			latest := *stale
 			latest.Status = tc.status
 			latest.Schedulable = tc.status == StatusActive
 			latest.Credentials = map[string]any{"plan_type": tc.plan}
 			cache.account = &latest
-			err := gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2")
+			err := gateway.quotaFailureForWSTurn(t.Context(), stale, turn, "gpt-5.2", "gpt-5.2")
 			if !tc.unavailable {
 				require.NoError(t, err)
 				return
@@ -236,9 +236,61 @@ func TestOpenAIWebSocketTurnRechecksAccountAvailability(t *testing.T) {
 			require.Equal(t, turn, retry)
 
 			boundTurn := []byte(`{"type":"response.create","model":"gpt-5.2","input":"next","previous_response_id":"resp_bound"}`)
-			retry, wrapped = OpenAIWSCurrentTurnRetryPayload(gateway.quotaFailureForWSTurn(t.Context(), stale, boundTurn, "gpt-5.2"))
+			retry, wrapped = OpenAIWSCurrentTurnRetryPayload(gateway.quotaFailureForWSTurn(t.Context(), stale, boundTurn, "gpt-5.2", "gpt-5.2"))
 			require.True(t, wrapped)
 			require.Empty(t, retry)
+		})
+	}
+}
+
+func TestOpenAIWebSocketTurnRechecksOnlyFinalModelCooldown(t *testing.T) {
+	for _, accountType := range []string{AccountTypeOAuth, AccountTypeAPIKey} {
+		t.Run(accountType, func(t *testing.T) {
+			stale := &Account{ID: 43, Platform: PlatformOpenAI, Type: accountType, Status: StatusActive, Schedulable: true,
+				Credentials: map[string]any{"model_mapping": map[string]any{"public": "target", "target": "other"}}}
+			latest := *stale
+			cache := &quotaRecoverySnapshotCache{account: &latest}
+			gateway := &OpenAIGatewayService{schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
+			turn := []byte(`{"type":"response.create","input":"second turn"}`)
+			check := func(payload []byte, model string) error {
+				return gateway.quotaFailureForWSTurn(t.Context(), stale, payload, "public", model)
+			}
+			require.NoError(t, check(turn, "target"))
+			now := time.Now()
+			setAccountModelRateLimitSnapshot(&latest, "target", now.Add(time.Hour), string(OpenAIModelUnavailableReason), now)
+			err := check(turn, "target")
+			var failure *UpstreamFailoverError
+			require.ErrorAs(t, err, &failure)
+			require.True(t, IsOpenAIModelUnavailableFailover(failure))
+			require.False(t, failure.ShouldReportAccountScheduleFailure())
+			require.False(t, failure.RetryableOnSameAccount)
+			require.True(t, failure.ShouldRetryNextAccount())
+			retry, wrapped := OpenAIWSCurrentTurnRetryPayload(err)
+			require.True(t, wrapped)
+			require.JSONEq(t, `{"type":"response.create","model":"public","input":"second turn"}`, string(retry))
+			require.NoError(t, check(turn, "other"))
+			require.False(t, gateway.isOpenAIAccountRuntimeBlocked(&latest))
+
+			for _, payload := range [][]byte{nil, []byte(`{"type":"response.create","input":"follow-up","previous_response_id":"resp_bound"}`)} {
+				err = check(payload, "target")
+				require.ErrorAs(t, err, &failure)
+				require.False(t, failure.ShouldRetryNextAccount())
+				retry, wrapped = OpenAIWSCurrentTurnRetryPayload(err)
+				require.True(t, wrapped)
+				require.Empty(t, retry)
+			}
+			setAccountModelRateLimitSnapshot(&latest, "target", now.Add(-time.Second), string(OpenAIModelUnavailableReason), now)
+			require.NoError(t, check(turn, "target"))
+
+			// A lagging cache cannot clear a known rejection or resurrect a
+			// window that was explicitly removed on a newer account version.
+			stale.UpdatedAt = now
+			latest.UpdatedAt = now.Add(-time.Minute)
+			setAccountModelRateLimitSnapshot(stale, "target", now.Add(time.Hour), string(OpenAIModelUnavailableReason), now)
+			require.Error(t, check(turn, "target"))
+			clearAccountModelRateLimitSnapshot(stale, "target")
+			setAccountModelRateLimitSnapshot(&latest, "target", now.Add(time.Hour), string(OpenAIModelUnavailableReason), now)
+			require.NoError(t, check(turn, "target"))
 		})
 	}
 }

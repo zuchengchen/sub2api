@@ -84,7 +84,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account, prepared.UpstreamModel)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
@@ -104,9 +104,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 			writeOpenAIResponsesInputTokensFallback(c, account, prepared, resp.StatusCode, "upstream_unsupported")
 			return nil
 		}
-		if s.rateLimitService != nil {
-			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
-		}
+		s.handleOpenAIInputTokensError(ctx, account, resp, respBody, prepared.UpstreamModel)
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
 		setOpsUpstreamError(c, resp.StatusCode, upstreamMsg, "")
 		writeOpenAIResponsesInputTokensError(c, resp.StatusCode, "upstream_error", userfacing.UpstreamRequestFailed)
@@ -130,6 +128,20 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 		ResetOpenAI429Counter(account.ID)
 	}
 	return nil
+}
+
+func (s *OpenAIGatewayService) handleOpenAIInputTokensError(ctx context.Context, account *Account, resp *http.Response, body []byte, upstreamModel string) {
+	// The request builder already resolved the model. Preserve local estimates
+	// for unsupported endpoints and keep token-count failures out of inference auth.
+	if account.IsOpenAICompatible() && isOpenAIRequestScopedModelError(resp.StatusCode, body) {
+		if account.ShouldHandleErrorCode(resp.StatusCode) {
+			s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, upstreamModel)
+		}
+		return
+	}
+	if s.rateLimitService != nil {
+		s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, upstreamModel)
+	}
 }
 
 func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (*openAIInputTokensCountPrepared, error) {
@@ -327,7 +339,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account, prepared.UpstreamModel)
 	if err != nil {
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
@@ -349,9 +361,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 			return nil
 		}
 
-		if s.rateLimitService != nil {
-			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
-		}
+		s.handleOpenAIInputTokensError(ctx, account, resp, respBody, prepared.UpstreamModel)
 
 		if isOpenAIInputTokensUnsupported(resp.StatusCode, respBody) {
 			writeAnthropicCountTokensError(c, http.StatusNotFound, "not_found_error", "Token counting is not supported by upstream")

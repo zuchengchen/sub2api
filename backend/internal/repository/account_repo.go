@@ -15,6 +15,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -757,6 +758,7 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
+	mergeOpenAIModelCooldownsOnEdit(account, extra, currentExtra, identityUnchanged)
 	if err := mergeCodexQuotaSnapshots(ctx, client, account, extra, currentExtra, identityUnchanged); err != nil {
 		return nil, err
 	}
@@ -885,6 +887,47 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	return extra, nil
+}
+
+// Model rejections belong to the credential and route that triggered them.
+// Only the locked row can supply these entries, even if an older form still
+// carries a rejection that was cleared or replaced by a provider limit.
+func mergeOpenAIModelCooldownsOnEdit(account *service.Account, extra, current map[string]any, identityUnchanged bool) {
+	if !account.IsOpenAICompatible() {
+		return
+	}
+	const key = "model_rate_limits"
+	submitted, _ := extra[key].(map[string]any)
+	stored, _ := current[key].(map[string]any)
+	if len(submitted) == 0 && len(stored) == 0 {
+		return
+	}
+	isRejection := func(raw any) bool {
+		entry, _ := raw.(map[string]any)
+		return entry["reason"] == string(service.OpenAIModelUnavailableReason)
+	}
+	merged := copyJSONMap(normalizeJSONMap(submitted))
+	for model, entry := range submitted {
+		if isRejection(entry) {
+			delete(merged, model)
+			if latest, ok := stored[model]; ok && !isRejection(latest) {
+				merged[model] = latest
+			}
+		}
+	}
+	if identityUnchanged && reflect.DeepEqual(service.OpenAIModelUnavailableRoute(account),
+		service.OpenAIModelUnavailableRoute(&service.Account{Extra: current})) {
+		for model, entry := range stored {
+			if isRejection(entry) {
+				merged[model] = entry
+			}
+		}
+	}
+	if len(merged) > 0 {
+		extra[key] = merged
+	} else if len(submitted) > 0 {
+		delete(extra, key)
+	}
 }
 
 func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
