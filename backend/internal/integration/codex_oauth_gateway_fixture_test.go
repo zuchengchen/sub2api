@@ -33,6 +33,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const codexIntegrationMissingReasoningID = "rs_resp_chatcmpl-integration"
+
 type codexIntegrationRequest struct {
 	accountID int64
 	header    http.Header
@@ -232,6 +234,10 @@ func (u *codexIntegrationUpstream) requestsWithPrefix(prefix string) []codexInte
 func (u *codexIntegrationUpstream) capture(r *http.Request, body []byte, ws bool) (codexIntegrationRequest, bool) {
 	marker := gjson.GetBytes(body, "input.0.content.0.text").String()
 	for _, item := range gjson.GetBytes(body, "input").Array() {
+		// A reference-only request has no user message to carry a marker.
+		if item.Get("type").Str == "item_reference" && item.Get("id").Str == codexIntegrationMissingReasoningID {
+			marker = "http-missing-reference"
+		}
 		if item.Get("role").String() == "user" {
 			if label := item.Get("content.0.text").String(); label != "" {
 				marker = label
@@ -289,6 +295,13 @@ func (u *codexIntegrationUpstream) serve(w http.ResponseWriter, r *http.Request)
 	record, ok := u.capture(r, body, false)
 	if !ok {
 		http.Error(w, "unknown synthetic account/body", 400)
+		return
+	}
+	if record.marker == "http-missing-reference" || gjson.GetBytes(body, `input.#(type=="reasoning").id`).Str == codexIntegrationMissingReasoningID {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		message := fmt.Sprintf("Item with id '%s' not found. Items are not persisted when `store` is set to false.", codexIntegrationMissingReasoningID)
+		_, _ = fmt.Fprintf(w, `{"error":{"type":"invalid_request_error","code":"item_not_found","param":"input","message":%q}}`, message)
 		return
 	}
 	if record.marker == "model-denied" {

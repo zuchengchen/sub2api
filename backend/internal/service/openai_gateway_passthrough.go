@@ -382,7 +382,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 
 	agentTaskRecoveryTried := false
 	compactModelFallbackRetried := false
-	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	rejectedFieldRetryState := s.openAIResponsesRetryState(c, account, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
 	var responseErr error
@@ -420,6 +420,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			// a failover so the handler switches to a healthy account.
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 		}
+		rejectedFieldRetryState.checkMissingReasoningOwner(account, resp)
 		if resp.StatusCode >= 400 {
 			// Peek only to identify an invalid task. Restore the body so the existing
 			// passthrough error handling sees the same response after recovery fails.
@@ -427,6 +428,17 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
 			appendOpenAIResponsesValidationDiagnostic(c, account, body, probeBody, resp, diagnosticUpstreamAttempt)
+			if retry, metered, matched := rejectedFieldRetryState.missingReasoningHTTP(ctx, c, account, resp, body, probeBody, true); matched {
+				if retry != nil {
+					body = retry
+					continue
+				}
+				if metered == nil {
+					return nil, openAIMissingReasoningError()
+				}
+				usage, responseErr = metered, openAIMissingReasoningError()
+				break
+			}
 			if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, body, probeBody); retryErr != nil {
 				return nil, fmt.Errorf("normalize passthrough rejected Responses field retry body: %w", retryErr)
 			} else if changed && ctx.Err() == nil && !openAIStreamClientOutputStarted(c, false) && rejectedFieldRetryState.Allow(retryBody) {
@@ -1723,6 +1735,9 @@ func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 	if !ok {
 		return http.StatusBadGateway
 	}
+	if openAIMissingReasoningIDFromError(0, payload, upstreamError) != "" {
+		return http.StatusBadRequest
+	}
 	payload = upstreamError.ErrorBody
 	if upstreamError.Message != "" {
 		message = upstreamError.Message
@@ -2132,6 +2147,10 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 	message string,
 	replayBoundary ...OpsReplayBoundary,
 ) string {
+	if openAIMissingReasoningItemID(payload) != "" && GetOpsCyberPolicy(c) == nil {
+		recordOpenAIMissingReasoning(c, account, passthrough, upstreamRequestID, kind, 0, payload)
+		return openAIMissingReasoningMessage
+	}
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
 		message = "OpenAI upstream response failed"
@@ -2492,7 +2511,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, openAIResponsesJSONFailureSplit(resp.Header, maxLineSize, bufio.ScanLines)))
 	defer putSSEScannerBuf64K(scanBuf)
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
@@ -2561,6 +2580,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
 			replayGuard.Observe(dataBytes, eventType)
+			if eventType == "error" && openAIMissingReasoningItemID(dataBytes) != "" {
+				codexFailureTerminal = true
+			}
 			appendOpenAIStreamedBillingDelta(eventType, dataBytes, &streamedBilling)
 			createdAtTracker.Observe(dataBytes, eventType)
 			if codexFailureTerminal && sawBareError && !sawResponseFailed &&
@@ -2624,6 +2646,21 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				upstreamFailureRecorded := false
+				missingReasoning := !cyberHit && GetOpsCyberPolicy(c) == nil && (openAIMissingReasoningItemID(dataBytes) != "" ||
+					(sawBareError && openAIMissingReasoningItemID(bareErrorPayload) != "" && openAIWSSparseMissingReasoningFailure(eventType, dataBytes)))
+				if missingReasoning {
+					sawFailedEvent = true
+					if eventType == "error" {
+						// Wait for actual metering. A bare error never authorizes replay.
+						continue
+					}
+					if !outputStarted && !clientDisconnected && ctx.Err() == nil && replayGuard.CanRepairMissingReasoning(c) {
+						if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, dataBytes); retryErr != nil {
+							return nil, retryErr
+						}
+					}
+					return resultWithUsage(), finishOpenAIMissingReasoningStream(c, account, true, upstreamRequestID, responseID, originalModel, bareErrorPayload, dataBytes, clientDisconnected)
+				}
 				if !outputStarted && !cyberHit && replayGuard.CanReplay(c) {
 					if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, dataBytes); retryErr != nil {
 						return nil, retryErr
@@ -2811,6 +2848,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			break
 		}
 	}
+	if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
+		return resultWithUsage(), finishOpenAIMissingReasoningStream(c, account, true, upstreamRequestID, responseID, originalModel, bareErrorPayload, nil, clientDisconnected)
+	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
 		if (sawDone || sawTerminalEvent) && !sawFailedEvent {
@@ -2974,10 +3014,13 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		if msg == "" {
 			msg = "Upstream compact response failed"
 		}
-		if replayGuard.CanReplay(c) {
+		missingReasoning := !cyberHit && openAIMissingReasoningItemID(terminalPayload) != ""
+		if replayGuard.CanReplay(c) && (!missingReasoning || replayGuard.CanRepairMissingReasoning(c)) {
 			if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, terminalPayload); retryErr != nil {
 				return nil, retryErr
 			}
+		}
+		if !missingReasoning && replayGuard.CanReplay(c) {
 			if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 				return nil, compactErr
 			}

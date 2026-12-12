@@ -56,6 +56,7 @@ func TestCodexOAuthGatewayIntegration(t *testing.T) {
 			f := newCodexIntegrationGateway(t, store, upstream, mode)
 			t.Run("auth_rejection_has_no_egress_or_charge", f.testRejection)
 			if mode == "http" {
+				t.Run("missing_reasoning_settles_once", f.testHTTPMissingReasoning)
 				t.Run("sse_complete_and_duplicate_terminal", f.testHTTPComplete)
 				t.Run("rejected_refresh_recovers_without_an_admin_test", f.testAutomaticAccessVerification)
 				t.Run("restart_recovers_a_persisted_refresh_error", f.testPersistedAccessVerification)
@@ -387,6 +388,7 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	cfg.APIKeyAuth.LookupConcurrency = 8
 	cfg.Gateway.MaxBodySize, cfg.Gateway.TextMaxBodySize = 1<<20, 1<<20
 	cfg.Gateway.MaxAccountSwitches = 3
+	cfg.Gateway.OpenAIMissingReasoningRecoveryEnabled = mode == "http"
 	cfg.Gateway.Scheduling.DbFallbackEnabled = true
 	cfg.Gateway.Scheduling.DbFallbackTimeoutSeconds = 5
 	cfg.Gateway.Scheduling.OutboxPollIntervalSeconds = 1
@@ -550,7 +552,14 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 }
 
 func codexIntegrationPayload(marker string, ws bool) []byte {
-	body := map[string]any{"model": "gpt-5.2", "instructions": "Reply with OK.", "input": []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": marker}}}}, "store": false, "stream": true, "prompt_cache_key": "same-raw-cache"}
+	input := []any{map[string]any{"role": "user", "content": []any{map[string]any{"type": "input_text", "text": marker}}}}
+	switch marker {
+	case "http-missing-reference":
+		input = []any{map[string]any{"type": "item_reference", "id": codexIntegrationMissingReasoningID}}
+	case "http-missing-inline":
+		input = append([]any{map[string]any{"type": "reasoning", "id": codexIntegrationMissingReasoningID, "summary": []any{}, "encrypted_content": "synthetic-inline-history"}}, input...)
+	}
+	body := map[string]any{"model": "gpt-5.2", "instructions": "Reply with OK.", "input": input, "store": false, "stream": true, "prompt_cache_key": "same-raw-cache"}
 	body["client_metadata"] = map[string]any{"session_id": "same-raw-session", "thread_id": "same-raw-thread", "turn_id": "same-raw-turn"}
 	if ws {
 		body["type"] = "response.create"
@@ -616,6 +625,35 @@ func (f *codexIntegrationGateway) completedHTTP(t *testing.T, key *service.APIKe
 	require.Contains(t, string(body), `"type":"response.completed"`)
 	f.expected[key.ID]++
 	f.waitRows(t, key.ID, f.expected[key.ID])
+}
+
+func (f *codexIntegrationGateway) testHTTPMissingReasoning(t *testing.T) {
+	key := f.keys[0]
+	resp, err := f.post(t.Context(), key.Key, "http-missing-reference", "/v1/responses")
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s", body)
+	require.Equal(t, "continuation_context_missing", gjson.GetBytes(body, "error.code").Str)
+	require.NotContains(t, string(body), codexIntegrationMissingReasoningID)
+	require.Len(t, f.upstream.requestsFor("http-missing-reference"), 1)
+	// Drain the real workers and verify balance, quota, usage and dedup before
+	// the next request, even when running this subtest in isolation.
+	f.testLedgerAndSlots(t)
+
+	f.completedHTTP(t, key, "http-missing-inline", "/v1/responses")
+	attempts := f.upstream.requestsFor("http-missing-inline")
+	require.Len(t, attempts, 2)
+	require.Equal(t, attempts[0].accountID, attempts[1].accountID)
+	require.NotEmpty(t, attempts[0].header.Get("session-id"))
+	require.Equal(t, attempts[0].header.Get("session-id"), attempts[1].header.Get("session-id"))
+	require.Equal(t, gjson.False, gjson.GetBytes(attempts[1].body, "store").Type)
+	const reasoning = `input.#(type=="reasoning")`
+	require.Equal(t, codexIntegrationMissingReasoningID, gjson.GetBytes(attempts[0].body, reasoning+".id").Str)
+	require.False(t, gjson.GetBytes(attempts[1].body, reasoning+".id").Exists())
+	require.Equal(t, "synthetic-inline-history", gjson.GetBytes(attempts[1].body, reasoning+".encrypted_content").Str)
+	f.testLedgerAndSlots(t)
 }
 
 func (f *codexIntegrationGateway) testHTTPComplete(t *testing.T) {

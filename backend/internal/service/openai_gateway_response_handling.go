@@ -174,10 +174,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	scanLines := bufio.ScanLines
 	if stageFirstOutput {
-		scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, openAIFirstOutputDynamicScanLines(&firstOutputScanGuard)))
+		scanLines = openAIFirstOutputDynamicScanLines(&firstOutputScanGuard)
 	}
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, openAIResponsesJSONFailureSplit(resp.Header, maxLineSize, scanLines)))
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
 	streamInterval := s.codexStreamIdleTimeout(account)
@@ -454,7 +455,16 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		clientOutputStarted = true
 		lastDownstreamWriteAt = time.Now()
 	}
+	finishMissingReasoning := func(terminal []byte) error {
+		if clientOutputStarted || semanticOutputPendingFlush {
+			flushPending("Client disconnected while flushing partial output")
+		}
+		return finishOpenAIMissingReasoningStream(c, account, false, upstreamRequestID, responseID, originalModel, bareErrorPayload, terminal, clientDisconnected)
+	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
+			return resultWithUsage(), finishMissingReasoning(nil)
+		}
 		if stageFirstOutput && eventInProgress {
 			// EOF dispatches the final SSE event even without a trailing blank line.
 			completeGuardedEvent(true)
@@ -501,6 +511,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	handleScanErr := func(scanErr error) (*openaiStreamingResult, error, bool) {
 		if scanErr == nil {
 			return nil, nil, false
+		}
+		if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
+			return resultWithUsage(), finishMissingReasoning(nil), true
 		}
 		if errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE token exceeded guarded first-output limit: account=%d limit=%d error=%v", account.ID, openAIFirstOutputStageMaxBytes+openAIFirstOutputScannerFramingAllowance, scanErr)
@@ -612,7 +625,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				writeKeepaliveDirect(line + "\n")
 				return
 			}
-			if (eventType == "error" || eventType == "response.failed") && openAIImageGenerationUserError(dataBytes) != nil {
+			if (eventType == "error" || eventType == "response.failed") && (openAIImageGenerationUserError(dataBytes) != nil || openAIMissingReasoningItemID(dataBytes) != "") {
 				// API-key image tools need the same terminal failure contract as
 				// OAuth: a bare error must not become a generic handler fallback.
 				codexFailureTerminal = true
@@ -693,6 +706,23 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				}
 				outputStarted := openAIStreamClientOutputStarted(c, clientOutputStarted)
 				upstreamFailureRecorded := false
+				missingReasoning := !cyberHit && GetOpsCyberPolicy(c) == nil && (openAIMissingReasoningItemID(dataBytes) != "" ||
+					(sawBareError && openAIMissingReasoningItemID(bareErrorPayload) != "" && openAIWSSparseMissingReasoningFailure(eventType, dataBytes)))
+				if missingReasoning {
+					sawFailedEvent = true
+					if eventType == "error" {
+						// Wait for actual metering. A bare error never authorizes replay.
+						return
+					}
+					if !outputStarted && !clientDisconnected && ctx.Err() == nil && replayGuard.CanRepairMissingReasoning(c) {
+						if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, dataBytes); retryErr != nil {
+							streamEarlyErr = retryErr
+							return
+						}
+					}
+					streamEarlyErr = finishMissingReasoning(dataBytes)
+					return
+				}
 				if !outputStarted && !cyberHit && replayGuard.CanReplay(c) {
 					if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, dataBytes); retryErr != nil {
 						sawFailedEvent = true
@@ -1522,7 +1552,7 @@ func (s *OpenAIGatewayService) parseSSEUsageBytesWithType(data []byte, eventType
 	// Usage is absent from nearly every delta event. Avoid full JSON validation
 	// and four gjson path scans on that hot path while retaining progressive
 	// usage from compatible upstreams on any event type.
-	if !bytes.Contains(data, []byte(`"usage"`)) {
+	if !bytes.Contains(data, []byte(`"usage"`)) && !bytes.Contains(data, []byte(`\u`)) {
 		return
 	}
 	parsedUsage, ok := extractOpenAIUsageFromJSONBytes(data)
@@ -2093,10 +2123,13 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		if msg == "" {
 			msg = "Upstream compact response failed"
 		}
-		if replayGuard.CanReplay(c) {
+		missingReasoning := !cyberHit && openAIMissingReasoningItemID(terminalPayload) != ""
+		if replayGuard.CanReplay(c) && (!missingReasoning || replayGuard.CanRepairMissingReasoning(c)) {
 			if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, terminalPayload); retryErr != nil {
 				return nil, retryErr
 			}
+		}
+		if !missingReasoning && replayGuard.CanReplay(c) {
 			if compactErr := newOpenAICompactFallbackSignal(c, terminalPayload, msg); compactErr != nil {
 				return nil, compactErr
 			}
@@ -2197,6 +2230,12 @@ func extractOpenAISSETerminalEvent(body string) (string, []byte, bool) {
 	forEachOpenAISSEFrame(body, func(eventType string, data []byte) {
 		switch eventType {
 		case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled", "error":
+			// A sparse metering-only failure settles the preceding diagnosis.
+			// parseSSEUsageFromBody has already collected its usage. Keeping the
+			// original bare error here also prevents a synthesized replay.
+			if terminalType == "error" && openAIMissingReasoningItemID(terminalPayload) != "" && openAIWSSparseMissingReasoningFailure(eventType, data) {
+				return
+			}
 			terminalType = eventType
 			terminalPayload = append([]byte(nil), data...)
 		}
@@ -2373,6 +2412,10 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 }
 
 func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.Response, c *gin.Context, message string, payload []byte) error {
+	if GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(payload) != "" {
+		writeOpenAIMissingReasoningError(c)
+		return openAIMissingReasoningError()
+	}
 	if isOpenAIModelUnavailableTerminalEvent(payload) {
 		s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 		return fmt.Errorf("upstream model unavailable")

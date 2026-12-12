@@ -66,6 +66,12 @@ func newOpenAIRejectedFieldStreamRetrySignal(c *gin.Context, payload []byte) err
 	if attempt == nil || attempt.state == nil || openAIStreamFailureStatus(payload, extractOpenAISSEErrorMessage(payload)) != http.StatusBadRequest {
 		return nil
 	}
+	if id := openAIMissingReasoningItemID(payload); id != "" {
+		if next := attempt.state.repairMissingReasoning(c, attempt.body, payload, id); next != nil {
+			return &openAIRejectedFieldStreamRetrySignal{body: next, reason: "missing inline reasoning item ID"}
+		}
+		return nil
+	}
 	body, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, attempt.body, payload)
 	if err != nil {
 		return err
