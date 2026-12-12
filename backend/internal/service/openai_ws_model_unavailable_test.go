@@ -137,7 +137,8 @@ func TestOpenAIWSModelUnavailableHTTPBridge(t *testing.T) {
 			}}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}, accountRepo: repo, httpUpstream: upstream}
 			c, _ := newOpenAIUpstreamErrorTestContext(t)
-			payload := []byte(`{"type":"response.create","model":"gpt-6-astra","instructions":"test","input":"hi"}`)
+			// The bridge receives the already routed payload and the original ID separately.
+			payload := []byte(`{"type":"response.create","model":"gpt-6.3-astra","instructions":"test","input":"hi"}`)
 			var frames []string
 			_, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-6-astra", "", "", "", "", 1, func(b []byte) error {
 				frames = append(frames, string(b))
@@ -147,7 +148,7 @@ func TestOpenAIWSModelUnavailableHTTPBridge(t *testing.T) {
 			if tc.cooldown {
 				require.Error(t, err)
 				require.Contains(t, wire, OpenAIModelUnavailableClientMessage)
-				repo.requireModelCooldown(t, "gpt-6-astra")
+				repo.requireModelCooldown(t, "gpt-6.3-astra")
 			} else {
 				require.NoError(t, err)
 				require.NotContains(t, wire, OpenAIModelUnavailableClientMessage)

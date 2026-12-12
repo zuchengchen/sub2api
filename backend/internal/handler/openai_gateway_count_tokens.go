@@ -87,16 +87,14 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 	if !requireUserModelAccess(c, apiKey, h.errorResponse, channelMapping.MappedModel) {
 		return
 	}
-	routingModel := reqModel
-	forwardBody := body
-	if channelMapping.Mapped {
-		routingModel = channelMapping.MappedModel
-		forwardBody = h.gatewayService.ReplaceModelInBody(body, routingModel)
-	}
+	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	routingModel := openAIChannelForwardModel(channelMapping, reqModel)
+	rewrite, bodyModel := channelMapping.OpenAITextBodyMapping(requestPlatform, reqModel)
+	forwardBody := openAIModelMappedBody(body, rewrite, bodyModel, h.gatewayService.ReplaceModelInBody)
 
 	// Token counting is not billed, so it must not be excluded by the profit gate.
-	c.Request = c.Request.WithContext(service.WithOpenAIProfitControlSuppressed(c.Request.Context()))
-	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	ctx := channelMapping.WithAstraSchedulingModel(c.Request.Context(), requestPlatform, reqModel)
+	c.Request = c.Request.WithContext(service.WithOpenAIProfitControlSuppressed(ctx))
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	requestStart := time.Now()
 	account, err := h.gatewayService.SelectAccountForTokenCount(
@@ -269,7 +267,9 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	requestStart := time.Now()
 	// count_tokens 不计费：显式豁免利润门，避免高倍率账号池被门排除后连
 	// token 计数都返回 no available accounts。
-	c.Request = c.Request.WithContext(service.WithOpenAIProfitControlSuppressed(c.Request.Context()))
+	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
+	ctx := channelMapping.WithAstraSchedulingModel(c.Request.Context(), requestPlatform, reqModel)
+	c.Request = c.Request.WithContext(service.WithOpenAIProfitControlSuppressed(ctx))
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
 	currentRoutingModel := service.NormalizeOpenAICompatRequestedModel(openAIChannelForwardModel(channelMapping, routingModel))
 	if preferredMappedModel != "" {
@@ -281,11 +281,10 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		sessionHash,
 		currentRoutingModel,
 		service.OpenAIEndpointCapabilityChatCompletions,
-		openAICompatibleRequestPlatform(c.Request.Context(), apiKey),
+		requestPlatform,
 	)
 	service.SetOpsLatencyMs(c, service.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 	if err != nil {
-		requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 		reqLog.Warn("openai_count_tokens.account_select_failed", zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)))
 		cls := classifyOpenAICompatibleNoAccountErrorFromGin(c, h.gatewayService, apiKey, currentRoutingModel, reqModel)
 		if !cls.ModelNotFound {
@@ -311,7 +310,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	}
 
 	setOpsSelectedAccount(c, account.ID, account.Platform)
-	forwardBody := mappedBodyForMessages(channelMapping.Mapped, channelMapping.MappedModel)
+	forwardBody := mappedBodyForMessages(channelMapping.OpenAITextBodyMapping(requestPlatform, reqModel))
 	defaultMappedModel := preferredMappedModel
 
 	if err := h.gatewayService.ForwardCountTokensAsAnthropic(c.Request.Context(), c, account, forwardBody, defaultMappedModel); err != nil {

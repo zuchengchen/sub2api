@@ -74,11 +74,24 @@ func (m ChannelMappingResult) OpenAITextBodyMapping(platform, requested string) 
 	return model != requested, model
 }
 
+// WithAstraSchedulingModel keeps the original redirect available when the
+// scheduler checks per-account model cooldowns and channel restrictions.
+// A direct request for 6.3 still follows the account's configured mapping.
+func (m ChannelMappingResult) WithAstraSchedulingModel(ctx context.Context, platform, requested string) context.Context {
+	if platform == PlatformOpenAI && m.MappedModel == openAIAstraRouteTarget {
+		if source := openAITextBodyModel(requested, m.astraSource, m.MappedModel); source != m.MappedModel {
+			return WithOpenAIForwardModel(ctx, source, false)
+		}
+	}
+	return ctx
+}
+
 // RequestBodyModel returns the model to pass to the selected HTTP handler.
 func (d CompositeRouteDecision) RequestBodyModel() string {
 	if d.TargetPlatform == PlatformOpenAI && d.Route != nil {
 		switch d.Endpoint {
-		case CompositeRouteEndpointResponses, CompositeRouteEndpointChatCompletions, CompositeRouteEndpointMessages:
+		case CompositeRouteEndpointResponses, CompositeRouteEndpointChatCompletions, CompositeRouteEndpointMessages,
+			CompositeRouteEndpointCountTokens, CompositeRouteEndpointEmbeddings:
 			return openAITextBodyModel(d.PublicModel, d.Route.UpstreamModel, d.UpstreamModel)
 		}
 	}

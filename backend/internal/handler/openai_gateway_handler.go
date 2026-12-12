@@ -600,7 +600,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	forwardModel := openAIChannelForwardModel(channelMapping, reqModel)
 	c.Request = c.Request.WithContext(service.WithOpenAIForwardModel(
 		c.Request.Context(),
-		forwardModel,
+		bodyModel,
 		legacyCompact,
 	))
 
@@ -1460,7 +1460,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	// 分组利润控制：Messages 文本入口同样请求级装门并固定 pricingAt。
 	msgPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
-	c.Request = c.Request.WithContext(msgPricingCtx)
+	c.Request = c.Request.WithContext(channelMappingMsg.WithAstraSchedulingModel(msgPricingCtx, requestPlatform, reqModel))
 
 	for {
 		if failoverClientGone(c) {
@@ -2883,7 +2883,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 		if decision.Matched {
 			c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
-			wsRouteModel = decision.UpstreamModel
+			wsRouteModel = decision.RequestBodyModel()
 		}
 	}
 	ctx = c.Request.Context()
@@ -3160,7 +3160,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 继续按建连时刻的谷价计费。生图意图只影响能力路由与图片计费，不关门。
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
-	ctx = wsPricingCtx
+	ctx = channelMappingWS.WithAstraSchedulingModel(wsPricingCtx, requestPlatform, wsRouteModel)
 
 	for {
 		if ctx.Err() != nil {
@@ -3456,7 +3456,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return "", newOpenAIWSUnsupportedModelSwitchError(mapping.MappedModel)
 				}
 				turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: turn, mapping: mapping})
-				return mapping.MappedModel, nil
+				_, bodyModel := mapping.OpenAITextBodyMapping(requestPlatform, routeModel)
+				return bodyModel, nil
 			},
 			BeforeTurn: func(turn int) error {
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
