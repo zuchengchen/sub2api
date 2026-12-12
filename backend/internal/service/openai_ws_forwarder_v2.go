@@ -640,8 +640,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		var rejection *openAIWSPrewarmTerminalError
 		if errors.As(err, &rejection) {
 			safePayload := s.redactAgentIdentitySensitiveBody(ctx, account, rejection.payload)
+			missingReasoning := openAIMissingReasoningItemID(rejection.payload) != "" && GetOpsCyberPolicy(c) == nil
 			message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(safePayload))
-			if ctx.Err() == nil {
+			if missingReasoning {
+				// A generate=false rejection cannot authorize a model execution.
+				if ctx.Err() == nil && (c.Request == nil || c.Request.Context().Err() == nil) {
+					recordOpenAIMissingReasoning(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", 0, rejection.payload)
+					writeOpenAIMissingReasoningError(c)
+				}
+			} else if ctx.Err() == nil {
 				message = s.recordOpenAIStreamUpstreamError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", safePayload, message)
 				status := openAIStreamFailureStatus(safePayload, message)
 				if openAIWSModelUnavailableFrame(gjson.GetBytes(safePayload, "type").String(), safePayload) {
@@ -690,6 +697,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			}
 			if rejection.cause != nil {
 				return partial, rejection.cause
+			}
+			if missingReasoning {
+				return partial, openAIMissingReasoningError()
 			}
 			return partial, fmt.Errorf("upstream response failed: %s", message)
 		}
@@ -832,6 +842,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	clientDisconnected := false
 	clientDisconnectDrainStartedAt := time.Time{}
 	readTimeout := s.openAIWSReadTimeout()
+	var pendingParameterError []byte
+	var missingReasoningDeadline time.Time
+	var missingReasoningConflict bool
 	upstreamReadCtx := ctx
 	upstreamReadDetached := false
 	clientRequestCanceled := func() bool {
@@ -847,11 +860,15 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			upstreamReadCtx = context.WithoutCancel(ctx)
 			upstreamReadDetached = true
 		}
-		if raw := interruptState.automaticRequest(); len(raw) > 0 {
-			interruptReader.deadline = time.Time{}
-			if err := lease.WriteJSONWithContextTimeout(context.WithoutCancel(ctx), json.RawMessage(raw), s.openAIWSWriteTimeout()); err != nil {
-				interruptState.failure = err
-				lease.MarkBroken()
+		// A pending rejection is already settling. A new interrupt write can
+		// outlive the entire settlement budget and cannot undo that rejection.
+		if missingReasoningDeadline.IsZero() {
+			if raw := interruptState.automaticRequest(); len(raw) > 0 {
+				interruptReader.deadline = time.Time{}
+				if err := lease.WriteJSONWithContextTimeout(context.WithoutCancel(ctx), json.RawMessage(raw), s.openAIWSWriteTimeout()); err != nil {
+					interruptState.failure = err
+					lease.MarkBroken()
+				}
 			}
 		}
 		logOpenAIWSModeInfo(
@@ -901,7 +918,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	upstreamProgress := func() bool {
 		return replayGuard.progressed || upstreamOutputStarted || openAIUsageHasTokens(usage) || imageCounter.Count() > 0
 	}
-	replayUnsafe := func() bool { return wroteDownstream || upstreamProgress() }
+	replayUnsafe := func() bool { return wroteDownstream || upstreamProgress() || missingReasoningConflict }
 	partialResultWithUsage := func() *OpenAIForwardResult {
 		// Cyber-policy failures already settle their observed usage through
 		// OpsCyberPolicy in the handler; returning it again would bill twice.
@@ -1041,11 +1058,47 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return partialResultWithUsage(), fmt.Errorf("openai ws incomplete response after upstream progress: %w", cause)
 	}
 
+	finishMissingReasoning := func(original []byte) (*OpenAIForwardResult, error) {
+		lease.MarkBroken()
+		if deltaApplied && stateStore != nil && sessionHash != "" {
+			stateStore.DeleteSessionDeltaChain(groupID, sessionHash)
+		}
+		upstreamTerminalEvent = "response.failed"
+		failure := openAIMissingReasoningError()
+		if ctx.Err() != nil {
+			failure = ctx.Err()
+		} else if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			failure = c.Request.Context().Err()
+		} else if !clientDisconnected && c != nil && c.Writer != nil {
+			diagnosis := original
+			if !missingReasoningDeadline.IsZero() {
+				diagnosis = openAIWSMissingReasoningDiagnosis(pendingParameterError, original)
+			}
+			recordOpenAIMissingReasoning(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", 0, diagnosis)
+			if reqStream && (wroteDownstream || c.Writer.Written()) {
+				terminal := openAIMissingReasoningFailedEvent(responseID, originalModel, original)
+				if !missingReasoningDeadline.IsZero() {
+					terminal = openAIRetainMissingReasoningUsage(pendingParameterError, terminal)
+				}
+				MarkResponseCommitted(c)
+				emitStreamMessage(terminal, true)
+				if !clientDisconnected {
+					markOpenAIWSClientVisibleFailure(c, "response.failed", terminal)
+				}
+			} else {
+				writeOpenAIMissingReasoningError(c)
+			}
+		}
+		if openAIUsageHasTokens(usage) || imageCounter.Count() > 0 {
+			return partialResultWithUsage(), failure
+		}
+		return nil, failure
+	}
+
 	// Keep per-read timeouts unchanged for connected clients. Once a client
 	// disconnects, use the same timeout as a bounded total drain budget.
 	var pendingJSONDocuments [][]byte
 
-	var pendingParameterError []byte
 readLoop:
 	for {
 		markClientRequestCanceled()
@@ -1057,6 +1110,12 @@ readLoop:
 			pendingJSONDocuments = pendingJSONDocuments[1:]
 		} else {
 			currentReadTimeout := readTimeout
+			if !missingReasoningDeadline.IsZero() {
+				currentReadTimeout = min(currentReadTimeout, time.Until(missingReasoningDeadline))
+				if currentReadTimeout <= 0 {
+					return finishMissingReasoning(pendingParameterError)
+				}
+			}
 			if clientDisconnected && !clientDisconnectDrainStartedAt.IsZero() {
 				remaining := readTimeout - time.Since(clientDisconnectDrainStartedAt)
 				if remaining <= 0 {
@@ -1084,6 +1143,16 @@ readLoop:
 		}
 		markClientRequestCanceled()
 		synthesizedParameterFailure := false
+		if readErr != nil && !missingReasoningDeadline.IsZero() {
+			// A client cancellation interrupts the wait, not the outstanding
+			// upstream read. Drain that read on the detached context within the
+			// original window, even if only the terminal will identify the turn.
+			if !readUsedDetachedContext && clientDisconnected && errors.Is(readErr, context.Canceled) &&
+				clientRequestCanceled() && time.Now().Before(missingReasoningDeadline) {
+				continue
+			}
+			return finishMissingReasoning(pendingParameterError)
+		}
 		if readErr != nil && len(pendingParameterError) > 0 && ctx.Err() == nil && !clientDisconnected {
 			// A standalone parameter error must surface without turning the
 			// following EOF into a new model execution. Only a real failed
@@ -1095,6 +1164,9 @@ readLoop:
 			lease.MarkBroken()
 		}
 		if readErr == nil && !json.Valid(message) {
+			if !missingReasoningDeadline.IsZero() {
+				return finishMissingReasoning(pendingParameterError)
+			}
 			eventType, _, _ := parseOpenAIWSEventEnvelope(message)
 			if eventType == "" {
 				eventType = "unknown"
@@ -1197,7 +1269,7 @@ readLoop:
 			}
 			continue
 		}
-		if clientDisconnected && !interruptState.requested && interruptState.responseID != "" {
+		if clientDisconnected && missingReasoningDeadline.IsZero() && !interruptState.requested && interruptState.responseID != "" {
 			if raw := interruptState.automaticRequest(); len(raw) > 0 {
 				interruptReader.deadline = time.Time{}
 				if err := lease.WriteJSONWithContextTimeout(context.WithoutCancel(ctx), json.RawMessage(raw), s.openAIWSWriteTimeout()); err != nil {
@@ -1206,7 +1278,7 @@ readLoop:
 				}
 			}
 		}
-		if eventType == "" {
+		if eventType == "" || (eventType == "ping" && !missingReasoningDeadline.IsZero()) {
 			continue
 		}
 		if deltaApplied && eventType == "response.completed" {
@@ -1306,6 +1378,34 @@ readLoop:
 
 		if eventType == "error" || eventType == "response.failed" {
 			markOpenAICyberPolicyEvent(c, message, http.StatusOK, usage)
+			policyFree := GetOpsCyberPolicy(c) == nil
+			rejectedID := openAIMissingReasoningItemID(message)
+			missingReasoning := policyFree && rejectedID != ""
+			if len(pendingParameterError) > 0 && (missingReasoning || !missingReasoningDeadline.IsZero()) &&
+				rejectedID != openAIMissingReasoningItemID(pendingParameterError) {
+				// Conflicting diagnoses cannot authorize any hidden replay.
+				missingReasoningConflict = true
+			}
+			if eventType == "error" && policyFree && (missingReasoning || !missingReasoningDeadline.IsZero()) {
+				// A bare rejection can precede a metered terminal. Subsequent frames
+				// cannot renew this window or authorize replay on EOF/timeout.
+				if missingReasoningDeadline.IsZero() {
+					missingReasoningDeadline = time.Now().Add(min(readTimeout, openAIWSErrorSettlementTimeout))
+					pendingParameterError = append(pendingParameterError[:0], message...)
+				} else {
+					pendingParameterError = openAIRetainMissingReasoningUsage(message, pendingParameterError)
+				}
+				continue
+			}
+			if policyFree && !missingReasoningDeadline.IsZero() && openAIWSSparseMissingReasoningFailure(eventType, message) {
+				return finishMissingReasoning(message)
+			}
+			// A failed document followed by more data in the same message
+			// is ambiguous. It cannot authorize another model execution.
+			if missingReasoning && (len(pendingJSONDocuments) != 0 || !replayGuard.CanRepairMissingReasoning(c) || c == nil || c.Writer == nil || c.Writer.Written() ||
+				(!missingReasoningDeadline.IsZero() && !time.Now().Before(missingReasoningDeadline))) {
+				return finishMissingReasoning(message)
+			}
 			if eventType == "response.failed" && !synthesizedParameterFailure && !deltaApplied && !replayUnsafe() && !clientDisconnected && ctx.Err() == nil && replayGuard.CanReplay(c) {
 				// Rejection indices refer to the exact WS frame: OAuth may have
 				// inserted an instructions item, shifting the HTTP body's input.
@@ -1326,6 +1426,9 @@ readLoop:
 						return nil, retryErr
 					}
 				}
+			}
+			if missingReasoning {
+				return finishMissingReasoning(message)
 			}
 			if imageErr := openAIImageGenerationUserError(message); imageErr != nil {
 				// Preview/format and other image user errors cannot be repaired by
@@ -1369,6 +1472,7 @@ readLoop:
 		}
 		if isTerminalEvent {
 			pendingParameterError = nil
+			missingReasoningDeadline = time.Time{}
 			if openAIWSModelUnavailableFrame(eventType, message) {
 				s.cooldownOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt, mappedModel)
 			}
@@ -1402,7 +1506,7 @@ readLoop:
 		}
 		// A synthesized failure only settles client error delivery; it cannot
 		// prove that the upstream rejected this delta before doing any work.
-		if deltaApplied && !synthesizedParameterFailure && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected && ctx.Err() == nil &&
+		if deltaApplied && !synthesizedParameterFailure && !missingReasoningConflict && !wroteDownstream && !upstreamOutputStarted && !clientDisconnected && ctx.Err() == nil &&
 			!replayGuard.progressed && !openAIUsageHasTokens(usage) && imageCounter.Count() == 0 && (eventType == "error" || eventType == "response.failed") {
 			path := "error"
 			if eventType == "response.failed" {

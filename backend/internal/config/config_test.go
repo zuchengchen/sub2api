@@ -506,6 +506,17 @@ func TestLoadDefaultSchedulingConfig(t *testing.T) {
 	}
 }
 
+func TestOpenAIMissingReasoningRecoveryConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.True(t, cfg.Gateway.OpenAIMissingReasoningRecoveryEnabled)
+	t.Setenv("GATEWAY_OPENAI_MISSING_REASONING_RECOVERY_ENABLED", "false")
+	cfg, err = Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Gateway.OpenAIMissingReasoningRecoveryEnabled)
+}
+
 func TestLoadDefaultOpenAIFirstOutputTimeoutsDisabled(t *testing.T) {
 	resetViperWithJWTSecret(t)
 

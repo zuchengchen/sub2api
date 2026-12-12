@@ -981,6 +981,8 @@ type GatewayConfig struct {
 	GrokStreamDataIntervalTimeout int `mapstructure:"grok_stream_data_interval_timeout"`
 	// OpenAIFirstOutputTimeoutSeconds: native HTTP Responses 首个语义输出超时（秒），0表示禁用。
 	OpenAIFirstOutputTimeoutSeconds int `mapstructure:"openai_first_output_timeout_seconds"`
+	// Only retry a rejected, self-contained OAuth reasoning item on its original credential.
+	OpenAIMissingReasoningRecoveryEnabled bool `mapstructure:"openai_missing_reasoning_recovery_enabled"`
 	// StreamFirstTokenTimeout: HTTP 语义首字超时（秒）。0 表示关闭。WebSocket 不使用该值。
 	StreamFirstTokenTimeout int `mapstructure:"stream_first_token_timeout"`
 	// OpenAINearLimitMaxConcurrency caps effective concurrency/load-factor for 95% near-limit OpenAI accounts.
@@ -2549,6 +2551,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.grok_stream_data_interval_timeout", 0)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
+	viper.SetDefault("gateway.openai_missing_reasoning_recovery_enabled", true)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.stream_first_token_timeout", 60)
 	viper.SetDefault("gateway.openai_near_limit_max_concurrency", 20)

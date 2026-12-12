@@ -875,6 +875,20 @@ retryHTTPBridge:
 			respBody = respBody[:openAIWSHTTPBridgeErrorBodyLimitBytes]
 		}
 		_ = resp.Body.Close()
+		if completeBody && account.Platform == PlatformOpenAI && openAIMissingReasoningHTTPItemID(resp.StatusCode, respBody) != "" {
+			var partial *OpenAIForwardResult
+			if usage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok && openAIUsageHasTokens(&usage) {
+				partial = openAIMeteredErrorPartialResult(c, resp, respBody, originalModel, &usage)
+				stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, originalModel, actualModel, true, turnStart)
+				partial.OpenAIWSMode = true
+			}
+			if canceled := openAINativeWSCanceled(ctx); canceled != nil {
+				return partial, canceled
+			}
+			recordOpenAIMissingReasoning(c, account, true, resp.Header.Get("x-request-id"), "http_error", resp.StatusCode, respBody)
+			missing := openAINativeWSMissingContext{raw: respBody}
+			return partial, missing.finish(c, "", originalModel, false, false, writeClientMessage)
+		}
 		appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, httpAttempt)
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
 		if resp.StatusCode == http.StatusBadRequest &&
@@ -1054,6 +1068,19 @@ retryHTTPBridge:
 	defer putSSEScannerBuf64K(scanBuf)
 
 	pendingSSEEventType := ""
+	var missingContext openAINativeWSMissingContext
+	var missingTimer *time.Timer
+	canReplayTurn := func() bool {
+		return !missingContext.seen && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c)
+	}
+	finishMissingContext := func() (*OpenAIForwardResult, error) {
+		if canceled := openAINativeWSCanceled(ctx); canceled != nil {
+			return resultWithUsage(), canceled
+		}
+		recordOpenAIMissingReasoning(c, account, true, resp.Header.Get("x-request-id"), "stream_error", 0, missingContext.diagnosis)
+		upstreamTerminalEvent = "response.failed"
+		return resultWithUsage(), missingContext.finish(c, responseID, originalModel, wroteDownstream, clientDisconnected, writeClientMessage)
+	}
 	handleFailureAccountSideEffects := func(payload []byte) bool {
 		if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(http.StatusTooManyRequests, payload) {
 			_, handled := s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payload, extractOpenAISSEErrorMessage(payload), resp, resp.Header, mappedModel)
@@ -1148,6 +1175,25 @@ retryHTTPBridge:
 		if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 			parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 		}
+		if officialOpenAIResponses && missingContext.observe(eventType, upstreamMessage) {
+			imageCounter.AddSSEData(upstreamMessage)
+			replayGuard.Observe(upstreamMessage, eventType)
+			if eventType == "response.failed" {
+				return finishMissingContext()
+			}
+			if missingTimer == nil {
+				// Bound the wait for an authoritative terminal even if the SSE
+				// producer keeps the HTTP connection open after the error.
+				stream := resp.Body
+				missingTimer = time.AfterFunc(time.Until(missingContext.deadline), func() { _ = stream.Close() })
+				defer missingTimer.Stop()
+			}
+			continue
+		}
+		if missingTimer != nil && missingContext.raw == nil {
+			missingTimer.Stop()
+			missingTimer = nil
+		}
 		if eventType == "error" || eventType == "response.failed" {
 			// Official bare errors are held until the authoritative terminal or EOF.
 			if (eventType == "response.failed" || !officialOpenAIResponses) && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
@@ -1215,12 +1261,12 @@ retryHTTPBridge:
 			}
 			// A disconnected client needs this attempt drained for usage, not replayed,
 			// even when only non-semantic heartbeats were delivered.
-			if eventType == "response.failed" && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) && statusCode == http.StatusBadRequest {
+			if eventType == "response.failed" && canReplayTurn() && statusCode == http.StatusBadRequest {
 				retryBody, _, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode, body, upstreamMessage)
 				if retryErr != nil {
 					return nil, retryErr
 				}
-				if changed && ctx.Err() == nil && replayGuard.CanReplay(c) && rejectedFieldRetryState.Allow(retryBody) {
+				if changed && canReplayTurn() && rejectedFieldRetryState.Allow(retryBody) {
 					stopCancelBody()
 					_ = resp.Body.Close()
 					body = retryBody
@@ -1228,7 +1274,7 @@ retryHTTPBridge:
 					goto retryHTTPBridge
 				}
 			}
-			if (!officialOpenAIResponses || eventType != "error") && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
+			if (!officialOpenAIResponses || eventType != "error") && canReplayTurn() && shouldFailover && (turn == 1 || statusCode == http.StatusTooManyRequests) {
 				if account.Platform == PlatformGrok {
 					failure := newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 					if IsOpenAIModelUnavailableFailover(failure) {
@@ -1281,6 +1327,9 @@ retryHTTPBridge:
 				isOpenAIWSTerminalEvent(eventType)
 			if stageBeforeSemanticOutput && !commitStagedMessages && !isKeepalive {
 				if pendingClientMessageBytes+int64(len(clientMessage)) > openAIFirstOutputStageMaxBytes {
+					if missingContext.raw != nil {
+						return finishMissingContext()
+					}
 					return nil, s.newOpenAIStreamFailoverError(
 						c,
 						account,
@@ -1374,12 +1423,15 @@ retryHTTPBridge:
 			return resultWithUsage(), nil
 		}
 	}
+	if missingContext.raw != nil {
+		return finishMissingContext()
+	}
 	if bareErrorPending {
 		// Wait for the paired authoritative terminal before considering replay.
 		// A clean EOF still permits the existing transient failover, provided
 		// every consumed frame remained free of execution and metered usage.
 		bareStatus := openAIStreamFailureStatus(bareErrorPayload, bareErrorMessage)
-		if scanner.Err() == nil && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) &&
+		if scanner.Err() == nil && canReplayTurn() &&
 			openAIStreamErrorEventShouldFailover(bareErrorPayload, bareErrorMessage) && (turn == 1 || bareStatus == http.StatusTooManyRequests) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), bareErrorPayload, bareErrorMessage, mappedModel, resp)
 		}
@@ -1397,7 +1449,7 @@ retryHTTPBridge:
 	}
 	if err := scanner.Err(); err != nil {
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
-		if turn == 1 && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) {
+		if turn == 1 && canReplayTurn() {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, streamErr, true)
 		}
 		return resultWithUsage(), streamErr
@@ -1406,7 +1458,7 @@ retryHTTPBridge:
 	if sawDone {
 		terminalErr = errors.New("upstream http bridge stream sent [DONE] before terminal event")
 	}
-	if turn == 1 && !clientDisconnected && !wroteDownstream && ctx.Err() == nil && replayGuard.CanReplay(c) {
+	if turn == 1 && canReplayTurn() {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, terminalErr, true)
 	}
 	return resultWithUsage(), terminalErr
