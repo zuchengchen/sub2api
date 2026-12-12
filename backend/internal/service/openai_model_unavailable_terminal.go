@@ -85,7 +85,7 @@ func openAIModelErrorProtocol(c *gin.Context) string {
 }
 
 func (s *OpenAIGatewayService) writeOpenAIHTTPModelUnavailableTerminal(c *gin.Context, resp *http.Response, protocol string) {
-	s.disableOpenAIHTTPModelUnavailable(resp)
+	s.cooldownOpenAIHTTPModelUnavailable(resp)
 	writeOpenAIModelUnavailableTerminal(c, resp.StatusCode, protocol)
 }
 

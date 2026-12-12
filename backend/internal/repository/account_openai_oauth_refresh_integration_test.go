@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,10 +157,13 @@ func (s *AccountRepoSuite) TestOpenAICachedInferenceAccountReadsCommittedIdentit
 	s.Require().ErrorIs(err, service.ErrAccountNotFound)
 }
 
-func (s *AccountRepoSuite) TestDisableOpenAIModelUnavailableAccount() {
+func (s *AccountRepoSuite) TestSetOpenAIModelCooldownIfUnchanged() {
+	const model = "gpt-5.4"
+	const reason = string(service.OpenAIModelUnavailableReason)
+	until := time.Now().UTC().Add(15 * time.Minute)
 	for _, tc := range []struct {
 		name, platform, accountType string
-		wantDisabled                bool
+		wantCooldown                bool
 	}{
 		{"OAuth", service.PlatformOpenAI, service.AccountTypeOAuth, true},
 		{"setup token", service.PlatformOpenAI, service.AccountTypeSetupToken, true},
@@ -170,6 +174,8 @@ func (s *AccountRepoSuite) TestDisableOpenAIModelUnavailableAccount() {
 		{"changed model filter", service.PlatformOpenAI, service.AccountTypeOAuth, false},
 		{"changed mapping", service.PlatformDeepseek, service.AccountTypeAPIKey, false},
 		{"changed proxy", service.PlatformOpenAI, service.AccountTypeOAuth, false},
+		{"disabled", service.PlatformOpenAI, service.AccountTypeOAuth, false},
+		{"scheduling stopped", service.PlatformOpenAI, service.AccountTypeOAuth, false},
 		{"other gateway", service.PlatformAnthropic, service.AccountTypeAPIKey, false},
 	} {
 		s.Run(tc.name, func() {
@@ -177,7 +183,7 @@ func (s *AccountRepoSuite) TestDisableOpenAIModelUnavailableAccount() {
 			makeAccount := func(name string) *service.Account {
 				return mustCreateAccount(s.T(), s.client, &service.Account{
 					Name: name, Platform: tc.platform, Type: tc.accountType,
-					Credentials: credentials, Extra: map[string]any{"openai_passthrough": true},
+					Credentials: credentials, Extra: map[string]any{"openai_passthrough": true}, ErrorMessage: "saved diagnosis",
 				})
 			}
 			account, peer := makeAccount("model unavailable"), makeAccount("healthy peer")
@@ -196,45 +202,277 @@ func (s *AccountRepoSuite) TestDisableOpenAIModelUnavailableAccount() {
 			case "changed proxy":
 				proxy := mustCreateProxy(s.T(), s.client, &service.Proxy{Name: "replacement proxy"})
 				update.SetProxyID(proxy.ID)
+			case "disabled":
+				update.SetStatus(service.AccountStatusInactive)
+			case "scheduling stopped":
+				update.SetSchedulable(false)
 			default:
 				update.SetExtra(map[string]any{"openai_passthrough": true, "usage_updated": true})
 			}
 			s.Require().NoError(update.Exec(s.ctx))
+			before, err := s.repo.GetByID(s.ctx, account.ID)
+			s.Require().NoError(err)
 			_, err = s.repo.sql.ExecContext(s.ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
 			s.Require().NoError(err)
 			cache := &schedulerCacheRecorder{}
 			s.repo.schedulerCache = cache
-			applied, err := s.repo.DisableOpenAIModelUnavailableIfUnchanged(s.ctx, attempt)
+			applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, attempt, model, until, reason)
 			s.Require().NoError(err)
-			s.Require().Equal(tc.wantDisabled, applied)
-			applied, err = s.repo.DisableOpenAIModelUnavailableIfUnchanged(s.ctx, attempt)
+			s.Require().Equal(tc.wantCooldown, applied)
+			applied, err = s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, attempt, model, until.Add(time.Hour), "duplicate")
 			s.Require().NoError(err)
 			s.Require().False(applied)
 			stored, err := s.repo.GetByID(s.ctx, account.ID)
 			s.Require().NoError(err)
-			s.Require().Equal(!tc.wantDisabled, stored.Schedulable)
+			s.Require().Equal(before.Status, stored.Status)
+			s.Require().Equal(before.Schedulable, stored.Schedulable)
+			s.Require().Equal(before.ErrorMessage, stored.ErrorMessage)
+			s.Require().Equal(before.Credentials, stored.Credentials)
+			s.Require().Nil(stored.RateLimitResetAt)
+			s.Require().Nil(stored.TempUnschedulableUntil)
 			var events int
 			s.Require().NoError(scanSingleRow(s.ctx, s.repo.sql, "SELECT COUNT(*) FROM scheduler_outbox WHERE account_id = $1 AND event_type = $2",
 				[]any{account.ID, service.SchedulerOutboxEventAccountChanged}, &events))
-			if tc.wantDisabled {
-				s.Require().Equal(service.AccountStatusInactive, stored.Status)
+			if tc.wantCooldown {
+				s.Require().True(stored.IsSchedulableForModel("gpt-5.3"))
+				s.Require().False(stored.IsSchedulableForModel(model))
+				s.Require().Equal(true, stored.Extra["usage_updated"])
+				s.Require().Equal(true, stored.Extra["openai_passthrough"])
+				limit := stored.Extra["model_rate_limits"].(map[string]any)[model].(map[string]any)
+				s.Require().Equal(reason, limit["reason"])
+				s.Require().Equal(until.Format(time.RFC3339Nano), limit["rate_limit_reset_at"])
+				_, err := time.Parse(time.RFC3339Nano, limit["rate_limited_at"].(string))
+				s.Require().NoError(err)
 				s.Require().Equal(1, events)
 				s.Require().Len(cache.setAccounts, 1)
 				s.Require().Equal(account.ID, cache.setAccounts[0].ID)
-				s.Require().False(cache.setAccounts[0].IsSchedulable())
+				s.Require().Equal(stored.Extra, cache.setAccounts[0].Extra)
 			} else {
-				s.Require().Equal(service.StatusActive, stored.Status)
+				s.Require().Equal(before.Extra, stored.Extra)
 				s.Require().Zero(events)
 				s.Require().Empty(cache.setAccounts)
 			}
 			other, err := s.repo.GetByID(s.ctx, peer.ID)
 			s.Require().NoError(err)
-			s.Require().True(other.IsSchedulable())
+			s.Require().True(other.IsSchedulableForModel(model))
 		})
 	}
 }
 
-func TestDisableOpenAIModelUnavailableConcurrentAndReauthorizedAttempts(t *testing.T) {
+func (s *AccountRepoSuite) TestOpenAIModelCooldownPreservesOtherLimitsAndRearmsExpiredModel() {
+	const reason = string(service.OpenAIModelUnavailableReason)
+	const model = "vendor/model:beta"
+	now := time.Now().UTC()
+	expired := now.Add(-time.Hour).Format(time.RFC3339Nano)
+	longer := now.Add(2 * time.Hour).In(time.FixedZone("offset", 8*60*60)).Format(time.RFC3339Nano)
+	limits := map[string]any{
+		model:               map[string]any{"rate_limit_reset_at": expired, "reason": reason},
+		"old-unknown-model": map[string]any{"rate_limit_reset_at": expired, "reason": reason},
+		"active-model":      map[string]any{"rate_limit_reset_at": longer, "reason": reason},
+		"provider-limited":  map[string]any{"rate_limit_reset_at": longer, "reason": "provider"},
+		"provider-expired":  map[string]any{"rate_limit_reset_at": expired, "reason": "provider"},
+	}
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "model deadline", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Extra: map[string]any{"model_rate_limits": limits, "unrelated": true},
+	})
+	cache := &schedulerCacheRecorder{}
+	s.repo.schedulerCache = cache
+	until := now.Add(30 * time.Minute)
+	for _, key := range []string{"provider-limited", "active-model"} {
+		applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, account, key, until, reason)
+		s.Require().NoError(err)
+		s.Require().False(applied)
+	}
+	s.Require().Empty(cache.setAccounts)
+	applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, account, model, until, reason)
+	s.Require().NoError(err)
+	s.Require().True(applied)
+	s.Require().Len(cache.setAccounts, 1)
+	stored := cache.setAccounts[0]
+	s.Require().Equal(true, stored.Extra["unrelated"])
+	current := stored.Extra["model_rate_limits"].(map[string]any)
+	s.Require().Equal(until.Format(time.RFC3339Nano), current[model].(map[string]any)["rate_limit_reset_at"])
+	s.Require().NotContains(current, "old-unknown-model")
+	for _, key := range []string{"provider-limited", "provider-expired", "active-model"} {
+		s.Require().Equal(limits[key], current[key])
+	}
+}
+
+func (s *AccountRepoSuite) TestOpenAIModelCooldownRejectsInvalidWritesAndTreatsKeysLiterally() {
+	const reason = string(service.OpenAIModelUnavailableReason)
+	until := time.Now().Add(15 * time.Minute)
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "model key", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+	})
+	cache := &schedulerCacheRecorder{}
+	s.repo.schedulerCache = cache
+	for _, key := range []string{"", " ", "gpt\x00invalid", "openai:image_generation", strings.Repeat("x", 257)} {
+		applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, account, key, until, reason)
+		s.Require().NoError(err)
+		s.Require().False(applied)
+	}
+	applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, account, "gpt-5.4", time.Now().Add(-time.Minute), reason)
+	s.Require().NoError(err)
+	s.Require().False(applied)
+	s.Require().Empty(cache.setAccounts)
+
+	const literal = "vendor/foo',{}[test]"
+	s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetExtra(map[string]any{
+		"model_rate_limits": map[string]any{literal: map[string]any{"rate_limit_reset_at": "2026-02-30T00:00:00Z"}},
+	}).Exec(s.ctx))
+	applied, err = s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, account, literal, until, reason)
+	s.Require().NoError(err)
+	s.Require().True(applied)
+	s.Require().Len(cache.setAccounts, 1)
+	limits := cache.setAccounts[0].Extra["model_rate_limits"].(map[string]any)
+	s.Require().Len(limits, 1)
+	s.Require().Equal(reason, limits[literal].(map[string]any)["reason"])
+}
+
+func (s *AccountRepoSuite) TestOpenAIModelCooldownStaleAccountEdit() {
+	const model = "gpt-5.4"
+	const reason = string(service.OpenAIModelUnavailableReason)
+	until := time.Now().UTC().Add(30 * time.Minute)
+	form := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "before rejection", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "original"},
+	})
+	applied, err := s.repo.SetOpenAIModelCooldownIfUnchanged(s.ctx, form, model, until, reason)
+	s.Require().NoError(err)
+	s.Require().True(applied)
+	form.Name = "edited after rejection"
+	s.Require().NoError(s.repo.Update(s.ctx, form))
+	cooling, err := s.repo.GetByID(s.ctx, form.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(form.Name, cooling.Name)
+	s.Require().False(cooling.IsSchedulableForModel(model))
+	original := cooling.Extra["model_rate_limits"].(map[string]any)
+	s.Require().Equal(until.Format(time.RFC3339Nano), original[model].(map[string]any)["rate_limit_reset_at"])
+
+	// An old form cannot extend the deadline or introduce another rejection.
+	edited := map[string]any{"reason": reason, "rate_limit_reset_at": until.Add(time.Hour).Format(time.RFC3339)}
+	cooling.Extra["model_rate_limits"] = map[string]any{model: edited, "gpt-5.5": edited}
+	s.Require().NoError(s.repo.Update(s.ctx, cooling))
+	stored, err := s.repo.GetByID(s.ctx, form.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(original, stored.Extra["model_rate_limits"])
+
+	// Explicit recovery wins against an edit submitted after it.
+	s.Require().NoError(s.repo.ClearModelRateLimits(s.ctx, form.ID))
+	s.Require().NoError(s.repo.Update(s.ctx, stored))
+	cleared, err := s.repo.GetByID(s.ctx, form.ID)
+	s.Require().NoError(err)
+	s.Require().NotContains(cleared.Extra, "model_rate_limits")
+
+	// A later provider limit on the same model also wins against the old form.
+	s.Require().NoError(s.repo.SetModelRateLimit(s.ctx, form.ID, model, until.Add(2*time.Hour), "provider"))
+	provider, err := s.repo.GetByID(s.ctx, form.ID)
+	s.Require().NoError(err)
+	cleared.Extra["model_rate_limits"] = original
+	s.Require().NoError(s.repo.Update(s.ctx, cleared))
+	stored, err = s.repo.GetByID(s.ctx, form.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(provider.Extra["model_rate_limits"], stored.Extra["model_rate_limits"])
+	s.Require().Equal(reason, original[model].(map[string]any)["reason"], "the submitted map may be shared")
+}
+
+func (s *AccountRepoSuite) TestOpenAIModelCooldownAccountEditScope() {
+	const model = "gpt-5.4"
+	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	rejection := map[string]any{"reason": string(service.OpenAIModelUnavailableReason), "rate_limit_reset_at": until}
+	ordinary := map[string]any{"reason": "provider", "rate_limit_reset_at": until}
+	for _, mode := range []string{"credentials", "mapping", "proxy", "passthrough", "legacy passthrough", "filter", "compatible", "unrelated platform"} {
+		s.Run(mode, func() {
+			platform := service.PlatformOpenAI
+			switch mode {
+			case "compatible":
+				platform = service.PlatformDeepseek
+			case "unrelated platform":
+				platform = service.PlatformAnthropic
+			}
+			form := mustCreateAccount(s.T(), s.client, &service.Account{
+				Name: "edited route", Platform: platform, Type: service.AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "original"},
+				Extra: map[string]any{"model_rate_limits": map[string]any{
+					model: rejection, "other": ordinary,
+				}},
+			})
+			switch mode {
+			case "credentials", "unrelated platform":
+				form.Credentials["api_key"] = "replacement"
+			case "mapping":
+				form.Credentials["model_mapping"] = map[string]any{"alias": model}
+			case "proxy":
+				proxy := mustCreateProxy(s.T(), s.client, &service.Proxy{Name: "edited route proxy"})
+				form.ProxyID = &proxy.ID
+			case "passthrough":
+				form.Extra["openai_passthrough"] = true
+			case "legacy passthrough":
+				form.Extra["openai_oauth_passthrough"] = true
+			case "filter":
+				form.Extra["openai_passthrough_model_filter"] = true
+			case "compatible":
+				delete(form.Extra["model_rate_limits"].(map[string]any), model)
+			}
+			s.Require().NoError(s.repo.Update(s.ctx, form))
+			stored, err := s.repo.GetByID(s.ctx, form.ID)
+			s.Require().NoError(err)
+			expected := map[string]any{"other": ordinary}
+			if mode == "compatible" || mode == "unrelated platform" {
+				expected[model] = rejection
+			}
+			s.Require().Equal(expected, stored.Extra["model_rate_limits"])
+		})
+	}
+}
+
+func TestOpenAIModelCooldownRefreshesWarmSchedulerAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	account := mustCreateAccount(t, client, &service.Account{
+		Name: "scheduler model rejection", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Credentials: map[string]any{"plan_type": "pro"},
+	})
+	t.Cleanup(func() {
+		_, err := integrationDB.ExecContext(ctx, "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
+		require.NoError(t, err)
+		_, err = integrationDB.ExecContext(ctx, "DELETE FROM accounts WHERE id = $1", account.ID)
+		require.NoError(t, err)
+	})
+	rdb := testRedis(t)
+	repo := newAccountRepositoryWithSQL(client, integrationDB, NewSchedulerCache(rdb))
+	reader := NewSchedulerCache(rdb)
+	bucket := service.SchedulerBucket{GroupID: 2, Platform: account.Platform, Mode: service.SchedulerModeSingle}
+	token, err := reader.CaptureBucketWriteToken(ctx, bucket)
+	require.NoError(t, err)
+	require.NoError(t, reader.SetSnapshot(ctx, bucket, token, []service.Account{*account}))
+	check := func(available bool) {
+		t.Helper()
+		snapshot, hit, err := reader.GetSnapshot(ctx, bucket)
+		require.NoError(t, err)
+		require.True(t, hit)
+		require.Len(t, snapshot, 1)
+		full, err := reader.GetAccount(ctx, account.ID)
+		require.NoError(t, err)
+		require.NotNil(t, full)
+		for _, cached := range []*service.Account{snapshot[0], full} {
+			require.Equal(t, available, cached.IsSchedulableForModel("gpt-5.4"))
+			require.True(t, cached.IsSchedulableForModel("gpt-5.5"))
+		}
+	}
+	check(true)
+	tx := testEntTx(t)
+	applied, err := repo.SetOpenAIModelCooldownIfUnchanged(dbent.NewTxContext(ctx, tx), account, "gpt-5.4",
+		time.Now().Add(15*time.Minute), string(service.OpenAIModelUnavailableReason))
+	require.NoError(t, err)
+	require.True(t, applied)
+	check(true)
+	require.NoError(t, tx.Commit())
+	check(false)
+}
+
+func TestOpenAIModelCooldownConcurrentAndReauthorizedAttempts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	client := testEntClient(t)
@@ -255,29 +493,33 @@ func TestDisableOpenAIModelUnavailableConcurrentAndReauthorizedAttempts(t *testi
 		applied bool
 		err     error
 	}
-	const requests = 4
+	const reason = string(service.OpenAIModelUnavailableReason)
+	until := time.Now().Add(15 * time.Minute)
+	models := []string{"gpt-5.3-codex", "gpt-5.4", "gpt-5.3-codex", "gpt-5.4"}
 	start := make(chan struct{})
-	results := make(chan outcome, requests)
-	for range requests {
+	results := make(chan outcome, len(models))
+	for _, model := range models {
 		go func() {
 			<-start
-			applied, err := repo.DisableOpenAIModelUnavailableIfUnchanged(ctx, attempt)
+			applied, err := repo.SetOpenAIModelCooldownIfUnchanged(ctx, attempt, model, until, reason)
 			results <- outcome{applied, err}
 		}()
 	}
 	close(start)
 	appliedCount := 0
-	for range requests {
+	for range models {
 		result := <-results
 		require.NoError(t, result.err)
 		if result.applied {
 			appliedCount++
 		}
 	}
-	require.Equal(t, 1, appliedCount)
-	disabled, err := repo.GetByID(ctx, account.ID)
+	require.Equal(t, 2, appliedCount)
+	stored, err := repo.GetByID(ctx, account.ID)
 	require.NoError(t, err)
-	require.False(t, disabled.IsSchedulable())
+	require.False(t, stored.IsSchedulableForModel("gpt-5.3-codex"))
+	require.False(t, stored.IsSchedulableForModel("gpt-5.4"))
+	require.True(t, stored.IsSchedulableForModel("gpt-5.5"))
 	countEvents := func() int {
 		t.Helper()
 		var events int
@@ -285,25 +527,28 @@ func TestDisableOpenAIModelUnavailableConcurrentAndReauthorizedAttempts(t *testi
 			account.ID, service.SchedulerOutboxEventAccountChanged).Scan(&events))
 		return events
 	}
-	require.Equal(t, 1, countEvents())
+	require.Equal(t, 2, countEvents())
 
+	require.NoError(t, client.Account.UpdateOneID(account.ID).SetStatus(service.AccountStatusInactive).SetSchedulable(false).Exec(ctx))
+	disabled, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
 	require.NoError(t, client.Account.UpdateOneID(account.ID).SetStatus(service.StatusActive).SetSchedulable(true).Exec(ctx))
-	applied, err := repo.DisableOpenAIModelUnavailableIfUnchanged(ctx, disabled)
+	applied, err := repo.SetOpenAIModelCooldownIfUnchanged(ctx, disabled, "gpt-5.5", until, reason)
 	require.NoError(t, err)
 	require.False(t, applied, "a stale inactive snapshot must not undo an explicit reactivation")
 	require.NoError(t, client.Account.UpdateOneID(account.ID).SetCredentials(map[string]any{"access_token": "reauthorized"}).Exec(ctx))
-	applied, err = repo.DisableOpenAIModelUnavailableIfUnchanged(ctx, attempt)
+	applied, err = repo.SetOpenAIModelCooldownIfUnchanged(ctx, attempt, "gpt-5.5", until, reason)
 	require.NoError(t, err)
-	require.False(t, applied, "an earlier response must not disable the new credential")
+	require.False(t, applied, "an earlier response must not affect the new credential")
 	reauthorized, err := repo.GetByID(ctx, account.ID)
 	require.NoError(t, err)
-	require.True(t, reauthorized.IsSchedulable())
-	require.Equal(t, 1, countEvents())
-
-	applied, err = repo.DisableOpenAIModelUnavailableIfUnchanged(ctx, reauthorized)
-	require.NoError(t, err)
-	require.True(t, applied, "a new rejection on the current credential disables it")
+	require.True(t, reauthorized.IsSchedulableForModel("gpt-5.5"))
 	require.Equal(t, 2, countEvents())
+
+	applied, err = repo.SetOpenAIModelCooldownIfUnchanged(ctx, reauthorized, "gpt-5.5", until, reason)
+	require.NoError(t, err)
+	require.True(t, applied, "a fresh rejection can cool down the model for the current credential")
+	require.Equal(t, 3, countEvents())
 }
 
 func (s *AccountRepoSuite) TestOpenAIFreePlanObservationCAS() {

@@ -107,7 +107,7 @@ func TestOAuthReliabilityModelUnavailableStreamProgressRemainsTerminal(t *testin
 	}
 }
 
-func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
+func TestOpenAIModelUnavailableNativeWebSocketCoolsOnlyRejectedModel(t *testing.T) {
 	for _, usage := range []string{"", oauthReliabilityModelUsage} {
 		t.Run(fmt.Sprintf("metered=%t", usage != ""), func(t *testing.T) {
 			account := newOpenAIOAuthNamespaceTestAccount()
@@ -120,8 +120,7 @@ func TestOpenAIModelUnavailableNativeWebSocketDisablesAccount(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, 1, dials)
 			require.Len(t, repo.attempts, 1)
-			require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
-			require.False(t, repo.accounts[0].Schedulable)
+			repo.requireModelCooldown(t, "gpt-6-astra")
 			var closeErr *OpenAIWSClientCloseError
 			require.ErrorAs(t, err, &closeErr, "the native client has already received its terminal")
 			require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())
@@ -181,7 +180,7 @@ func TestOpenAIModelUnavailableSessionUpdateRejectsRawModelBeforeForward(t *test
 	require.True(t, account.IsSchedulable())
 }
 
-func TestOpenAIModelUnavailableWebSocketHandshakeDisablesOnlyDialedAccount(t *testing.T) {
+func TestOpenAIModelUnavailableWebSocketHandshakeCoolsOnlyDialedModel(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		status    int
@@ -243,8 +242,7 @@ func TestOpenAIModelUnavailableWebSocketHandshakeDisablesOnlyDialedAccount(t *te
 				require.True(t, repo.accounts[0].IsSchedulable())
 			} else {
 				require.Len(t, repo.attempts, 1)
-				require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
-				require.False(t, repo.accounts[0].Schedulable)
+				repo.requireModelCooldown(t, "gpt-6.2-sol")
 			}
 		})
 	}

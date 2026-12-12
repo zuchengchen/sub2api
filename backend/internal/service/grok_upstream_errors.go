@@ -222,6 +222,10 @@ func grokUpstreamErrorCode(body []byte) string {
 	return ""
 }
 
+func isGrokModelUnavailableError(statusCode int, body []byte) bool {
+	return statusCode >= http.StatusBadRequest && (isOpenAIModelUnavailableError(statusCode, body) || grokErrorHasFixedModelMessage(body))
+}
+
 // shouldFailoverGrokUpstreamError is the body-aware counterpart of the
 // status-only failover helper. Grok content refusals must stay on the current
 // account and be returned to the caller instead of consuming the account pool.
@@ -229,6 +233,11 @@ func grokUpstreamErrorCode(body []byte) string {
 // status alone would not (e.g. 400 with free-usage-exhausted).
 func (s *OpenAIGatewayService) shouldFailoverGrokUpstreamError(statusCode int, responseBody []byte) bool {
 	if isGrokContentPolicyRejection(statusCode, responseBody) {
+		return false
+	}
+	// Model authorization does not establish credential failure. Keep the
+	// existing failover policy for retryable transport and overload statuses.
+	if (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) && isGrokModelUnavailableError(statusCode, responseBody) {
 		return false
 	}
 	// A 422 emitted by xAI's ModelInput decoder is account/runtime compatibility,

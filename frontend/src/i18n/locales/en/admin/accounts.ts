@@ -239,6 +239,8 @@ export default {
         unschedulable: 'Unschedulable',
         rateLimitedUntil: 'Rate limited and removed from scheduling. Auto resumes at {time}',
         rateLimitedAutoResume: 'Auto resumes in {time}',
+        modelUnavailable: 'Unavailable',
+        modelUnavailableUntil: 'The upstream rejected {model}. Routing to this account for that model resumes at {time}. Other models are unaffected.',
         modelRateLimitedUntil: '{model} rate limited until {time}',
         modelCreditOveragesUntil: '{model} using AI Credits until {time}',
         creditsExhausted: 'Credits Exhausted',

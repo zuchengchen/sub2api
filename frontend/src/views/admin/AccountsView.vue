@@ -318,7 +318,7 @@
             <div class="flex items-center gap-1.5">
               <AccountStatusIndicator
                 :account="row"
-                :now="isOpenAIOAuthRow(row) && row.rate_limit_reset_at ? accountListNow : undefined"
+                :now="(isOpenAIOAuthRow(row) && row.rate_limit_reset_at) || row.extra?.model_rate_limits ? accountListNow : undefined"
                 @show-temp-unsched="handleShowTempUnsched"
               />
             </div>
@@ -1471,6 +1471,9 @@ const inAutoRefreshSilentWindow = () => {
   return Date.now() < autoRefreshSilentUntil.value
 }
 
+const modelLimitsChanged = (current: Account, next: Account) =>
+  JSON.stringify(current.extra?.model_rate_limits) !== JSON.stringify(next.extra?.model_rate_limits)
+
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
@@ -1480,6 +1483,7 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
+    modelLimitsChanged(current, next) ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
     buildOpenAIQuotaCreditsRefreshKey(current) !== buildOpenAIQuotaCreditsRefreshKey(next) ||
@@ -1573,6 +1577,7 @@ const applyOpenAIAccountSnapshots = (nextRows: Account[]) => {
       row.openai_oauth_model_policy = next.openai_oauth_model_policy
     }
     if (row.rate_limited_at === next.rate_limited_at && row.rate_limit_reset_at === next.rate_limit_reset_at &&
+      !modelLimitsChanged(row, next) &&
       openAIUsageWindowFields.every(key => row.extra?.[key] === next.extra?.[key]) &&
       buildOpenAIQuotaCreditsRefreshKey(row) === buildOpenAIQuotaCreditsRefreshKey(next)) continue
     row.rate_limited_at = next.rate_limited_at
@@ -1580,6 +1585,7 @@ const applyOpenAIAccountSnapshots = (nextRows: Account[]) => {
     row.extra = {
       ...row.extra,
       ...openAIWindowSnapshot(next),
+      model_rate_limits: next.extra?.model_rate_limits,
       codex_reset_credit_owner_changed_at_us: next.extra?.codex_reset_credit_owner_changed_at_us,
       codex_reset_credit_snapshot: next.extra?.codex_reset_credit_snapshot,
       codex_credits_snapshot: next.extra?.codex_credits_snapshot

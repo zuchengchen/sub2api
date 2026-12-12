@@ -250,12 +250,6 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	var observedUsage OpenAIUsage
 	var prewarmReplayGuard openAIResponseReplayGuard
 	var pendingCtx context.Context
-	var pendingCancel context.CancelFunc
-	defer func() {
-		if pendingCancel != nil {
-			pendingCancel()
-		}
-	}()
 	for {
 		readCtx := ctx
 		if pendingCtx != nil {
@@ -302,7 +296,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			// Once settlement starts, later bare errors are not an invitation to
 			// replay. Read their authoritative terminal and retain its actual usage.
 			if pendingCtx == nil {
+				// One deadline covers all error frames for this prewarm.
+				var pendingCancel context.CancelFunc
 				pendingCtx, pendingCancel = context.WithTimeout(ctx, min(openAIWSPrewarmErrorSettlementTimeout, s.openAIWSReadTimeout()))
+				defer pendingCancel()
 			}
 			pendingParameterError = append(pendingParameterError[:0], message...)
 			// Only the selected terminal/EOF error owns settlement. A later
@@ -842,8 +839,14 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	if !account.IsOpenAIApiKey() && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
 		return 0, nil, "", nil
 	}
-	if shouldClearStickySession(account, requestedModel) || !account.IsOpenAI() || !account.IsSchedulable() {
+	if !account.IsOpenAI() || !account.IsSchedulable() {
 		_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	// A model-specific cooldown leaves the response binding usable for
+	// other models and for later requests after this window expires.
+	ctx = s.withOpenAISchedulingModel(ctx, requestedModel, OpenAIUpstreamTransportAny, requiredCapability, requireCompact)
+	if account.isModelRateLimitedWithContext(ctx, requestedModel) {
 		return 0, nil, "", nil
 	}
 	if requestedModel != "" && !supportsOpenAIRequestModel(account, requestedModel, requireCompact) {
@@ -871,8 +874,11 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
 			return 0, nil, "", nil
 		}
-		if shouldClearStickySession(latest, requestedModel) || !latest.IsOpenAI() || !latest.IsSchedulable() {
+		if !latest.IsOpenAI() || !latest.IsSchedulable() {
 			_ = store.DeleteResponseAccount(ctx, derefGroupID(groupID), responseID)
+			return 0, nil, "", nil
+		}
+		if latest.isModelRateLimitedWithContext(ctx, requestedModel) {
 			return 0, nil, "", nil
 		}
 		if !s.openAIAccountMatchesSchedulingGroup(latest, groupID) {

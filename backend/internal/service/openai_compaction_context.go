@@ -7,6 +7,8 @@ type openAIForwardModelContextKey struct{}
 type openAIForwardModel struct {
 	model                  string
 	useCompactModelMapping bool
+	applyAccountMapping    bool
+	wsIngressDefaultMode   string
 }
 
 // WithOpenAIForwardModel records the model present in the forwarded request
@@ -29,4 +31,45 @@ func openAIForwardModelFromContext(ctx context.Context) (openAIForwardModel, boo
 	}
 	forwardModel, ok := ctx.Value(openAIForwardModelContextKey{}).(openAIForwardModel)
 	return forwardModel, ok
+}
+
+// Eligibility checks may temporarily relax the compact capability gate while
+// probing stale snapshots. Keep the actual route stable across these checks.
+// A handler-supplied mapping distinguishes native compaction from /compact.
+func (s *OpenAIGatewayService) withOpenAISchedulingModel(ctx context.Context, requestedModel string, transport OpenAIUpstreamTransport, capability OpenAIEndpointCapability, requireCompact bool) context.Context {
+	if _, ok := openAIForwardModelFromContext(ctx); ok {
+		return ctx
+	}
+	if requireCompact {
+		return WithOpenAIForwardModel(ctx, requestedModel, true)
+	}
+	// Responses handlers already specified their forwarding mode. The
+	// compatibility endpoints always map models, even if Responses uses
+	// HTTP passthrough. WS has a separate per-account passthrough switch.
+	ws := transport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress
+	if ws || capability == OpenAIEndpointCapabilityChatCompletions || capability == OpenAIEndpointCapabilityEmbeddings || capability == OpenAIEndpointCapabilityAlphaSearch {
+		forward := openAIForwardModel{model: requestedModel, applyAccountMapping: true}
+		if ws && s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled {
+			forward.wsIngressDefaultMode = normalizeOpenAIWSIngressDefaultMode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
+		}
+		return context.WithValue(ctx, openAIForwardModelContextKey{}, forward)
+	}
+	return ctx
+}
+
+func openAIModelCooldownTarget(ctx context.Context, account *Account, requestedModel string) string {
+	forward, ok := openAIForwardModelFromContext(ctx)
+	if !ok {
+		forward.model = requestedModel
+	}
+	if OpenAIImagesEndpointFromContext(ctx) {
+		return resolveOpenAIImageModelAlias(account.GetMappedModel(forward.model))
+	}
+	if forward.applyAccountMapping {
+		if forward.wsIngressDefaultMode != "" && account.ResolveOpenAIResponsesWebSocketV2Mode(forward.wsIngressDefaultMode) == OpenAIWSIngressModePassthrough {
+			return forward.model
+		}
+		return normalizeOpenAIModelForUpstream(account, account.GetMappedModel(forward.model))
+	}
+	return resolveOpenAIAccountUpstreamModelForRequest(account, forward.model, forward.useCompactModelMapping)
 }
