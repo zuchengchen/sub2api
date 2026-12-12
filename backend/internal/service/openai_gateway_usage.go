@@ -226,6 +226,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result.BillingModel != "" {
 		billingModel = strings.TrimSpace(result.BillingModel)
 	}
+	// Passthrough and WebSocket results can retain the legacy public name
+	// without a billing override. Honor explicit channel policies below.
+	if upstreamSentModel(result.Model, result.UpstreamModel) == openAIAstraRouteTarget {
+		billingModel = routeOpenAIAstraModel(billingModel)
+	}
 	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
 		billingModel = input.ChannelMappedModel
 	}

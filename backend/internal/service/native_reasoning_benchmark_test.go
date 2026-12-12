@@ -104,7 +104,7 @@ func nativeReplayBenchmarkResponse(label string) ([]byte, []json.RawMessage) {
 		wire.Write(nativeReplayBenchmarkJSON(v))
 		wire.WriteString("\n\n")
 	}
-	emit(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_bench_" + label, "model": "gpt-6-astra"}})
+	emit(map[string]any{"type": "response.created", "response": map[string]any{"id": "resp_bench_" + label, "model": "gpt-6.3-astra"}})
 	for i, item := range output {
 		emit(map[string]any{"type": "response.output_item.added", "output_index": i, "item": item})
 		if i == 1 {
@@ -115,7 +115,7 @@ func nativeReplayBenchmarkResponse(label string) ([]byte, []json.RawMessage) {
 		}
 		emit(map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})
 	}
-	emit(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_bench_" + label, "model": "gpt-6-astra", "status": "completed", "output": output, "usage": map[string]any{"input_tokens": 1081, "output_tokens": 17, "total_tokens": 1098, "input_tokens_details": map[string]any{"cached_tokens": 512}}}})
+	emit(map[string]any{"type": "response.completed", "response": map[string]any{"id": "resp_bench_" + label, "model": "gpt-6.3-astra", "status": "completed", "output": output, "usage": map[string]any{"input_tokens": 1081, "output_tokens": 17, "total_tokens": 1098, "input_tokens_details": map[string]any{"cached_tokens": 512}}}})
 	return wire.Bytes(), output
 }
 

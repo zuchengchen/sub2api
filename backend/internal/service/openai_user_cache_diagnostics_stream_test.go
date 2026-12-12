@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestUserCacheDiagnosticStreamingRequestWithoutReliableContentType(t *testing.T) {
@@ -18,7 +19,7 @@ func TestUserCacheDiagnosticStreamingRequestWithoutReliableContentType(t *testin
 			t.Run(name, func(t *testing.T) {
 				path := userCacheDiagnosticTestEnv(t)
 				request := []byte(`{"model":"gpt-6-astra","messages":[{"role":"user","content":"PRIVATE_PROMPT"}],"stream":` + strconvBoolForUserCacheTest(clientStream) + `}`)
-				terminal := `{"type":"response.completed","response":{"id":"PRIVATE_RESPONSE","model":"gpt-6-astra","status":"completed","output":[{"type":"reasoning","id":"PRIVATE_REASONING","summary":[],"encrypted_content":"PRIVATE_CIPHER"},{"type":"message","content":[{"type":"output_text","text":"PRIVATE_ANSWER"}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":7}}}`
+				terminal := `{"type":"response.completed","response":{"id":"PRIVATE_RESPONSE","model":"gpt-6.3-astra","status":"completed","output":[{"type":"reasoning","id":"PRIVATE_REASONING","summary":[],"encrypted_content":"PRIVATE_CIPHER"},{"type":"message","content":[{"type":"output_text","text":"PRIVATE_ANSWER"}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":7}}}`
 				header := http.Header{}
 				if contentType != "" {
 					header.Set("Content-Type", contentType)
@@ -28,6 +29,8 @@ func TestUserCacheDiagnosticStreamingRequestWithoutReliableContentType(t *testin
 				c := userCacheDiagnosticTestContext(428)
 				result, err := svc.ForwardAsChatCompletions(context.Background(), c, newCodexSynthTestAccount(23157, AccountTypeOAuth), request, "", "")
 				require.NoError(t, err)
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+				require.Equal(t, "gpt-6.3-astra", result.UpstreamResponseModel)
 				require.Equal(t, 100, result.Usage.InputTokens)
 				require.Equal(t, 64, result.Usage.CacheReadInputTokens)
 				require.Equal(t, contentType, upstream.resp.Header.Get("Content-Type"), "diagnostics must not rewrite the upstream headers")

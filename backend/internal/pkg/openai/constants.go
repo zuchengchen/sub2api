@@ -18,6 +18,8 @@ type Model struct {
 	DisplayName string `json:"display_name"`
 }
 
+const GPT63AstraModel = "gpt-6.3-astra"
+
 // DefaultModels OpenAI models list
 var DefaultModels = []Model{
 	{ID: "gpt-5.6-sol", Object: "model", Created: 1780876800, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.6 Sol"},
@@ -31,7 +33,7 @@ var DefaultModels = []Model{
 	{ID: "gpt-6-luna", Object: "model", Created: 1790035200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 Luna"},
 	{ID: "gpt-6-astra", Object: "model", Created: 1788480000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6 Astra"},
 	{ID: "gpt-6.2-astra", Object: "model", Created: 1794873600, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.2 Astra"},
-	{ID: "gpt-6.3-astra", Object: "model", Created: 1796947200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.3 Astra"},
+	{ID: GPT63AstraModel, Object: "model", Created: 1796947200, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.3 Astra"},
 	{ID: "gpt-6.2-sol", Object: "model", Created: 1794873600, OwnedBy: "openai", Type: "model", DisplayName: "GPT-6.2 Sol"},
 	{ID: "gpt-5.5", Object: "model", Created: 1776873600, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.5"},
 	{ID: "gpt-5.4", Object: "model", Created: 1738368000, OwnedBy: "openai", Type: "model", DisplayName: "GPT-5.4"},
@@ -202,7 +204,7 @@ func CodexBaseInstructionsForModel(model string) string {
 			panic(err)
 		}
 		return metadata.ModelMessages.InstructionsTemplate
-	case canonical == "gpt-6" || canonical == "gpt-6-astra" || strings.HasPrefix(canonical, "gpt-6-astra-"):
+	case canonical == GPT63AstraModel || canonical == "gpt-6" || canonical == "gpt-6-astra" || strings.HasPrefix(canonical, "gpt-6-astra-"):
 		if v := strings.TrimSpace(instructionsGPT6Astra); v != "" {
 			return instructionsGPT6Astra
 		}
@@ -287,7 +289,7 @@ func IsGPT61TerraModelSpelling(model string) bool {
 }
 
 func RequiresResponsesForToolCalls(model string) bool {
-	return IsGPT62ModelSpelling(model) || IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
+	return model == GPT63AstraModel || IsGPT62ModelSpelling(model) || IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
 }
 
 // ValidateGPT61SolReasoningEffort rejects disabled reasoning instead of silently
@@ -309,7 +311,7 @@ func ValidateGPT61SolReasoningEffort(model, effort string) error {
 // future model spellings. Omitted and other values stay on their existing path.
 func ValidateGPT6AstraReasoningEffort(model, effort string) error {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
-	known := canonical == "gpt-6" || canonical == "gpt-6-astra"
+	known := canonical == "gpt-6" || canonical == "gpt-6-astra" || canonical == GPT63AstraModel
 	if suffix, ok := strings.CutPrefix(canonical, "gpt-6-astra-"); ok {
 		switch suffix {
 		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "openai-compact":
@@ -321,7 +323,11 @@ func ValidateGPT6AstraReasoningEffort(model, effort string) error {
 	}
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "none", "minimal":
-		return fmt.Errorf("gpt-6-astra does not support reasoning effort %q; use low, medium, high, xhigh or max, or an explicitly configured mapping", strings.ToLower(strings.TrimSpace(effort)))
+		base := "gpt-6-astra"
+		if canonical == GPT63AstraModel {
+			base = canonical
+		}
+		return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max, or an explicitly configured mapping", base, strings.ToLower(strings.TrimSpace(effort)))
 	}
 	return nil
 }

@@ -99,7 +99,7 @@ func TestOAuthReliabilityContractWSHTTPIncompleteReplayDiagnostic(t *testing.T) 
 					return // Safe old retry; its parsed-zero observation is not the next reader's.
 				}
 				if tc.ending != "missing_payload" {
-					if !write(`{"type":"response.created","response":{"id":"resp_diagnostic","object":"response","model":"gpt-6-astra","status":"in_progress"}}`) {
+					if !write(`{"type":"response.created","response":{"id":"resp_diagnostic","object":"response","model":"gpt-6.3-astra","status":"in_progress"}}`) {
 						return
 					}
 					if tc.usage != "" && !write(`{"type":"response.in_progress","response":{"id":"resp_diagnostic","usage":`+tc.usage+`}}`) {
@@ -128,7 +128,7 @@ func TestOAuthReliabilityContractWSHTTPIncompleteReplayDiagnostic(t *testing.T) 
 					// return to a buffered client. This is different from no terminal.
 					write(`{"type":"response.failed","usage":` + oauthWSReaderUsage + `}`)
 				case "completed":
-					write(`{"type":"response.completed","response":{"id":"resp_diagnostic","object":"response","model":"gpt-6-astra","status":"completed","output":[` + oauthWSReaderImage + `],"usage":` + oauthWSReaderUsage + `}}`)
+					write(`{"type":"response.completed","response":{"id":"resp_diagnostic","object":"response","model":"gpt-6.3-astra","status":"completed","output":[` + oauthWSReaderImage + `],"usage":` + oauthWSReaderUsage + `}}`)
 				case "graceful":
 					_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "synthetic restart"), time.Now().Add(time.Second))
 				}
@@ -232,7 +232,7 @@ func TestOAuthReliabilityContractWSHTTPIncompleteReplayDiagnostic(t *testing.T) 
 			for len(sent) > 0 {
 				frame := <-sent
 				require.Equal(t, "response.create", gjson.GetBytes(frame, "type").String())
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(frame, "model").String())
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(frame, "model").String())
 				require.False(t, gjson.GetBytes(frame, "generate").Exists())
 			}
 			require.Len(t, owners, int(wantCalls))

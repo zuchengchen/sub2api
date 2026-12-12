@@ -209,7 +209,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 	managedModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	managedNonReasoning := false
 	if managedModel != "" {
-		managedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(managedModel))
+		managedModel = normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, managedModel, ""))
 		managedBody, enforced, managedErr := enforceOpenAICompatibleNonReasoning(account, managedModel, body, openAICompatibleWireResponses)
 		if managedErr != nil {
 			return nil, managedErr
@@ -249,7 +249,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		body = sanitizedToolBody
 	}
 	if account.IsOpenAIOAuthLike() {
-		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, account.GetMappedModel(gjson.GetBytes(body, "model").String()))
+		reasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningMode(body, resolveOpenAIForwardModel(account, gjson.GetBytes(body, "model").String(), ""))
 		if reasoningErr != nil {
 			return nil, fmt.Errorf("normalize OpenAI Responses reasoning.mode: %w", reasoningErr)
 		}
@@ -496,7 +496,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			}
 		}
 		// 透传分支只需要轻量提取字段，避免热路径全量 Unmarshal。
-		mappedModel := account.GetMappedModel(reqModel)
+		mappedModel := resolveOpenAIForwardModel(account, reqModel, "")
 		promptCacheModel := resolveOpenAIAccountUpstreamModelForRequest(account, reqModel, compactPath)
 		filteredBody, filtered, filterErr := filterOpenAIResponsesPromptCacheConfiguration(account, promptCacheModel, originalBody)
 		if filterErr != nil {

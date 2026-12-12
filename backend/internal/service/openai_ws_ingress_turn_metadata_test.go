@@ -29,7 +29,7 @@ func TestOpenAIWSIngress_FrameMetadataSurvivesPrewarmHandshake(t *testing.T) {
 		`{"request_kind":"compaction","turn_id":"019aa001-1000-7000-8000-000000000001","thread_id":"acceptance-thread","turn_trigger":"exec","turn_started_at_unix_ms":1793551528752}`,
 	}
 	for i := range metadata {
-		capture.events = append(capture.events, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_metadata_%d","model":"gpt-6-astra","usage":{"input_tokens":1,"output_tokens":1}}}`, i)))
+		capture.events = append(capture.events, []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_metadata_%d","model":"gpt-6.3-astra","usage":{"input_tokens":1,"output_tokens":1}}}`, i)))
 	}
 	pool := newOpenAIWSConnPool(cfg)
 	pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: capture})
@@ -109,7 +109,7 @@ func TestOpenAIWSIngress_FrameMetadataSurvivesPrewarmHandshake(t *testing.T) {
 		if i > 0 {
 			require.NotEmpty(t, actual.Get("turn_id").String())
 		}
-		require.Equal(t, "gpt-6-astra", gjson.GetBytes(raw, "model").String())
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(raw, "model").String())
 		require.Equal(t, "xhigh", gjson.GetBytes(raw, "reasoning.effort").String())
 	}
 }

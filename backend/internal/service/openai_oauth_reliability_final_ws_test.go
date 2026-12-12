@@ -64,7 +64,7 @@ func TestOAuthLiteWebSearchHistoryNativeWSContinuation(t *testing.T) {
 				wire := requirePassthroughUpstreamWrite(t, upstream.stagedPassthroughConn, time.Second)
 				require.Equal(t, turn.lite, isOpenAIResponsesLiteWebSocketPayload(wire), turn.id)
 				require.Equal(t, turn.previous, gjson.GetBytes(wire, "previous_response_id").String(), turn.id)
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(wire, "model").String())
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(wire, "model").String())
 				if turn.history {
 					require.JSONEq(t, wsHostedSearchHistoryItem, gjson.GetBytes(wire, "input.1").Raw)
 					require.Equal(t, "9007199254740993", gjson.GetBytes(wire, "input.1.ordinal").Raw)
@@ -75,6 +75,7 @@ func TestOAuthLiteWebSearchHistoryNativeWSContinuation(t *testing.T) {
 				_, event, err := client.Read(ctx)
 				require.NoError(t, err)
 				require.Equal(t, turn.id, gjson.GetBytes(event, "response.id").String())
+				require.Equal(t, "gpt-6-astra", gjson.GetBytes(event, "response.model").String())
 			}
 			_ = client.Close(coderws.StatusNormalClosure, "done")
 			select {

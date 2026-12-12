@@ -543,7 +543,7 @@ func compositeTargetPlatformMiddleware(resolver *service.CompositeRouteResolver)
 			}
 			if decision.Matched {
 				c.Request = c.Request.WithContext(service.WithCompositeRouteDecision(c.Request.Context(), decision))
-				if upstreamModel := strings.TrimSpace(decision.UpstreamModel); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
+				if upstreamModel := strings.TrimSpace(decision.RequestBodyModel()); upstreamModel != "" && upstreamModel != model && gjson.ValidBytes(body) {
 					if _, modelPath := requestmodel.JSONModelPathForRoute(routePath, body); modelPath != "" {
 						if decision.Endpoint == service.CompositeRouteEndpointChatCompletions {
 							service.RememberUserCacheDiagnosticIngress(c, apiKey.UserID, body)

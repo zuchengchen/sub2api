@@ -67,9 +67,9 @@ func openAIModelCooldownTarget(ctx context.Context, account *Account, requestedM
 	}
 	if forward.applyAccountMapping {
 		if forward.wsIngressDefaultMode != "" && account.ResolveOpenAIResponsesWebSocketV2Mode(forward.wsIngressDefaultMode) == OpenAIWSIngressModePassthrough {
-			return forward.model
+			return routeOpenAIAccountModel(account, forward.model, forward.model)
 		}
-		return normalizeOpenAIModelForUpstream(account, account.GetMappedModel(forward.model))
+		return normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, forward.model, ""))
 	}
 	return resolveOpenAIAccountUpstreamModelForRequest(account, forward.model, forward.useCompactModelMapping)
 }

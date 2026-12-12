@@ -111,15 +111,15 @@ func TestResponsesExactToolHistoryContinuesOnWebSocket(t *testing.T) {
 	svc.cfg.Gateway.CodexFullSynthesis = boolPtrForTest(true)
 	account.Extra[codexFingerprintSeedExtraKey] = "11111111-1111-4111-8111-111111111111"
 	for _, tc := range []struct {
-		name, model            string
-		key                    int64
-		anonymous, changeInput bool
+		name, model, wantUpstreamModel string
+		key                            int64
+		anonymous, changeInput         bool
 	}{
-		{name: "exact_sol_history", model: "gpt-6.1-sol", key: 123},
-		{name: "exact_astra_history", model: "gpt-6-astra", key: 123},
-		{name: "different_arguments", model: "gpt-6.1-sol", key: 123, changeInput: true},
-		{name: "without_session", model: "gpt-6.1-sol", key: 123, anonymous: true},
-		{name: "outside_pilot", model: "gpt-6.1-sol", key: 124},
+		{name: "exact_sol_history", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123},
+		{name: "exact_astra_history", model: "gpt-6-astra", wantUpstreamModel: "gpt-6.3-astra", key: 123},
+		{name: "different_arguments", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123, changeInput: true},
+		{name: "without_session", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123, anonymous: true},
+		{name: "outside_pilot", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 124},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := autoContinuationCall
@@ -140,7 +140,7 @@ func TestResponsesExactToolHistoryContinuesOnWebSocket(t *testing.T) {
 				require.NoError(t, err)
 				require.True(t, result.OpenAIWSMode)
 				frame := <-frames
-				require.Equal(t, tc.model, gjson.GetBytes(frame, "model").String())
+				require.Equal(t, tc.wantUpstreamModel, gjson.GetBytes(frame, "model").String())
 				if turn == 0 {
 					require.False(t, gjson.GetBytes(frame, "previous_response_id").Exists())
 					require.Contains(t, string(frame), "Use the caller's declared tools.")

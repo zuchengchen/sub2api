@@ -50,7 +50,7 @@ describe.each([true, false])('TiboRouteSpark compact=%s', (compact) => {
       } else {
         const sample = recent[index - padding]
         expect(dot.classes()).toContain(sample.verdict === 'healthy' ? 'bg-emerald-500' : 'bg-red-500')
-        expect(dot.attributes('title')).toBe(`admin.accounts.openai.codexTiboRouteVerdict.${sample.verdict} · ${sample.at}`)
+        expect(dot.attributes('title')).toBe(`gpt-6-astra · admin.accounts.openai.codexTiboRouteVerdict.${sample.verdict} · ${sample.at}`)
       }
     })
     wrapper.unmount()

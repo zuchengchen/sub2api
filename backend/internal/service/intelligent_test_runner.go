@@ -147,7 +147,7 @@ func (s *AccountTestService) RunIntelligentTest(ctx context.Context, r *Intellig
 		return errors.New("missing configuration")
 	}
 	r.Model = resolveIntelligentTestModel(account, r.TestType, r.ConfigSnapshot.Model)
-	if err := validateIntelligentTextModel(account.GetMappedModel(r.Model)); err != nil {
+	if err := validateIntelligentTextModel(routeOpenAIAccountModel(account, r.Model, account.GetMappedModel(r.Model))); err != nil {
 		r.Status = "request_error"
 		return err
 	}

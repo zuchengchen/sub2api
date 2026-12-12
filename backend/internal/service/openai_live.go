@@ -220,6 +220,10 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 
 		now := time.Now()
 		model := strings.TrimSpace(gjson.GetBytes(request.Session, "model").String())
+		if routeOpenAIAstraModel(model) == openAIAstraRouteTarget {
+			// The Live handler has already put the Composite target in the session.
+			model = compositeClientModel(ctx, model)
+		}
 		if model == "" {
 			model = "gpt-live"
 		}
@@ -286,12 +290,19 @@ func (s *OpenAIGatewayService) createUpstreamLiveCall(
 		logLiveCreateStageFailure(ctx, account.ID, "access_token", err)
 		return nil, err
 	}
+	session := request.Session
+	if account.Platform == PlatformOpenAI {
+		session, err = routeOpenAIAstraModelInJSON(session, "model")
+		if err != nil {
+			return nil, err
+		}
+	}
 	body, err := json.Marshal(struct {
 		SDP     string          `json:"sdp"`
 		Session json.RawMessage `json:"session"`
 	}{
 		SDP:     request.SDP,
-		Session: request.Session,
+		Session: session,
 	})
 	if err != nil {
 		return nil, err
@@ -584,6 +595,21 @@ func (s *OpenAIGatewayService) GetLiveCallForIdentity(
 	return record, nil
 }
 
+func routeOpenAILiveSidebandModels(payload []byte) ([]byte, error) {
+	switch gjson.GetBytes(payload, "type").Str {
+	case "session.update":
+		return routeOpenAIAstraModelInJSON(payload, "session.model")
+	case "response.create":
+		updated, err := routeOpenAIAstraModelInJSON(payload, "model")
+		if err != nil {
+			return nil, err
+		}
+		return routeOpenAIAstraModelInJSON(updated, "response.model")
+	default:
+		return payload, nil
+	}
+}
+
 // ProxyLiveSideband 让认证后的客户端接管控制连接；媒体始终不经过这里。
 func (s *OpenAIGatewayService) ProxyLiveSideband(
 	ctx context.Context,
@@ -629,6 +655,11 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 			messageType, payload, readErr := downstream.Read(proxyCtx)
 			if readErr != nil {
 				errCh <- readErr
+				return
+			}
+			payload, err := routeOpenAILiveSidebandModels(payload)
+			if err != nil {
+				errCh <- err
 				return
 			}
 			if writeErr := upstream.WriteFrame(proxyCtx, messageType, payload); writeErr != nil {

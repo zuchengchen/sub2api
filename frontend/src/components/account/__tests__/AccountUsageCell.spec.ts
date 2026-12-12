@@ -201,7 +201,7 @@ describe('AccountUsageCell', () => {
           platform: 'openai',
           type,
           codex_turn_tickets: [
-            { model: 'gpt-6-astra', tibo_routes: [{ route: 'http', verdict: 'healthy', probes_hour: 0, flips_hour: 0 }] },
+            { model: 'gpt-6.3-astra', tibo_routes: [{ route: 'http', verdict: 'healthy', probes_hour: 0, flips_hour: 0 }] },
             { model: 'gpt-5.6-sol', tibo_routes: [{ route: 'http', verdict: 'degraded', probes_hour: 0, flips_hour: 0 }] },
             { model: 'custom-model' },
           ],
@@ -216,6 +216,10 @@ describe('AccountUsageCell', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('astra')
     expect(wrapper.findAll('[data-testid="tibo-dot"]')).toHaveLength(48)
+    await wrapper.setProps({ showAstraIndicators: false })
+    expect(wrapper.findAll('[data-testid="tibo-dot"]')).toHaveLength(24)
+    expect(wrapper.text()).not.toContain('astra')
+    expect(wrapper.text()).toContain('sol')
     expect(wrapper.text()).not.toContain('admin.accounts.openai.codexTiboRouteVerdict.healthy')
     expect(wrapper.text()).not.toContain('admin.accounts.openai.codexTiboRouteVerdict.degraded')
     expect(wrapper.text()).not.toContain('codexTurnTicket')
@@ -244,20 +248,23 @@ describe('AccountUsageCell', () => {
     await flushPromises()
     expect(wrapper.findAll('[data-testid="tibo-dot"]')).toHaveLength(24)
     expect(wrapper.findAll('[data-testid="tibo-dot"]')[23].classes()).toContain('bg-emerald-500')
+    expect(wrapper.findAll('[data-testid="tibo-dot"]')[23].attributes('title')).toContain('gpt-6-astra')
     await wrapper.setProps({ account: {
       ...account,
-      codex_turn_tickets: [{ model: 'gpt-6-astra', tibo_routes: [{
+      codex_turn_tickets: [{ model: 'gpt-6.3-astra', tibo_routes: [{
         route: 'http', verdict: 'degraded', probes_hour: 2, flips_hour: 1,
         recent_samples: [
-          { verdict: 'healthy', at: '2026-11-02T10:00:00Z' },
-          { verdict: 'degraded', at: '2026-11-02T10:10:00Z' },
+          { verdict: 'healthy', at: '2026-11-02T10:00:00Z', model: 'gpt-6-astra' },
+          { verdict: 'degraded', at: '2026-11-02T10:10:00Z', model: 'gpt-6.3-astra' },
         ],
       }] }],
     } })
     const dots = wrapper.findAll('[data-testid="tibo-dot"]')
     expect(dots).toHaveLength(24)
     expect(dots[22].classes()).toContain('bg-emerald-500')
+    expect(dots[22].attributes('title')).toContain('gpt-6-astra')
     expect(dots[23].classes()).toContain('bg-red-500')
+    expect(dots[23].attributes('title')).toContain('gpt-6.3-astra')
     expect(dots[23].attributes('title')).toContain('2026-11-02T10:10:00Z')
     expect(wrapper.props('account').schedulable).toBe(false)
     wrapper.unmount()

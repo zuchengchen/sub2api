@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func userCacheDiagnosticTestEnv(t *testing.T) string {
@@ -134,13 +135,15 @@ func TestUserCacheDiagnosticHTTPHookPreservesResponseAndRedacts(t *testing.T) {
 		t.Run(strconvBoolForUserCacheTest(streaming), func(t *testing.T) {
 			path := userCacheDiagnosticTestEnv(t)
 			body := []byte(`{"model":"gpt-6-astra","messages":[{"role":"system","content":"SYSTEM_SECRET"},{"role":"user","content":"PROMPT_SECRET"}],"tools":[{"type":"function","function":{"name":"TOOL_SECRET","parameters":{"type":"object"}}}],"stream":` + strconvBoolForUserCacheTest(streaming) + `}`)
-			terminal := `{"type":"response.completed","response":{"id":"RESPONSE_SECRET","model":"gpt-6-astra","status":"completed","output":[{"type":"reasoning","id":"REASON_ID_SECRET","summary":[{"type":"summary_text","text":"SUMMARY_SECRET"}],"encrypted_content":"ENCRYPTED_SECRET"},{"type":"message","content":[{"type":"output_text","text":"EXPECTED_ANSWER"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":9500},"output_tokens":300,"output_tokens_details":{"reasoning_tokens":250},"total_tokens":10300,"unknown":"USAGE_SECRET"}}}`
+			terminal := `{"type":"response.completed","response":{"id":"RESPONSE_SECRET","model":"gpt-6.3-astra","status":"completed","output":[{"type":"reasoning","id":"REASON_ID_SECRET","summary":[{"type":"summary_text","text":"SUMMARY_SECRET"}],"encrypted_content":"ENCRYPTED_SECRET"},{"type":"message","content":[{"type":"output_text","text":"EXPECTED_ANSWER"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":9500},"output_tokens":300,"output_tokens_details":{"reasoning_tokens":250},"total_tokens":10300,"unknown":"USAGE_SECRET"}}}`
 			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + terminal + "\n\ndata: [DONE]\n\n"))}}
 			svc := &OpenAIGatewayService{cfg: codexSynthEnabledConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
 			account := newCodexSynthTestAccount(23157, AccountTypeOAuth)
 			c := userCacheDiagnosticTestContext(428)
 			result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
 			require.NoError(t, err)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+			require.Equal(t, "gpt-6.3-astra", result.UpstreamResponseModel)
 			require.Equal(t, 10000, result.Usage.InputTokens)
 			require.Equal(t, 9500, result.Usage.CacheReadInputTokens)
 			require.Equal(t, 300, result.Usage.OutputTokens)

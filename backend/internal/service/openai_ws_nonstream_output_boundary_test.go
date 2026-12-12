@@ -59,9 +59,9 @@ func TestHTTPToWSNonstreamUpstreamOutputStopsReplay(t *testing.T) {
 								_ = conn.WriteMessage(websocket.TextMessage, autoContinuationEvent("resp_replayed", autoContinuationAnswer))
 								continue
 							}
-							_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-6-astra"}}`))
+							_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-6.3-astra"}}`))
 							_ = conn.WriteMessage(websocket.TextMessage, []byte(prefix.event))
-							_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.in_progress","response":{"id":"resp_partial","model":"gpt-6-astra","usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
+							_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.in_progress","response":{"id":"resp_partial","model":"gpt-6.3-astra","usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
 							close(prefixSent)
 							<-releaseFailure
 							if failure == "capacity_error" {
@@ -116,7 +116,8 @@ func TestHTTPToWSNonstreamUpstreamOutputStopsReplay(t *testing.T) {
 					require.NotNil(t, out.result, "known usage and response attribution must survive the failure")
 					assert.Equal(t, "resp_partial", out.result.RequestID)
 					assert.Equal(t, "resp_partial", out.result.ResponseID)
-					assert.Equal(t, "gpt-6-astra", out.result.UpstreamModel)
+					assert.Equal(t, "gpt-6-astra", out.result.Model)
+					assert.Equal(t, "gpt-6.3-astra", out.result.UpstreamModel)
 					assert.Equal(t, 11, out.result.Usage.InputTokens)
 					assert.Equal(t, 3, out.result.Usage.OutputTokens)
 					assert.Equal(t, 2, out.result.Usage.CacheReadInputTokens)
@@ -151,7 +152,7 @@ func TestHTTPToWSNonstreamWithoutUpstreamProgressRetainsRecovery(t *testing.T) {
 					_ = conn.WriteMessage(websocket.TextMessage, autoContinuationEvent("resp_safe_retry", autoContinuationAnswer))
 					return
 				}
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_preamble","model":"gpt-6-astra"}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_preamble","model":"gpt-6.3-astra"}}`))
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.output_text.delta","delta":""}`))
 				if failure == "capacity_error" {
 					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"Our servers are currently overloaded. Please try again later."}}`))

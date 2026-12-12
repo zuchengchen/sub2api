@@ -183,7 +183,8 @@ func userCacheDiagnosticRequestedModel(body []byte) string {
 }
 
 func (d *userCacheDiagnostic) matchesAssistantModel(upstreamModel string) bool {
-	return d != nil && d.assistantModel != "" && d.assistantModel == upstreamModel
+	return d != nil && d.assistantModel != "" &&
+		(d.assistantModel == upstreamModel || routeOpenAIAstraModel(d.assistantModel) == upstreamModel)
 }
 
 func beginUserCacheDiagnostic(c *gin.Context, body []byte) *userCacheDiagnostic {
