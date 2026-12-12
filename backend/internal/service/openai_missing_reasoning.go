@@ -35,27 +35,33 @@ func openAIMissingReasoningError() error { return errOpenAIMissingReasoning }
 func IsOpenAIMissingReasoningError(err error) bool { return errors.Is(err, errOpenAIMissingReasoning) }
 
 func openAIMissingReasoningItemID(payload []byte) string {
-	return openAIMissingReasoningID(0, payload)
+	id, _ := openAIMissingReasoningRejection(0, payload)
+	return id
 }
 
 func openAIMissingReasoningHTTPItemID(status int, payload []byte) string {
-	if status != http.StatusBadRequest && status != http.StatusNotFound {
-		return ""
-	}
-	return openAIMissingReasoningID(status, payload)
+	id, _ := openAIMissingReasoningHTTPRejection(status, payload)
+	return id
 }
 
-func openAIMissingReasoningID(httpStatus int, payload []byte) string {
+func openAIMissingReasoningHTTPRejection(status int, payload []byte) (string, []byte) {
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		return "", nil
+	}
+	return openAIMissingReasoningRejection(status, payload)
+}
+
+func openAIMissingReasoningRejection(httpStatus int, payload []byte) (string, []byte) {
 	upstream, ok := normalizeOpenAIUpstreamError(payload)
 	if !ok {
 		// Some internal HTTP endpoints provide just a detail or message. Only
 		// trust this shape on a real 400/404, with no contradictory fields.
 		if httpStatus == 0 || len(payload) > maxOpenAIErrorNormalizationBytes || !openAIUnambiguousJSONObject(payload) {
-			return ""
+			return "", nil
 		}
 		fields := parseRawJSONView(payload).Map()
 		if len(fields) != 1 {
-			return ""
+			return "", nil
 		}
 		for _, field := range []string{"detail", "message"} {
 			if msg := fields[field]; msg.Type == gjson.String {
@@ -63,7 +69,14 @@ func openAIMissingReasoningID(httpStatus int, payload []byte) string {
 			}
 		}
 	}
-	return openAIMissingReasoningIDFromError(httpStatus, payload, upstream)
+	id := openAIMissingReasoningIDFromError(httpStatus, payload, upstream)
+	if id != "" && !ok {
+		// This single string is the entire 400/404 document. Only this
+		// shape has no other fields (metering, output or parameters) to
+		// preserve. Structured envelopes must reach the guard unchanged.
+		payload, _ = json.Marshal(gin.H{"error": gin.H{"message": upstream.Message}})
+	}
+	return id, payload
 }
 
 func openAIMissingReasoningIDFromError(httpStatus int, payload []byte, upstream openAIUpstreamError) string {
@@ -201,12 +214,15 @@ func recordOpenAIMissingReasoning(c *gin.Context, account *Account, passthrough 
 }
 
 func (state *openAIResponsesRejectedFieldRetryState) missingReasoningHTTP(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, body, payload []byte, passthrough bool) (retry []byte, usage *OpenAIUsage, matched bool) {
-	id := openAIMissingReasoningHTTPItemID(resp.StatusCode, payload)
+	id, evidence := openAIMissingReasoningHTTPRejection(resp.StatusCode, payload)
 	if id == "" || GetOpsCyberPolicy(c) != nil {
 		return nil, nil, false
 	}
-	if ctx.Err() == nil {
-		if next := state.repairMissingReasoning(c, body, payload, id); next != nil {
+	if ctx.Err() == nil && state != nil {
+		// Reading the error body can invalidate a previously tracked attempt
+		// on truncation or I/O failure, even when the prefix is valid JSON.
+		state.checkMissingReasoningOwner(account, resp)
+		if next := state.repairMissingReasoning(c, body, evidence, id); next != nil {
 			return next, nil, true
 		}
 	}

@@ -41,6 +41,7 @@ func TestOpenAIMissingReasoningClassification(t *testing.T) {
 	}
 	for _, payload := range []string{
 		`{"error":{"message":"Not found"}}`, `{"error":{"message":"Item with id 'rs_example' not found."}}`,
+		`{"detail":` + message + `,"usage":{"input_tokens":8}}`, `{"message":` + message + `,"output":[{}]}`,
 		`{"detail":` + message + `,"status":403}`, `{"response":{"status":"completed","error":` + wsMissingReasoningObject + `}}`,
 		`{"error":` + wsMissingReasoningObject + `,"error":null}`,
 		`{"error":` + wsMissingReasoningObject + `,"status_code":400}`,

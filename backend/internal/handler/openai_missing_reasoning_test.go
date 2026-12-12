@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -33,6 +34,7 @@ type missingReasoningHTTPUpstream struct {
 	bodies           [][]byte
 	wrongOwner       bool
 	changedWorkspace bool
+	incomplete       bool
 }
 
 func (u *missingReasoningHTTPUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
@@ -61,7 +63,12 @@ func (u *missingReasoningHTTPUpstream) Do(req *http.Request, _ string, accountID
 		req = req.Clone(req.Context())
 		req.Header.Set("ChatGPT-Account-Id", "synthetic-workspace-2")
 	}
-	return &http.Response{StatusCode: reply.status, Header: header, Body: io.NopCloser(strings.NewReader(reply.body)), Request: req}, nil
+	var content io.Reader = strings.NewReader(reply.body)
+	if u.incomplete {
+		// A complete JSON prefix alone cannot prove the full rejection was received.
+		content = io.MultiReader(content, iotest.ErrReader(io.ErrUnexpectedEOF))
+	}
+	return &http.Response{StatusCode: reply.status, Header: header, Body: io.NopCloser(content), Request: req}, nil
 }
 
 func (u *missingReasoningHTTPUpstream) DoWithTLS(req *http.Request, proxy string, accountID int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
@@ -92,12 +99,14 @@ func TestOpenAIMissingReasoningHTTPHandlerSettlement(t *testing.T) {
 	terminal := missingReasoningHTTPReply{200, failed + "}}\n\n"}
 	success := missingReasoningHTTPReply{200, "data: " + `{"type":"response.completed","response":{"id":"resp_ok","model":"gpt-6.2-sol","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"recovered"}]}]` + usageField + "}}\n\n"}
 	for _, tc := range []struct {
-		name                            string
-		replies                         []missingReasoningHTTPReply
-		disable, store, success, billed bool
-		anchor, changedWorkspace        bool
+		name                                 string
+		replies                              []missingReasoningHTTPReply
+		disable, store, success, billed      bool
+		anchor, changedWorkspace, incomplete bool
 	}{
 		{name: "recovered", replies: []missingReasoningHTTPReply{rejected, success}, success: true, billed: true},
+		{name: "detail_only", replies: []missingReasoningHTTPReply{{404, `{"detail":` + gjson.Get(problem, "message").Raw + `}`}, success}, success: true, billed: true},
+		{name: "message_only", replies: []missingReasoningHTTPReply{{400, `{"message":` + gjson.Get(problem, "message").Raw + `}`}, success}, success: true, billed: true},
 		{name: "sse_recovered", replies: []missingReasoningHTTPReply{terminal, success}, success: true, billed: true},
 		// The second rejection names another eligible item. The HTTP status
 		// and the SSE reader must share the same one-repair budget.
@@ -106,6 +115,8 @@ func TestOpenAIMissingReasoningHTTPHandlerSettlement(t *testing.T) {
 		{name: "original_store_true", replies: []missingReasoningHTTPReply{rejected}, store: true},
 		{name: "original_anchor", replies: []missingReasoningHTTPReply{rejected}, anchor: true},
 		{name: "changed_workspace", replies: []missingReasoningHTTPReply{rejected}, changedWorkspace: true},
+		{name: "interrupted_detail", replies: []missingReasoningHTTPReply{{404, `{"detail":` + gjson.Get(problem, "message").Raw + `}`}}, incomplete: true},
+		{name: "interrupted_envelope", replies: []missingReasoningHTTPReply{rejected}, incomplete: true},
 		{name: "explicit_zero", replies: []missingReasoningHTTPReply{{400, `{"error":` + problem + `,"usage":{"input_tokens":0,"output_tokens":0}}`}}},
 		{name: "prior_zero", replies: []missingReasoningHTTPReply{{200, zero + terminal.body}}},
 		{name: "metered_failure", replies: []missingReasoningHTTPReply{{400, `{"error":` + problem + usageField + "}"}}, billed: true},
@@ -114,7 +125,7 @@ func TestOpenAIMissingReasoningHTTPHandlerSettlement(t *testing.T) {
 		for _, passthrough := range []bool{false, true} {
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/passthrough=%t/stream=%t", tc.name, passthrough, stream), func(t *testing.T) {
-					upstream := &missingReasoningHTTPUpstream{replies: tc.replies, changedWorkspace: tc.changedWorkspace}
+					upstream := &missingReasoningHTTPUpstream{replies: tc.replies, changedWorkspace: tc.changedWorkspace, incomplete: tc.incomplete}
 					h, repo, usage, billing := missingReasoningHTTPHandler(t, upstream, passthrough, !tc.disable)
 					ctx := context.WithValue(t.Context(), ctxkey.ClientRequestID, clientRequestID)
 					c, recorder := newOpenAIResponsesFailoverTestContext(t, ctx)
