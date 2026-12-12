@@ -250,12 +250,6 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	var observedUsage OpenAIUsage
 	var prewarmReplayGuard openAIResponseReplayGuard
 	var pendingCtx context.Context
-	var pendingCancel context.CancelFunc
-	defer func() {
-		if pendingCancel != nil {
-			pendingCancel()
-		}
-	}()
 	for {
 		readCtx := ctx
 		if pendingCtx != nil {
@@ -302,7 +296,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			// Once settlement starts, later bare errors are not an invitation to
 			// replay. Read their authoritative terminal and retain its actual usage.
 			if pendingCtx == nil {
+				// One deadline covers all error frames for this prewarm.
+				var pendingCancel context.CancelFunc
 				pendingCtx, pendingCancel = context.WithTimeout(ctx, min(openAIWSPrewarmErrorSettlementTimeout, s.openAIWSReadTimeout()))
+				defer pendingCancel()
 			}
 			pendingParameterError = append(pendingParameterError[:0], message...)
 			// Only the selected terminal/EOF error owns settlement. A later
