@@ -47,14 +47,14 @@ func TestOpenAIFreePlanRejectsActualHTTPAttempt(t *testing.T) {
 	repo := &openAI429SnapshotRepo{}
 	svc := &OpenAIGatewayService{accountRepo: repo}
 	response := &http.Response{StatusCode: http.StatusTooManyRequests, Request: request}
-	markOpenAIUpstreamAttempt(response, request, attempt, true)
+	markOpenAIUpstreamAttempt(response, request, attempt, true, "gpt-5")
 	require.True(t, svc.handleOpenAIHTTPAccountUpstreamError(ctx, original, response, body))
 	require.Same(t, attempt, repo.freePlanAttempt)
 	require.False(t, svc.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(original, response.StatusCode, false, nil, body))
 
 	repo.freePlanAttempt = nil
 	response.Request = httptest.NewRequest(http.MethodPost, "https://chatgpt.com/redirected", nil)
-	markOpenAIUpstreamAttempt(response, request, attempt, true)
+	markOpenAIUpstreamAttempt(response, request, attempt, true, "gpt-5")
 	require.True(t, svc.handleOpenAIHTTPAccountUpstreamError(ctx, original, response, body))
 	require.Nil(t, repo.freePlanAttempt)
 }

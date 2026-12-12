@@ -409,7 +409,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 		diagnosticUpstreamAttempt++
 		traceOpenAIUpstream(ctx, c, account, diagnosticUpstreamAttempt, upstreamReq)
 		upstreamStart := time.Now()
-		resp, err = s.doOpenAIResponsesUpstream(c, upstreamReq, proxyURL, account, reqStream)
+		resp, err = s.doOpenAIResponsesUpstream(c, upstreamReq, proxyURL, account, reqStream, actualModel)
 		traceOpenAIUpstreamResult(c, account, diagnosticUpstreamAttempt, resp, err)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if err != nil {
@@ -1279,7 +1279,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 	}
 
 	if isOpenAIModelUnavailableError(resp.StatusCode, body) {
-		s.disableOpenAIHTTPModelUnavailable(resp)
+		s.cooldownOpenAIHTTPModelUnavailable(resp)
 		keepaliveCommitted := StopOpenAICompactSSEKeepaliveCommitted(c)
 		if keepaliveCommitted || c.Writer.Written() {
 			var envelope map[string]gin.H
@@ -2720,7 +2720,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
 				if !suppressCurrentEvent && !failureDelivered && !clientDisconnected && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
-					s.disableOpenAIHTTPModelUnavailable(resp)
+					s.cooldownOpenAIHTTPModelUnavailable(resp)
 				}
 				dataBytes = sanitizedData
 				trimmedData = strings.TrimSpace(string(sanitizedData))

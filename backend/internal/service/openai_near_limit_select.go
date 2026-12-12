@@ -174,7 +174,7 @@ func (s *GatewayService) trySelectOpenAINearLimitTarget(
 				continue
 			}
 		}
-		if !s.isAccountSchedulableForSelection(acc) {
+		if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
 			continue
 		}
 		if requestedModel != "" && !s.isModelSupportedByAccountWithContext(ctx, acc, requestedModel) {

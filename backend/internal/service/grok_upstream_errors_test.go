@@ -312,6 +312,25 @@ func TestGrokPermissionDeniedContentRefusalDoesNotMutateOrFailover(t *testing.T)
 	require.False(t, svc.shouldFailoverGrokUpstreamError(http.StatusForbidden, body))
 }
 
+func TestGrokModelRejectionDoesNotSuspendAccount(t *testing.T) {
+	repo := &grokQuotaAccountRepo{}
+	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &Account{ID: 4717, Platform: PlatformGrok, Type: AccountTypeOAuth}
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		for _, body := range [][]byte{
+			[]byte(`{"error":{"code":"model_not_found","param":"model"}}`),
+			[]byte(`{"error":"` + OpenAIModelUnavailableClientMessage + `"}`),
+		} {
+			svc.handleGrokAccountUpstreamError(t.Context(), account, status, nil, body)
+			require.False(t, svc.shouldFailoverGrokUpstreamError(status, body))
+		}
+	}
+	require.Zero(t, repo.tempUnschedCalls)
+	require.Zero(t, repo.rateLimitedCalls)
+	require.Zero(t, repo.updateCalls)
+	require.False(t, svc.isOpenAIAccountRuntimeBlocked(account))
+}
+
 func TestHandleGrokAccountUpstreamErrorEntitlement403KeepsDefaultCooldown(t *testing.T) {
 	repo := &grokQuotaAccountRepo{}
 	svc := &OpenAIGatewayService{accountRepo: repo}

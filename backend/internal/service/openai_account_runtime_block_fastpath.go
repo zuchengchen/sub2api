@@ -139,10 +139,11 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 
 	if account.IsOpenAICompatible() && isOpenAIRequestScopedModelError(statusCode, responseBody) {
-		// Preserve the existing model-specific cooldown for an attributed
-		// rejection. Never pass a model error to account or team suspension.
-		if s != nil && s.rateLimitService != nil && firstRequestedModel(canonicalModel) != "" {
-			s.rateLimitService.HandleUpstreamModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody)
+		// HTTP/WS dispatch owns verified rejections. The generic policy has
+		// neither the final credential nor the route and must not write again
+		// or bypass a failed comparison after reauthorization.
+		if s != nil && s.modelUnavailableAccountRepository() == nil && s.rateLimitService != nil && firstRequestedModel(canonicalModel) != "" {
+			s.rateLimitService.handleCanonicalModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody)
 		}
 		return false
 	}
@@ -181,7 +182,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return true
 	}
 	stateCtx = withTempUnschedulableModel(stateCtx, canonicalModel)
-	if s.rateLimitService != nil && len(canonicalModel) > 0 && s.rateLimitService.HandleUpstreamModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody) {
+	if s.rateLimitService != nil && len(canonicalModel) > 0 && s.rateLimitService.handleCanonicalModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody) {
 		return true
 	}
 	// Isolate a custom temporary-unschedulable match to the known upstream

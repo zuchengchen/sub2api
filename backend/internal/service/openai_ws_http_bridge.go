@@ -851,7 +851,7 @@ retryHTTPBridge:
 			return nil, buildErr
 		}
 		httpAttempt++
-		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account, actualModel)
 		if err != nil {
 			if turn == 1 {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -910,7 +910,7 @@ retryHTTPBridge:
 			if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests) {
 				failure := newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, false)
 				if completeBody && IsOpenAIModelUnavailableFailover(failure) {
-					s.disableOpenAIHTTPModelUnavailable(resp)
+					s.cooldownOpenAIHTTPModelUnavailable(resp)
 				}
 				return nil, failure
 			}
@@ -920,7 +920,7 @@ retryHTTPBridge:
 		inference401 := s.recordOpenAIInferenceHTTPUnauthorized(ctx, resp, respBody)
 		if account.Platform == PlatformOpenAI && isOpenAIRequestScopedModelError(resp.StatusCode, respBody) {
 			if completeBody {
-				s.disableOpenAIHTTPModelUnavailable(resp)
+				s.cooldownOpenAIHTTPModelUnavailable(resp)
 			}
 			MarkOpenAIRequestModelRejection(c)
 			setOpsUpstreamError(c, resp.StatusCode, OpenAIModelUnavailableClientMessage, "")
@@ -948,7 +948,7 @@ retryHTTPBridge:
 			s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, actualModel)
 		}
 		if completeBody && upstreamMsg == OpenAIModelUnavailableClientMessage {
-			s.disableOpenAIHTTPModelUnavailable(resp)
+			s.cooldownOpenAIHTTPModelUnavailable(resp)
 		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
@@ -1070,7 +1070,7 @@ retryHTTPBridge:
 		}
 		upstreamTerminalEvent = "response.failed"
 		if openAIWSModelUnavailableFrame("error", bareErrorPayload) {
-			s.disableOpenAIHTTPModelUnavailable(resp)
+			s.cooldownOpenAIHTTPModelUnavailable(resp)
 		}
 		if isOpenAIModelUnavailableTerminalEvent(bareErrorPayload) {
 			MarkOpenAIRequestModelRejection(c)
@@ -1151,7 +1151,7 @@ retryHTTPBridge:
 		if eventType == "error" || eventType == "response.failed" {
 			// Official bare errors are held until the authoritative terminal or EOF.
 			if (eventType == "response.failed" || !officialOpenAIResponses) && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
-				s.disableOpenAIHTTPModelUnavailable(resp)
+				s.cooldownOpenAIHTTPModelUnavailable(resp)
 			}
 			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}
@@ -1232,7 +1232,7 @@ retryHTTPBridge:
 				if account.Platform == PlatformGrok {
 					failure := newOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 					if IsOpenAIModelUnavailableFailover(failure) {
-						s.disableOpenAIHTTPModelUnavailable(resp)
+						s.cooldownOpenAIHTTPModelUnavailable(resp)
 					}
 					return nil, failure
 				}

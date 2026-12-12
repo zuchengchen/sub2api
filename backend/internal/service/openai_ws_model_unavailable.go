@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 )
 
 // A pooled socket may serve a later request after the account was edited.
@@ -52,8 +53,10 @@ func (attempt openAIWSModelAttempt) verified(conn openAIWSClientConn, err error)
 	return attempt
 }
 
-func (s *OpenAIGatewayService) disableOpenAIWSModelUnavailable(ctx context.Context, selected *Account, attempt openAIWSModelAttempt) {
-	if selected == nil || attempt == (openAIWSModelAttempt{}) {
+// A socket identifies the credential, while each outgoing turn identifies
+// its own model. Never use a model echoed in an upstream error as the key.
+func (s *OpenAIGatewayService) cooldownOpenAIWSModelUnavailable(ctx context.Context, selected *Account, attempt openAIWSModelAttempt, upstreamModel string) {
+	if selected == nil || attempt == (openAIWSModelAttempt{}) || strings.TrimSpace(upstreamModel) == "" {
 		return
 	}
 	repo := s.modelUnavailableAccountRepository()
@@ -72,5 +75,5 @@ func (s *OpenAIGatewayService) disableOpenAIWSModelUnavailable(ctx context.Conte
 		}
 		account = current
 	}
-	s.disableOpenAIModelUnavailableAccount(ctx, account)
+	s.cooldownOpenAIModelUnavailable(ctx, account, upstreamModel)
 }

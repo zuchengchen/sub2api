@@ -29,12 +29,13 @@ type openAIInferenceAttempt struct {
 	account              *Account
 	inference            bool
 	modelUnavailableOnce sync.Once
-	modelDisabled        bool
+	canonicalModel       string
+	modelCooled          bool
 }
 
 // Associate account-state evidence with the credential actually sent, after
 // any recovery. A successful HTTP stream can carry a later account-level error.
-func markOpenAIUpstreamAttempt(response *http.Response, attempt *http.Request, account *Account, inference bool) {
+func markOpenAIUpstreamAttempt(response *http.Response, attempt *http.Request, account *Account, inference bool, canonicalModel string) {
 	if response == nil || response.Request == nil {
 		return
 	}
@@ -47,7 +48,7 @@ func markOpenAIUpstreamAttempt(response *http.Response, attempt *http.Request, a
 		account = nil
 	}
 	response.Request = response.Request.WithContext(context.WithValue(response.Request.Context(),
-		openAIInferenceAttemptKey{}, &openAIInferenceAttempt{account: account, inference: inference}))
+		openAIInferenceAttemptKey{}, &openAIInferenceAttempt{account: account, inference: inference, canonicalModel: canonicalModel}))
 }
 
 func openAIUpstreamHTTPAttempt(response *http.Response) (*openAIInferenceAttempt, bool) {

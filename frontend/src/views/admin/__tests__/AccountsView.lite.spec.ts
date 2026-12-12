@@ -368,6 +368,46 @@ describe('admin AccountsView lite account list', () => {
     wrapper.unmount()
   })
 
+  it('adds, expires and clears model cooldowns while the GPT account stays active', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-20T00:00:00Z'))
+    vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const page = { total: 1, pages: 1 }
+    const withCooldown = (reset: string) => ({
+      ...listRow,
+      extra: {
+        model_rate_limits: {
+          'gpt-5.2': {
+            reason: 'openai_model_unavailable',
+            rate_limited_at: '2026-11-20T00:00:00Z',
+            rate_limit_reset_at: reset
+          }
+        }
+      }
+    })
+    listAccounts.mockResolvedValueOnce({ ...page, items: [{ ...listRow }] })
+    listWithEtag
+      .mockResolvedValueOnce({ notModified: false, etag: 'added', data: { ...page, items: [withCooldown('2026-11-20T00:05:30Z')] } })
+      .mockResolvedValueOnce({ notModified: false, etag: 'renewed', data: { ...page, items: [withCooldown('2026-11-20T00:40:00Z')] } })
+      .mockResolvedValueOnce({ notModified: false, etag: 'cleared', data: { ...page, items: [listRow] } })
+    const wrapper = mountView(true, true)
+    await flushPromises()
+    const status = () => wrapper.getComponent(AccountStatusIndicator)
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(status().text()).toContain('gpt-5.2')
+    expect(status().text()).toContain('admin.accounts.status.modelUnavailable')
+    expect(status().get('.badge').text()).toBe('admin.accounts.status.active')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(status().text()).not.toContain('gpt-5.2')
+    expect(listWithEtag).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(240_000)
+    expect(status().text()).toContain('gpt-5.2')
+    await vi.advanceTimersByTimeAsync(300_000)
+    expect(status().text()).not.toContain('gpt-5.2')
+    expect(status().get('.badge').text()).toBe('admin.accounts.status.active')
+    wrapper.unmount()
+  })
+
   it('updates GPT 401 errors and recovery without replacing the row on the five-minute poll', async () => {
     vi.useFakeTimers()
     vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)

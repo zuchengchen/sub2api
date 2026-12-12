@@ -94,7 +94,7 @@ func (s *OpenAIGatewayService) ForwardGrokVoice(ctx context.Context, c *gin.Cont
 		proxyURL = account.Proxy.URL()
 	}
 	started := time.Now()
-	resp, err := s.doOpenAIModelUpstream(req, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(req, proxyURL, account, baseEndpoint)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(started).Milliseconds())
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
@@ -144,6 +144,7 @@ type GrokRealtimeUpstream struct {
 	conn         openAIWSClientConn
 	account      *Account
 	modelAttempt openAIWSModelAttempt
+	model        string
 }
 
 // GrokRealtimeDialError preserves an HTTP status returned before WebSocket
@@ -177,7 +178,8 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	}
 	u.Scheme = "wss"
 	q := u.Query()
-	q.Set("model", firstNonEmpty(model, "grok-voice-latest"))
+	model = firstNonEmpty(model, "grok-voice-latest")
+	q.Set("model", model)
 	u.RawQuery = q.Encode()
 	headers := http.Header{"Authorization": []string{"Bearer " + token}}
 	if account.IsGrokOAuth() && isGrokCLIProxyTarget(u.String()) {
@@ -198,11 +200,11 @@ func (s *OpenAIGatewayService) OpenGrokRealtime(ctx context.Context, account *Ac
 	if err != nil {
 		var handshake *openAIWSHandshakeError
 		if status >= http.StatusBadRequest && errors.As(err, &handshake) && handshake != nil && grokErrorHasFixedModelMessage(handshake.Body) {
-			s.disableOpenAIWSModelUnavailable(ctx, selected, attempt.verified(conn, err))
+			s.cooldownOpenAIWSModelUnavailable(ctx, selected, attempt.verified(conn, err), model)
 		}
 		return nil, &GrokRealtimeDialError{StatusCode: status, Err: err}
 	}
-	return &GrokRealtimeUpstream{conn: conn, account: selected, modelAttempt: attempt.verified(conn, nil)}, nil
+	return &GrokRealtimeUpstream{conn: conn, account: selected, modelAttempt: attempt.verified(conn, nil), model: model}, nil
 }
 
 // HandleGrokRealtimeUpstreamError applies the shared Grok account policy to a
@@ -241,7 +243,7 @@ func (s *OpenAIGatewayService) ProxyGrokRealtimeConn(ctx context.Context, c *gin
 				eventType := gjson.GetBytes(msg, "type").Str
 				if (eventType == "error" || eventType == "response.failed") && grokErrorHasFixedModelMessage(msg) {
 					modelErrorObserved = true
-					s.disableOpenAIWSModelUnavailable(ctx, upstream.account, upstream.modelAttempt)
+					s.cooldownOpenAIWSModelUnavailable(ctx, upstream.account, upstream.modelAttempt, upstream.model)
 				}
 			}
 			if writeErr := client.Write(ctx, coderws.MessageText, msg); writeErr != nil {

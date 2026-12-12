@@ -98,5 +98,10 @@ func (s *OpenAIGatewayService) handleOpenAIHTTPAccountUpstreamError(ctx context.
 		s.recordOpenAIFreePlan(ctx, account)
 		return true
 	}
+	if account.IsOpenAICompatible() && s.modelUnavailableAccountRepository() != nil && isOpenAIRequestScopedModelError(response.StatusCode, body) {
+		// Share the verified attempt and sync.Once with the terminal writer.
+		s.observeOpenAIHTTPModelUnavailable(response, response.StatusCode, body)
+		return false
+	}
 	return s.handleOpenAIAccountUpstreamError(ctx, account, response.StatusCode, response.Header, body, model...)
 }

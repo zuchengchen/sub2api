@@ -45,6 +45,57 @@ func (r *modelNotFoundAccountRepoStub) SetModelRateLimit(ctx context.Context, id
 	return r.modelRateLimitErr
 }
 
+func TestOpenAIModelCooldownSharesVerifiedHTTPAttempt(t *testing.T) {
+	for _, scenario := range []string{"rejected", "redirected", "reauthorized", "unverified", "no model"} {
+		t.Run(scenario, func(t *testing.T) {
+			account := openAIModelNotFoundTempAccount()
+			account.Credentials["model_mapping"] = map[string]any{"alias": "target", "target": "unrelated"}
+			account.Credentials["api_key"] = "synthetic"
+			store := newOpenAIModelUnavailableAccountRepo(account)
+			legacy := &modelNotFoundAccountRepoStub{}
+			svc := &OpenAIGatewayService{accountRepo: store, rateLimitService: &RateLimitService{accountRepo: legacy}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://example.test/v1/responses", nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer synthetic")
+			resp := &http.Response{StatusCode: http.StatusNotFound, Request: req.Clone(ctx)}
+			target := account.GetMappedModel("alias")
+			require.Equal(t, "target", target)
+			switch scenario {
+			case "redirected":
+				resp.Request.URL.Host = "other.test"
+			case "reauthorized":
+				store.accounts[0].Credentials["api_key"] = "replacement"
+			case "no model":
+				target = ""
+			}
+			markOpenAIUpstreamAttempt(resp, req, account, true, target)
+			if scenario == "unverified" {
+				markOpenAIModelUnverifiedResponse(resp)
+			}
+			cancel()
+			body := []byte(`{"error":{"type":"invalid_request_error","code":"model_not_found","message":"model not found: unrelated"}}`)
+			require.False(t, svc.handleOpenAIInferenceHTTPError(ctx, account, resp, body, target))
+			// The generic policy and the terminal writer also see the same error.
+			require.False(t, svc.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, target))
+			require.Equal(t, scenario == "rejected", svc.cooldownOpenAIHTTPModelUnavailable(resp))
+			require.Empty(t, legacy.modelRateLimitCalls)
+			require.Zero(t, legacy.tempCalls)
+			current := &store.accounts[0]
+			require.True(t, current.IsSchedulable())
+			require.Nil(t, current.modelRateLimitResetAt("alias"))
+			require.Nil(t, current.modelRateLimitResetAt("unrelated"))
+			if scenario == "rejected" {
+				require.NotNil(t, current.modelRateLimitResetAt("target"))
+				require.Equal(t, []string{"target"}, store.models)
+			} else {
+				require.Nil(t, current.modelRateLimitResetAt("target"))
+			}
+		})
+	}
+}
+
 func TestRateLimitService_HandleUpstreamError_ModelNotFoundUsesModelRateLimit(t *testing.T) {
 	repo := &modelNotFoundAccountRepoStub{}
 	svc := &RateLimitService{accountRepo: repo}

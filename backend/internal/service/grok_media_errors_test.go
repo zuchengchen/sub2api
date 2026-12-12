@@ -144,29 +144,29 @@ func TestGrokMediaModelUnavailableForwarding(t *testing.T) {
 		changeRequest bool
 		removeRequest bool
 		wantText      string
-		disable       bool
+		cooldown      bool
 		failover      bool
 	}{
-		{name: "image xAI flat error", endpoint: "image", status: 400, body: flat, wantText: fixed, disable: true},
-		{name: "voice nested error", endpoint: "voice", status: 400, body: nested, wantText: fixed, disable: true},
-		{name: "retryable 503 from the sending credential", endpoint: "voice", status: 503, body: nested, disable: true, failover: true},
-		{name: "retryable 429 from the sending credential", endpoint: "image", status: 429, body: flat, disable: true, failover: true},
+		{name: "image xAI flat error", endpoint: "image", status: 400, body: flat, wantText: fixed, cooldown: true},
+		{name: "voice nested error", endpoint: "voice", status: 400, body: nested, wantText: fixed, cooldown: true},
+		{name: "retryable 503 from the sending credential", endpoint: "voice", status: 503, body: nested, cooldown: true, failover: true},
+		{name: "retryable 429 from the sending credential", endpoint: "image", status: 429, body: flat, cooldown: true, failover: true},
 		{name: "retryable wide model hint", endpoint: "image", status: 503, body: `{"error":{"code":"model_not_found","message":"other detail"}}`, failover: true},
-		{name: "image rejection precedes empty output retry", endpoint: "image", status: 200, body: nested, disable: true, failover: true},
-		{name: "video status error", endpoint: "content", status: 400, body: nested, wantText: fixed, disable: true},
-		{name: "video credentialed content error", endpoint: "content", status: 400, body: flat, statusLookup: `{"status":"completed"}`, wantText: fixed, disable: true},
+		{name: "image rejection precedes empty output retry", endpoint: "image", status: 200, body: nested, cooldown: true, failover: true},
+		{name: "video status error", endpoint: "content", status: 400, body: nested, wantText: fixed},
+		{name: "video credentialed content error", endpoint: "content", status: 400, body: flat, statusLookup: `{"status":"completed"}`, wantText: fixed},
 		{name: "video signed CDN lacks credential", endpoint: "content", status: 400, body: flat, statusLookup: `{"status":"done","video":{"url":"https://vidgen.x.ai/signed-token/xai-video-task-1.mp4"}}`, wantText: fixed},
-		{name: "video download forwards credentialed JSON error", endpoint: "content", status: 200, body: nested, statusLookup: `{"status":"completed"}`, wantText: fixed, disable: true},
-		{name: "video range rejection forwards JSON", endpoint: "content", status: 416, body: nested, statusLookup: `{"status":"completed"}`, wantText: fixed, disable: true},
+		{name: "video download forwards credentialed JSON error", endpoint: "content", status: 200, body: nested, statusLookup: `{"status":"completed"}`, wantText: fixed},
+		{name: "video range rejection forwards JSON", endpoint: "content", status: 416, body: nested, statusLookup: `{"status":"completed"}`, wantText: fixed},
 		{name: "video partial download content", endpoint: "content", status: 206, body: nested, statusLookup: `{"status":"completed"}`, wantText: fixed},
-		{name: "successful voice status with explicit error", endpoint: "voice", status: 200, body: flat, wantText: fixed, disable: true},
-		{name: "failed video in successful status response", endpoint: "video", status: 200, body: `{"request_id":"task-1","status":"failed","error":{"message":"` + fixed + `"}}`, wantText: fixed, disable: true},
+		{name: "successful voice status with explicit error", endpoint: "voice", status: 200, body: flat, wantText: fixed, cooldown: true},
+		{name: "failed video in successful status response", endpoint: "video", status: 200, body: `{"request_id":"task-1","status":"failed","error":{"message":"` + fixed + `"}}`, wantText: fixed},
 		{name: "voice transcript contains message", endpoint: "voice", status: 200, body: `{"text":"` + fixed + `"}`, wantText: fixed},
 		{name: "voice transcript with quoted diagnostic", endpoint: "voice", status: 200, body: `{"text":"transcript","error":{"message":"` + fixed + `"}}`, wantText: fixed},
 		{name: "voice audio bytes", endpoint: "voice", status: 200, body: nested, contentType: "audio/mpeg", wantText: fixed},
 		{name: "generated image caption", endpoint: "image", status: 200, body: `{"data":[{"url":"https://example.test/image.png","revised_prompt":"` + fixed + `"}]}`, wantText: fixed},
 		{name: "configured message originates locally", endpoint: "image", status: 400, body: `{"code":"model_not_found","error":"upstream detail"}`, configured: fixed, wantText: fixed},
-		{name: "upstream fixed message replaced locally", endpoint: "image", status: 400, body: flat, configured: "custom text", wantText: "custom text", disable: true},
+		{name: "upstream fixed message replaced locally", endpoint: "image", status: 400, body: flat, configured: "custom text", wantText: "custom text", cooldown: true},
 		{name: "different final authentication", endpoint: "voice", status: 400, body: nested, changeRequest: true, wantText: fixed},
 		{name: "unverified final request", endpoint: "image", status: 400, body: flat, removeRequest: true, wantText: fixed},
 		{name: "duplicate error fields", endpoint: "image", status: 400, body: `{"error":"` + fixed + `","error":"other error"}`, wantText: fixed},
@@ -226,10 +226,15 @@ func TestGrokMediaModelUnavailableForwarding(t *testing.T) {
 				require.Equal(t, tc.status, written.Code)
 				require.Contains(t, written.Body.String(), tc.wantText)
 			}
-			require.Equal(t, !tc.disable, repo.accounts[0].IsSchedulable())
-			if tc.disable {
+			require.True(t, repo.accounts[0].IsSchedulable())
+			if tc.cooldown {
 				require.Len(t, repo.attempts, 1)
 				require.Equal(t, account.ID, repo.attempts[0].ID)
+				model := "grok-imagine-image"
+				if tc.endpoint == "voice" {
+					model = "stt"
+				}
+				repo.requireModelCooldown(t, model)
 			} else {
 				require.Empty(t, repo.attempts)
 			}
@@ -240,10 +245,10 @@ func TestGrokMediaModelUnavailableForwarding(t *testing.T) {
 func TestGrokRealtimeModelUnavailableRawEvents(t *testing.T) {
 	const fixed = OpenAIModelUnavailableClientMessage
 	for _, tc := range []struct {
-		name    string
-		frames  []string
-		token   string
-		disable bool
+		name     string
+		frames   []string
+		token    string
+		cooldown bool
 	}{
 		{"fixed error delivered twice", []string{`{"type":"error","error":{"message":"` + fixed + `"}}`, `{"type":"response.failed","response":{"status":"failed","error":{"message":"` + fixed + `"}}}`}, "upstream-key", true},
 		{"xAI flat error event", []string{`{"type":"error","error":"` + fixed + `","code":"model_not_found"}`}, "upstream-key", true},
@@ -284,9 +289,9 @@ func TestGrokRealtimeModelUnavailableRawEvents(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			require.Equal(t, !tc.disable, repo.accounts[0].IsSchedulable())
-			if tc.disable {
-				require.Len(t, repo.attempts, 1)
+			require.True(t, repo.accounts[0].IsSchedulable())
+			if tc.cooldown {
+				repo.requireModelCooldown(t, "grok-voice-latest")
 			} else {
 				require.Empty(t, repo.attempts)
 			}
@@ -302,12 +307,12 @@ func TestGrokRealtimeModelUnavailableHandshake(t *testing.T) {
 		changedHop   bool
 		refresh      bool
 		changedRoute bool
-		disable      bool
+		cooldown     bool
 	}{
-		{name: "verified provider handshake error", body: raw, disable: true},
+		{name: "verified provider handshake error", body: raw, cooldown: true},
 		{name: "different final handshake", body: raw, changedHop: true},
 		{name: "transport diagnostic", body: `{"error":"other error","code":"model_not_found"}`},
-		{name: "new persisted Grok bearer used to dial", body: raw, refresh: true, disable: true},
+		{name: "new persisted Grok bearer used to dial", body: raw, refresh: true, cooldown: true},
 		{name: "new bearer belongs to a changed model mapping", body: raw, refresh: true, changedRoute: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -335,9 +340,9 @@ func TestGrokRealtimeModelUnavailableHandshake(t *testing.T) {
 			var rejected *GrokRealtimeDialError
 			require.ErrorAs(t, err, &rejected)
 			require.Equal(t, http.StatusNotFound, rejected.StatusCode)
-			require.Equal(t, !tc.disable, repo.accounts[0].IsSchedulable())
-			if tc.disable {
-				require.Len(t, repo.attempts, 1)
+			require.True(t, repo.accounts[0].IsSchedulable())
+			if tc.cooldown {
+				repo.requireModelCooldown(t, "grok-voice-latest")
 			} else {
 				require.Empty(t, repo.attempts)
 			}

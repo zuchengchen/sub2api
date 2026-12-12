@@ -51,6 +51,35 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
+  it('keeps the account active and shows a model rejection only until its deadline', async () => {
+    const reset = '2026-12-12T03:35:27Z'
+    const account = makeAccount({
+      platform: 'openai',
+      extra: {
+        allow_overages: true,
+        model_rate_limits: {
+          'gpt-5.2': {
+            rate_limited_at: '2026-12-12T03:05:27Z',
+            rate_limit_reset_at: reset,
+            reason: 'openai_model_unavailable'
+          }
+        }
+      }
+    })
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account, now: Date.parse(reset) - 1000 },
+      global: { stubs: { Icon: true } }
+    })
+    expect(wrapper.get('.badge-success').text()).toBe('admin.accounts.status.active')
+    expect(wrapper.text()).toContain('gpt-5.2')
+    expect(wrapper.text()).toContain('admin.accounts.status.modelUnavailableUntil')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.modelRateLimitedUntil')
+    expect(wrapper.text()).not.toContain('admin.accounts.status.modelCreditOveragesUntil')
+    await wrapper.setProps({ now: Date.parse(reset) })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+    wrapper.unmount()
+  })
+
   it('shows an inactive OpenAI account even if previous cooldowns are still present', () => {
     const wrapper = mount(AccountStatusIndicator, {
       props: {

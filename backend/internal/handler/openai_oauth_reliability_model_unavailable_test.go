@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -84,18 +85,22 @@ func (u *oauthReliabilityModelHandlerUpstream) calls() ([]int64, []string) {
 
 type oauthReliabilityModelAccountRepo struct {
 	openAIImagesFailoverAccountRepo
-	disableCalls []int64
+	disableCalls  []int64
+	cooldownCalls []int64
 }
 
-func (r *oauthReliabilityModelAccountRepo) DisableOpenAIModelUnavailableIfUnchanged(_ context.Context, attempted *service.Account) (bool, error) {
+func (r *oauthReliabilityModelAccountRepo) SetOpenAIModelCooldownIfUnchanged(_ context.Context, attempted *service.Account, model string, until time.Time, reason string) (bool, error) {
 	for i := range r.accounts {
 		account := &r.accounts[i]
 		if account.ID == attempted.ID && account.Schedulable && account.Type == attempted.Type &&
 			account.Platform == attempted.Platform && reflect.DeepEqual(account.Credentials, attempted.Credentials) &&
 			reflect.DeepEqual(account.ProxyID, attempted.ProxyID) &&
 			reflect.DeepEqual(service.OpenAIModelUnavailableRoute(account), service.OpenAIModelUnavailableRoute(attempted)) {
-			account.Status, account.Schedulable = service.AccountStatusInactive, false
-			r.disableCalls = append(r.disableCalls, account.ID)
+			account.Extra = maps.Clone(account.Extra)
+			account.Extra["model_rate_limits"] = map[string]any{
+				model: map[string]any{"rate_limit_reset_at": until.UTC().Format(time.RFC3339Nano), "reason": reason},
+			}
+			r.cooldownCalls = append(r.cooldownCalls, account.ID)
 			return true, nil
 		}
 	}
@@ -117,17 +122,21 @@ func (r *oauthReliabilityModelAccountRepo) SetError(_ context.Context, id int64,
 func (r *oauthReliabilityModelAccountRepo) requireHealthy(t *testing.T) {
 	t.Helper()
 	require.Empty(t, r.disableCalls)
+	require.Empty(t, r.cooldownCalls)
 	for _, account := range r.accounts {
 		require.True(t, account.IsSchedulable(), "account %d", account.ID)
 	}
 }
 
-func (r *oauthReliabilityModelAccountRepo) requireFirstDisabled(t *testing.T) {
+func (r *oauthReliabilityModelAccountRepo) requireOnlyFirstModelCooled(t *testing.T) {
 	t.Helper()
-	require.Equal(t, []int64{r.accounts[0].ID}, r.disableCalls)
-	require.Equal(t, service.AccountStatusInactive, r.accounts[0].Status)
-	require.False(t, r.accounts[0].Schedulable)
-	require.True(t, r.accounts[1].IsSchedulable())
+	require.Empty(t, r.disableCalls)
+	require.Equal(t, []int64{r.accounts[0].ID}, r.cooldownCalls)
+	require.Equal(t, service.StatusActive, r.accounts[0].Status)
+	require.True(t, r.accounts[0].Schedulable)
+	require.False(t, r.accounts[0].IsSchedulableForModel("gpt-5.6-sol"))
+	require.True(t, r.accounts[0].IsSchedulableForModel("gpt-5.2"))
+	require.True(t, r.accounts[1].IsSchedulableForModel("gpt-5.6-sol"))
 }
 
 func oauthReliabilityModelHandler(t *testing.T, upstream service.HTTPUpstream, passthrough, ws bool) (*OpenAIGatewayHandler, *openAIWSUsageHandlerUsageLogRepoStub) {
@@ -209,7 +218,7 @@ func oauthReliabilityRunModelHandler(h *OpenAIGatewayHandler, c *gin.Context, ro
 	}
 }
 
-func TestOAuthReliabilityModelUnavailableHandlerStopsAndDisablesOnlyRejectingAccount(t *testing.T) {
+func TestOAuthReliabilityModelUnavailableHandlerStopsAndCoolsOnlyRejectedModel(t *testing.T) {
 	for _, route := range []string{"responses", "passthrough", "chat", "messages"} {
 		for _, status := range []int{400, 401, 403, 404, 502} {
 			for _, stream := range []bool{false, true} {
@@ -221,7 +230,7 @@ func TestOAuthReliabilityModelUnavailableHandlerStopsAndDisablesOnlyRejectingAcc
 					ids, models := upstream.calls()
 					require.Equal(t, []int64{1}, ids)
 					require.Equal(t, []string{"gpt-5.6-sol"}, models)
-					repo.requireFirstDisabled(t)
+					repo.requireOnlyFirstModelCooled(t)
 					require.Equal(t, http.StatusBadRequest, recorder.Code)
 					require.Equal(t, "model_not_found", gjson.GetBytes(recorder.Body.Bytes(), "error.code").String())
 					require.Equal(t, "model", gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
@@ -331,7 +340,7 @@ func TestOAuthReliabilityModelUnavailableHandlerUnknownAndCanceledControls(t *te
 				require.Equal(t, []int64{1}, ids)
 				require.Empty(t, usage.created)
 				if !cancelRequest {
-					require.Empty(t, repo.disableCalls)
+					repo.requireHealthy(t)
 					require.Equal(t, http.StatusBadRequest, recorder.Code)
 					require.NotContains(t, recorder.Body.String(), `"code":"model_not_found"`)
 				}
@@ -340,19 +349,32 @@ func TestOAuthReliabilityModelUnavailableHandlerUnknownAndCanceledControls(t *te
 	}
 }
 
-func TestOpenAIModelUnavailableNextRequestSkipsDisabledAccount(t *testing.T) {
+func TestOpenAIModelUnavailableNextRequestSkipsOnlyRejectedModel(t *testing.T) {
 	upstream := &oauthReliabilityModelHandlerUpstream{status: http.StatusBadRequest, body: oauthReliabilityHandlerModelError, succeedSecond: true}
 	h, _, repo := oauthReliabilityModelHandlerWithAccounts(t, upstream, false, false)
 	c, first := oauthReliabilityModelRequest(t, "responses", false, context.Background())
 	h.Responses(c)
 	require.Equal(t, http.StatusBadRequest, first.Code)
-	repo.requireFirstDisabled(t)
+	repo.requireOnlyFirstModelCooled(t)
 	c, second := oauthReliabilityModelRequest(t, "responses", false, context.Background())
 	h.Responses(c)
 	require.Equal(t, http.StatusOK, second.Code, second.Body.String())
 	ids, _ := upstream.calls()
 	require.Equal(t, []int64{1, 2}, ids)
-	repo.requireFirstDisabled(t)
+	repo.requireOnlyFirstModelCooled(t)
+
+	// A different model must still be able to use the original credential.
+	upstream.status = http.StatusOK
+	upstream.body = "data: " + strings.ReplaceAll(oauthReliabilityHandlerModelSuccess, "gpt-5.6-sol", "gpt-5.2") + "\n\n"
+	repo.accounts = repo.accounts[:1]
+	c, other := oauthReliabilityModelRequestForModel(t, "responses", "gpt-5.2", false, context.Background())
+	h.Responses(c)
+	require.Equal(t, http.StatusOK, other.Code, other.Body.String())
+	ids, models := upstream.calls()
+	require.Equal(t, []int64{1, 2, 1}, ids)
+	require.Equal(t, []string{"gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.2"}, models)
+	require.Empty(t, repo.disableCalls)
+	require.Equal(t, []int64{1}, repo.cooldownCalls)
 }
 
 func TestOpenAIModelUnavailableOnAPIKeyChatUpstream(t *testing.T) {
@@ -370,7 +392,7 @@ func TestOpenAIModelUnavailableOnAPIKeyChatUpstream(t *testing.T) {
 			require.Equal(t, []int64{1}, ids)
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Equal(t, service.OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
-			repo.requireFirstDisabled(t)
+			repo.requireOnlyFirstModelCooled(t)
 			require.Empty(t, usage.created)
 		})
 	}
@@ -385,7 +407,7 @@ func TestOpenAIModelUnavailableWithoutSelectedAccount(t *testing.T) {
 	require.GreaterOrEqual(t, recorder.Code, 400)
 	ids, _ := upstream.calls()
 	require.Empty(t, ids)
-	require.Empty(t, repo.disableCalls)
+	repo.requireHealthy(t)
 }
 
 func TestOpenAIModelUnavailableInsideHTTP200JSON(t *testing.T) {
@@ -397,7 +419,7 @@ func TestOpenAIModelUnavailableInsideHTTP200JSON(t *testing.T) {
 			h.Responses(c)
 			require.Equal(t, http.StatusBadRequest, recorder.Code)
 			require.Equal(t, service.OpenAIModelUnavailableClientMessage, gjson.GetBytes(recorder.Body.Bytes(), "error.message").String())
-			repo.requireFirstDisabled(t)
+			repo.requireOnlyFirstModelCooled(t)
 		})
 	}
 }
@@ -515,7 +537,7 @@ func TestOAuthReliabilityModelUnavailableFullHandlerAfterHeadersDoesNotReplay(t 
 				oauthReliabilityRunModelHandler(h, c, route)
 				ids, _ := upstream.calls()
 				require.Equal(t, []int64{1}, ids, "a committed downstream response cannot switch credentials")
-				repo.requireFirstDisabled(t)
+				repo.requireOnlyFirstModelCooled(t)
 				require.Equal(t, http.StatusOK, recorder.Code)
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), `"param":"model"`))
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), `"code":"model_not_found"`))
@@ -539,7 +561,7 @@ func TestOAuthReliabilityModelUnavailableHTTPHandlerNeverReplaysMeteredFailure(t
 				oauthReliabilityRunModelHandler(h, c, route)
 				ids, _ := upstream.calls()
 				require.Equal(t, []int64{1}, ids)
-				repo.requireFirstDisabled(t)
+				repo.requireOnlyFirstModelCooled(t)
 				require.Equal(t, 1, strings.Count(recorder.Body.String(), "model_not_found"), "one authoritative terminal")
 				require.Len(t, usage.created, 1, "metered failure settles once")
 				log := <-usage.created
@@ -680,7 +702,7 @@ func TestOAuthReliabilityModelUnavailableNativeWSHandlerStops(t *testing.T) {
 					require.True(t, streamErr.RequestScoped)
 					require.False(t, streamErr.CountTowardsSLA)
 				} else {
-					repo.requireFirstDisabled(t)
+					repo.requireOnlyFirstModelCooled(t)
 					require.Equal(t, []int64{1}, ids)
 					require.Equal(t, []string{model}, models)
 					require.Equal(t, status, streamErr.UpstreamStatus)
@@ -735,7 +757,7 @@ func TestOAuthReliabilityModelUnavailableHTTPStatusUsageSettlesOnce(t *testing.T
 						oauthReliabilityRunModelHandler(h, c, route)
 						ids, _ := upstream.calls()
 						require.Equal(t, []int64{1}, ids, "provider-metered model rejection cannot authorize a second execution")
-						repo.requireFirstDisabled(t)
+						repo.requireOnlyFirstModelCooled(t)
 						require.Equal(t, http.StatusBadRequest, recorder.Code)
 						require.Equal(t, "model_not_found", gjson.Get(recorder.Body.String(), "error.code").String())
 						require.Equal(t, "model", gjson.Get(recorder.Body.String(), "error.param").String())
