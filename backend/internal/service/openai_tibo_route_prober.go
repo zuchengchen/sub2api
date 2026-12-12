@@ -315,6 +315,9 @@ func encodeOpenAITiboRecentSamples(samples []openAITiboRecentSample) []map[strin
 	out := make([]map[string]any, 0, len(samples))
 	for _, sample := range samples {
 		item := map[string]any{"verdict": string(sample.Verdict)}
+		if sample.Model != "" {
+			item["model"] = sample.Model
+		}
 		if !sample.At.IsZero() {
 			item["at"] = sample.At.UTC().Format(time.RFC3339Nano)
 		}
@@ -334,6 +337,7 @@ func parseOpenAITiboRecentSamples(raw any) []openAITiboRecentSample {
 	var rows []struct {
 		Verdict string    `json:"verdict"`
 		At      time.Time `json:"at"`
+		Model   string    `json:"model"`
 	}
 	if json.Unmarshal(b, &rows) != nil {
 		return nil
@@ -344,7 +348,7 @@ func parseOpenAITiboRecentSamples(raw any) []openAITiboRecentSample {
 		if verdict != openAITiboHealthy && verdict != openAITiboDegraded && verdict != openAITiboUnknown {
 			continue
 		}
-		out = append(out, openAITiboRecentSample{Verdict: verdict, At: row.At})
+		out = append(out, openAITiboRecentSample{Verdict: verdict, At: row.At, Model: row.Model})
 	}
 	if extra := len(out) - openAITiboRecentSampleLimit; extra > 0 {
 		out = append([]openAITiboRecentSample(nil), out[extra:]...)
@@ -372,13 +376,13 @@ func (s *OpenAIGatewayService) seedOpenAITiboStateLocked(state *openAITiboAccoun
 			}
 		}
 		last := samples[len(samples)-1]
-		if r.lastSampleAt.IsZero() {
+		if last.Model == openAICodexTicketDefaultModel && r.lastSampleAt.IsZero() {
 			r.lastSampleAt = last.At
 			r.lastSample = openAITiboProbeSample{verdict: last.Verdict}
 		}
 	}
 	record, ok := parseOpenAITiboVerdictRecord(raw)
-	if !ok || record.CheckedAt.After(now) || now.Sub(record.CheckedAt) > cfg.maxStale {
+	if !ok || record.Model != openAICodexTicketDefaultModel || record.CheckedAt.After(now) || now.Sub(record.CheckedAt) > cfg.maxStale {
 		return
 	}
 	r.verdict, r.checkedAt, r.flippedAt, r.persistedAt = record.Verdict, record.CheckedAt, record.FlippedAt, record.CheckedAt
@@ -681,6 +685,7 @@ type OpenAITiboRouteStatus struct {
 type OpenAITiboSampleStatus struct {
 	Verdict string     `json:"verdict"`
 	At      *time.Time `json:"at,omitempty"`
+	Model   string     `json:"model,omitempty"`
 }
 
 func openAITiboTimePtr(t time.Time) *time.Time {
@@ -722,7 +727,7 @@ func (s *OpenAIGatewayService) openAITiboRouteStatuses(account *Account, now tim
 				if !sample.Verdict.definitive() {
 					continue
 				}
-				item.RecentSamples = append(item.RecentSamples, OpenAITiboSampleStatus{Verdict: string(sample.Verdict), At: openAITiboTimePtr(sample.At)})
+				item.RecentSamples = append(item.RecentSamples, OpenAITiboSampleStatus{Verdict: string(sample.Verdict), At: openAITiboTimePtr(sample.At), Model: sample.Model})
 			}
 			item.ProbesHour, item.FlipsHour = countOpenAITiboWindow(r.probes, now), countOpenAITiboWindow(r.flips, now)
 			item.VoteWindows, item.VoteConfirmed, item.VoteRejected = r.voteWindows, r.voteConfirmed, r.voteRejected
@@ -737,12 +742,13 @@ func (s *OpenAIGatewayService) openAITiboRouteStatuses(account *Account, now tim
 			// empty dots. Read-only; never seeds state or starts probes.
 			raw := account.Extra[openAITiboVerdictExtraKey(route)]
 			samples := parseOpenAITiboRecentSamples(openAITiboExtraField(raw, "recent_samples"))
+			recordModel, _ := openAITiboExtraField(raw, "model").(string)
 			if account.IsOpenAIOAuth() {
 				samples = validOpenAIAstraSamples(raw, now)
 			}
 			for _, sample := range samples {
 				if sample.Verdict.definitive() {
-					item.RecentSamples = append(item.RecentSamples, OpenAITiboSampleStatus{Verdict: string(sample.Verdict), At: openAITiboTimePtr(sample.At)})
+					item.RecentSamples = append(item.RecentSamples, OpenAITiboSampleStatus{Verdict: string(sample.Verdict), At: openAITiboTimePtr(sample.At), Model: firstNonEmpty(sample.Model, recordModel)})
 				}
 			}
 		}

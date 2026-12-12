@@ -170,28 +170,29 @@ type nativeTrafficClientRow struct {
 	Identity      string          `json:"synthetic_identity"`
 }
 type nativeTrafficHarness struct {
-	rejectRemaining      int
-	rejectBody           json.RawMessage
-	sseRejectNext        bool
-	sseRejectAfterOutput bool
-	clients              []nativeTrafficClientRow
-	t                    *testing.T
-	server, upstream     *httptest.Server
-	store                *nativeTrafficStore
-	policy               *nativeTrafficPolicy
-	mu                   sync.Mutex
-	rows                 []nativeTrafficRow
-	results              []*service.OpenAIForwardResult
-	routes               int
-	errors               []string
-	truncateNext         bool
-	sparseTerminalOutput string                    // Test-only fixture: absent or empty terminal, done items unchanged.
-	metadataEvents       bool                      // Test-only numbered non-output notifications interleaved with output.
-	pureToolSecondRound  bool                      // Test-only fixture: no new opaque item in the middle tool turn.
-	outputOverrides      map[int][]json.RawMessage // Test-only complete assistant output fixtures.
-	modelOverride        string                    // Test-only explicit upstream model; default remains gpt-6-astra.
-	responsesLite        bool
-	toolChoice           string
+	rejectRemaining       int
+	rejectBody            json.RawMessage
+	sseRejectNext         bool
+	sseRejectAfterOutput  bool
+	clients               []nativeTrafficClientRow
+	t                     *testing.T
+	server, upstream      *httptest.Server
+	store                 *nativeTrafficStore
+	policy                *nativeTrafficPolicy
+	mu                    sync.Mutex
+	rows                  []nativeTrafficRow
+	results               []*service.OpenAIForwardResult
+	routes                int
+	errors                []string
+	truncateNext          bool
+	sparseTerminalOutput  string                    // Test-only fixture: absent or empty terminal, done items unchanged.
+	metadataEvents        bool                      // Test-only numbered non-output notifications interleaved with output.
+	pureToolSecondRound   bool                      // Test-only fixture: no new opaque item in the middle tool turn.
+	outputOverrides       map[int][]json.RawMessage // Test-only complete assistant output fixtures.
+	modelOverride         string                    // Client-requested model, defaulting to gpt-6-astra.
+	responseModelOverride string                    // Simulate an upstream that reports a different model.
+	responsesLite         bool
+	toolChoice            string
 }
 
 func nativeTrafficJSON(v any) json.RawMessage {
@@ -246,9 +247,9 @@ func newNativeTrafficHarness(t *testing.T, mode string, decorators ...func(servi
 		}
 		h.mu.Lock()
 		round := len(h.rows) + 1
-		model := h.modelOverride
+		model := h.responseModelOverride
 		if model == "" {
-			model = "gpt-6-astra"
+			model = gjson.GetBytes(body, "model").String()
 		}
 		output := nativeTrafficOutput(round)
 		if h.pureToolSecondRound && round == 2 {
@@ -764,14 +765,27 @@ func (h *nativeTrafficHarness) snapshot() ([]nativeTrafficRow, int, int, int) {
 }
 
 func TestNativeReasoningReplayTrafficAcceptance(t *testing.T) {
-	testNativeReasoningReplayTrafficAcceptance(t, "gpt-6-astra", "NATIVE_REASONING_REPLAY_TRAFFIC_CANDIDATE_DIR")
+	testNativeReasoningReplayTrafficAcceptance(t, "gpt-6-astra", "gpt-6.3-astra", "NATIVE_REASONING_REPLAY_TRAFFIC_CANDIDATE_DIR")
 }
 
 func TestGPT61SolChatCacheTrafficAcceptance(t *testing.T) {
-	testNativeReasoningReplayTrafficAcceptance(t, "gpt-6.1-sol", "GPT61_SOL_CHAT_CACHE_TRAFFIC_CANDIDATE_DIR")
+	testNativeReasoningReplayTrafficAcceptance(t, "gpt-6.1-sol", "gpt-6.1-sol", "GPT61_SOL_CHAT_CACHE_TRAFFIC_CANDIDATE_DIR")
 }
 
-func testNativeReasoningReplayTrafficAcceptance(t *testing.T, model, captureEnv string) {
+func TestNativeReasoningReplayRejectsMismatchedAstraUpstreamModel(t *testing.T) {
+	h := newNativeTrafficHarness(t, "replay")
+	h.mu.Lock()
+	h.responseModelOverride = "gpt-6-astra"
+	h.mu.Unlock()
+	_, err := h.call(nativeTrafficInitialHistory(), false, "")
+	require.NoError(t, err)
+	rows, _, _, puts := h.snapshot()
+	require.Len(t, rows, 1)
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(rows[0].Body, "model").String())
+	require.Zero(t, puts, "the reported model must match the sent model before publishing native output")
+}
+
+func testNativeReasoningReplayTrafficAcceptance(t *testing.T, model, upstreamModel, captureEnv string) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	dir := os.Getenv(captureEnv)
@@ -795,7 +809,10 @@ func testNativeReasoningReplayTrafficAcceptance(t *testing.T, model, captureEnv 
 			rows, _, _, _ := h.snapshot()
 			require.NotEmpty(t, rows, "each scenario must send an actual upstream request")
 			for _, row := range rows {
-				require.Equal(t, model, gjson.GetBytes(row.Body, "model").String(), "the production outgoing model must match the matrix under test")
+				require.Equal(t, upstreamModel, gjson.GetBytes(row.Body, "model").String(), "every upstream attempt must send the routed model")
+			}
+			for _, client := range h.clientEvidence() {
+				require.Equal(t, model, gjson.GetBytes(client.Request, "model").String(), "each client turn must request the original model")
 			}
 		})
 		return h
@@ -848,6 +865,8 @@ func testNativeReasoningReplayTrafficAcceptance(t *testing.T, model, captureEnv 
 			require.Len(t, results, 5)
 			for _, result := range results {
 				require.NotNil(t, result)
+				require.Equal(t, model, result.Model)
+				require.Equal(t, upstreamModel, result.UpstreamResponseModel)
 				require.Equal(t, 101, result.Usage.InputTokens)
 				require.Equal(t, 31, result.Usage.CacheReadInputTokens)
 				require.Equal(t, 17, result.Usage.OutputTokens)

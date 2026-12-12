@@ -24,19 +24,22 @@ func gpt62ChatCachePolicy() *gpt61ScopeHTTPPolicy {
 func TestGPT62ChatCacheHTTPModelUsers(t *testing.T) {
 	longPrefix := strings.Repeat("Reference data. ", 1<<16) // 1 MiB of fixed system context.
 	for _, tc := range []struct {
-		name, model string
-		user        int64
-		stream      bool
-		replay      bool
-		prefix      string
+		name, model, upstream string
+		user                  int64
+		stream                bool
+		replay                bool
+		prefix                string
 	}{
-		{"astra_stream", "gpt-6.2-astra", 101, true, true, ""},
-		{"astra_buffered_long_context", "gpt-6.2-astra", 102, false, true, longPrefix},
-		{"sol_stream", "gpt-6.2-sol", 101, true, true, ""},
-		{"sol_buffered", "gpt-6.2-sol", 101, false, true, ""},
-		{"different_model_list", "gpt-6.2-sol", 102, true, false, ""},
-		{"unlisted_user", "gpt-6.2-astra", 103, false, false, ""},
-		{"unlisted_model", "gpt-6.1-sol", 101, true, false, ""},
+		{"astra_stream", "gpt-6.2-astra", "gpt-6.3-astra", 101, true, true, ""},
+		{"astra_effort", "gpt-6.2-astra-high", "gpt-6.3-astra", 101, true, true, ""},
+		{"astra_buffered_long_context", "gpt-6.2-astra", "gpt-6.3-astra", 102, false, true, longPrefix},
+		{"sol_stream", "gpt-6.2-sol", "gpt-6.2-sol", 101, true, true, ""},
+		{"sol_buffered", "gpt-6.2-sol", "gpt-6.2-sol", 101, false, true, ""},
+		{"different_model_list", "gpt-6.2-sol", "gpt-6.2-sol", 102, true, false, ""},
+		{"unlisted_user", "gpt-6.2-astra", "gpt-6.3-astra", 103, false, false, ""},
+		{"direct_astra63_no_legacy_grant", "gpt-6.3-astra", "gpt-6.3-astra", 101, true, false, ""},
+		{"astra60_no_astra62_grant", "gpt-6-astra", "gpt-6.3-astra", 101, false, false, ""},
+		{"unlisted_model", "gpt-6.1-sol", "gpt-6.1-sol", 101, true, false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newGPT61ScopeHTTPHarness(t, gpt62ChatCachePolicy(), nil, "")
@@ -56,7 +59,7 @@ func TestGPT62ChatCacheHTTPModelUsers(t *testing.T) {
 			for round := range 3 {
 				assistant, row, err := h.callWithRequest(history, tc.model, tc.stream, who, decorate)
 				require.NoError(t, err)
-				require.Equal(t, tc.model, gjson.GetBytes(row.Body, "model").String())
+				require.Equal(t, tc.upstream, gjson.GetBytes(row.Body, "model").String())
 				if tc.prefix != "" {
 					require.True(t, strings.Contains(string(row.Body), strings.TrimSpace(tc.prefix)), "the long system prefix must reach the upstream")
 				}

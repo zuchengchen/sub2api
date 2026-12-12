@@ -90,6 +90,10 @@ func TestGPT62CodexCatalogUsesOfficialMetadata(t *testing.T) {
 
 func TestGPT62ForwardAcrossHTTPEntrypoints(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+		wantModel := model
+		if model == "gpt-6.2-astra" {
+			wantModel = "gpt-6.3-astra"
+		}
 		for _, route := range []string{"responses", "chat", "messages"} {
 			for _, stream := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/stream=%t", model, route, stream), func(t *testing.T) {
@@ -106,7 +110,7 @@ func TestGPT62ForwardAcrossHTTPEntrypoints(t *testing.T) {
 					body, err = sjson.SetBytes(body, path, "max")
 					require.NoError(t, err)
 					original := bytes.Clone(body)
-					upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_fixture", model)}
+					upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_fixture", wantModel)}
 					svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
 					c, recorder := oauthReliabilityContractContext("/v1/"+route, body)
 					result, err := oauthReliabilityContractForward(svc, c, newOpenAIOAuthNamespaceTestAccount(), route, body)
@@ -114,7 +118,7 @@ func TestGPT62ForwardAcrossHTTPEntrypoints(t *testing.T) {
 					require.NotNil(t, result)
 					require.Equal(t, http.StatusOK, recorder.Code)
 					require.Len(t, upstream.bodies, 1)
-					require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+					require.Equal(t, wantModel, gjson.GetBytes(upstream.lastBody, "model").String())
 					require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 					require.Equal(t, original, body)
 				})
@@ -141,8 +145,12 @@ func TestGPT62APIKeyAliasesDisableResponsesLite(t *testing.T) {
 
 func TestGPT62APIKeyChatToolsUseResponses(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+		wantModel := model
+		if model == "gpt-6.2-astra" {
+			wantModel = "gpt-6.3-astra"
+		}
 		body := []byte(fmt.Sprintf(`{"model":%q,"stream":false,"reasoning_effort":"max","messages":[{"role":"user","content":"Read fixture"},{"role":"assistant","tool_calls":[{"id":"call_gpt62","type":"function","function":{"name":"read","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_gpt62","content":"fixture content"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{}}}}]}`, model))
-		upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_apikey", model)}
+		upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_apikey", wantModel)}
 		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream}
 		c, recorder := oauthReliabilityContractContext("/v1/chat/completions", body)
 		result, err := svc.ForwardAsChatCompletions(c.Request.Context(), c, rawGPT56ResponsesAPIKeyAccount(model, model), body, "", "")
@@ -150,7 +158,7 @@ func TestGPT62APIKeyChatToolsUseResponses(t *testing.T) {
 		require.NotNil(t, result)
 		require.Equal(t, http.StatusOK, recorder.Code)
 		require.Equal(t, "/v1/responses", upstream.lastReq.URL.Path)
-		require.Equal(t, model, gjson.GetBytes(upstream.lastBody, "model").String())
+		require.Equal(t, wantModel, gjson.GetBytes(upstream.lastBody, "model").String())
 		require.Equal(t, "max", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 		require.Equal(t, "read", gjson.GetBytes(upstream.lastBody, "tools.0.name").String())
 		require.Equal(t, "call_gpt62", gjson.GetBytes(upstream.lastBody, `input.#(type=="function_call").call_id`).String())

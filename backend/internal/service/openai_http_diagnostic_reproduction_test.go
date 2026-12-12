@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // These requests reproduce the stored single-turn HTTP conditions without
@@ -24,11 +25,12 @@ func TestDiagnosticOAuthHTTPAcceptanceRequestPreservation(t *testing.T) {
 				body, err := os.ReadFile(filepath.Join("testdata", "diagnostic_http_responses", fixture+".request.json"))
 				require.NoError(t, err)
 				sent := diagnosticForwardHTTPFixture(t, body, client)
-				var before, after map[string]json.RawMessage
-				require.NoError(t, json.Unmarshal(body, &before))
+				var expected, after map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(body, &expected))
 				require.NoError(t, json.Unmarshal(sent, &after))
-				for key, value := range before {
-					require.JSONEq(t, string(value), string(after[key]), "modified input field %s", key)
+				expected["model"] = json.RawMessage(`"gpt-6.3-astra"`)
+				for key, value := range expected {
+					require.JSONEq(t, string(value), string(after[key]), "unexpected upstream field %s", key)
 				}
 				require.JSONEq(t, `["reasoning.encrypted_content"]`, string(after["include"]))
 				// 官方 builder 总会序列化这几个字段（ensureCodexResponsesDefaults）；
@@ -43,12 +45,12 @@ func TestDiagnosticOAuthHTTPAcceptanceRequestPreservation(t *testing.T) {
 				}
 				var added []string
 				for key := range after {
-					if _, exists := before[key]; !exists {
+					if _, exists := expected[key]; !exists {
 						require.True(t, allowedAdded[key], "unexpected injected field %s", key)
 						added = append(added, key)
 					}
 				}
-				t.Logf("core boundary: %s; all input fields preserved; added fields=%v", fixture, added)
+				t.Logf("fixture %s routed to gpt-6.3-astra with added fields %v", fixture, added)
 			})
 		}
 	}
@@ -57,14 +59,23 @@ func TestDiagnosticOAuthHTTPAcceptanceRequestPreservation(t *testing.T) {
 func TestDiagnosticOAuthHTTPExplicitToolsAndIncludePreservation(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-6-astra","instructions":"Preserve 中文 <tag> & literal input.","input":[{"role":"user","content":[{"type":"input_text","text":"Compute the fixture value."}]}],"reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"fixture_math","description":"Compute a fixture expression.","parameters":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"],"additionalProperties":false},"strict":true}],"tool_choice":"auto","parallel_tool_calls":false,"include":["message.output_text.logprobs","reasoning.encrypted_content"],"text":{"format":{"type":"text"},"verbosity":"medium"},"store":false,"stream":true}`)
-	sent := diagnosticForwardHTTPFixture(t, body, "generic")
-	var before, after map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(body, &before))
-	require.NoError(t, json.Unmarshal(sent, &after))
-	for _, field := range []string{"input", "instructions", "reasoning", "tools", "tool_choice", "parallel_tool_calls", "include", "text", "model", "store", "stream"} {
-		require.JSONEq(t, string(before[field]), string(after[field]), "modified input field %s", field)
+	for _, model := range []string{"gpt-6-astra", "gpt-6.2-astra", "gpt-5.4"} {
+		t.Run(model, func(t *testing.T) {
+			request := ReplaceModelInBody(body, model)
+			sent := diagnosticForwardHTTPModelFixture(t, request, "generic", model)
+			var expected, after map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(request, &expected))
+			require.NoError(t, json.Unmarshal(sent, &after))
+			if model != "gpt-5.4" {
+				expected["model"] = json.RawMessage(`"gpt-6.3-astra"`)
+				// The target rejects logprobs when reasoning is enabled.
+				expected["include"] = json.RawMessage(`["reasoning.encrypted_content"]`)
+			}
+			for _, field := range []string{"input", "instructions", "reasoning", "tools", "tool_choice", "parallel_tool_calls", "include", "text", "model", "store", "stream"} {
+				require.JSONEq(t, string(expected[field]), string(after[field]), "unexpected upstream field %s", field)
+			}
+		})
 	}
-	t.Log("core boundary: explicit tools, tool policy, include, and text fields preserved")
 }
 
 func TestDiagnosticOAuthHTTPC01FullHistoryOnlyRemovesAssistantID(t *testing.T) {
@@ -76,6 +87,7 @@ func TestDiagnosticOAuthHTTPC01FullHistoryOnlyRemovesAssistantID(t *testing.T) {
 			sent := diagnosticForwardHTTPFixture(t, body, client)
 			var expected map[string]any
 			require.NoError(t, decodeOpenAIJSONUseNumber(body, &expected))
+			expected["model"] = "gpt-6.3-astra"
 			input, ok := expected["input"].([]any)
 			require.True(t, ok)
 			require.Len(t, input, 3)
@@ -88,8 +100,7 @@ func TestDiagnosticOAuthHTTPC01FullHistoryOnlyRemovesAssistantID(t *testing.T) {
 			require.Contains(t, assistant, "id")
 			delete(assistant, "id")
 			// 官方 builder 总会序列化这些字段（ensureCodexResponsesDefaults），
-			// 缺省时按官方值补齐；把它们并进 expected，让「除 id 与这些官方默认外
-			// 逐字节相等」仍然成立。
+			// 缺省时按官方值补齐，与出站模型一起纳入整包比对。
 			if _, ok := expected["tool_choice"]; !ok {
 				expected["tool_choice"] = "auto"
 			}
@@ -117,15 +128,25 @@ func TestDiagnosticOAuthHTTPC01FullHistoryOnlyRemovesAssistantID(t *testing.T) {
 			// Whole-body equality after deleting this single key proves that all
 			// messages, content, phase, status, and unrelated fields are intact.
 			require.JSONEq(t, string(expectedBody), string(actualBody))
-			t.Log("only changed JSON path: /input/1/id (removed); all 3 input items and complete contents preserved")
+			t.Log("routed the Astra model and removed /input/1/id, preserving all 3 input items and their contents")
 		})
 	}
 }
 
 func diagnosticForwardHTTPFixture(t *testing.T, body []byte, client string) []byte {
 	t.Helper()
+	return diagnosticForwardHTTPModelFixture(t, body, client, "gpt-6-astra")
+}
+
+func diagnosticForwardHTTPModelFixture(t *testing.T, body []byte, client, requested string) []byte {
+	t.Helper()
+	require.Equal(t, requested, gjson.GetBytes(body, "model").String())
+	target := requested
+	if requested == "gpt-6-astra" || requested == "gpt-6.2-astra" {
+		target = "gpt-6.3-astra"
+	}
 	cfg := diagnosticContinuationConfig()
-	upstream := &httpUpstreamRecorder{resp: diagnosticContinuationSSE("resp_http_fixture", `[]`)}
+	upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_http_fixture", target)}
 	svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg), tiboRouteDisabled: true}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))

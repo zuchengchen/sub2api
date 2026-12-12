@@ -10,7 +10,7 @@ import (
 )
 
 func astraPolicyTestHistory(verdict string, at time.Time) map[string]any {
-	return map[string]any{"model": "gpt-6-astra", "verdict": "healthy", "recent_samples": []map[string]any{{"verdict": verdict, "at": at.Format(time.RFC3339Nano)}}}
+	return map[string]any{"model": openAICodexTicketDefaultModel, "verdict": "healthy", "recent_samples": []map[string]any{{"verdict": verdict, "at": at.Format(time.RFC3339Nano)}}}
 }
 
 func astraPolicyTestAccount(verdict string) *Account {

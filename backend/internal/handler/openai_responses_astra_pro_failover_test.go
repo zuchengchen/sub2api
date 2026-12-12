@@ -18,18 +18,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// astraProRequestBody is the inbound OpenAI Responses request that must survive
-// the account-switch loop unchanged: gpt-6-astra with the official top-level
-// reasoning.mode/effort preserved by the service guard
-// (normalizeOpenAIResponsesReasoningMode), never downgraded mode -> effort.
+// astraProRequestBody exercises the legacy client name and native Pro settings
+// across account switches.
 const astraProRequestBody = `{"model":"gpt-6-astra","stream":false,"input":"hello","reasoning":{"mode":"pro","effort":"max"}}`
 
 // astraProCodexURL is the OAuth codex Responses exit every forwarded attempt must hit.
 const astraProCodexURL = "https://chatgpt.com/backend-api/codex/responses"
 
-// astraProSuccessResponse is the winning account's non-stream success; it echoes
-// the structured reasoning.mode=pro so the client response must keep mode=pro.
-const astraProSuccessResponse = `{"id":"resp_astra","model":"gpt-6-astra","status":"completed",` +
+// astraProSuccessResponse echoes the upstream model and structured Pro settings.
+const astraProSuccessResponse = `{"id":"resp_astra","model":"gpt-6.3-astra","status":"completed",` +
 	`"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],` +
 	`"usage":{"input_tokens":1,"output_tokens":2},` +
 	`"reasoning":{"mode":"pro","effort":"max"}}`
@@ -115,16 +112,18 @@ func astra200() *http.Response {
 	}
 }
 
-// assertAstraProWire: every forwarded attempt must hit the codex responses URL and
-// keep model=gpt-6-astra + reasoning.mode=pro + effort=max (no silent downgrade).
-func assertAstraProWire(t *testing.T, urls []string, bodies [][]byte) {
+// assertAstraProWire checks the original client name and the routed model and
+// reasoning settings on every Codex Responses attempt.
+func assertAstraProWire(t *testing.T, c *gin.Context, urls []string, bodies [][]byte) {
 	t.Helper()
+	require.Equal(t, "gpt-6-astra", c.GetString(opsModelKey), "the handler must keep the client-requested model")
 	require.NotEmpty(t, urls, "failover loop must reach the upstream transport")
+	require.Len(t, bodies, len(urls))
 	for i, u := range urls {
 		require.Equal(t, astraProCodexURL, u, "attempt %d must target the codex responses URL", i)
 	}
 	for i, body := range bodies {
-		require.Equal(t, "gpt-6-astra", gjson.GetBytes(body, "model").String(), "attempt %d must keep model", i)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(body, "model").String(), "attempt %d must use the routed model", i)
 		require.Equal(t, "pro", gjson.GetBytes(body, "reasoning.mode").String(), "attempt %d must keep mode=pro", i)
 		require.Equal(t, "max", gjson.GetBytes(body, "reasoning.effort").String(), "attempt %d must keep effort=max", i)
 	}
@@ -150,7 +149,7 @@ func TestOpenAIGatewayHandlerResponses_AstraProFirst403SecondSucceeds(t *testing
 	handler.Responses(c)
 
 	urls, accountIDs, bodies := upstream.snapshot()
-	assertAstraProWire(t, urls, bodies)
+	assertAstraProWire(t, c, urls, bodies)
 	assertAstraProAccountSwitch(t, accountIDs)
 	require.Equal(t, http.StatusOK, rec.Code, "winning account must yield a 200 to the client")
 	require.Equal(t, "completed", gjson.GetBytes(rec.Body.Bytes(), "status").String())
@@ -170,7 +169,7 @@ func TestOpenAIGatewayHandlerResponses_AstraProBoth403NoDowngrade(t *testing.T) 
 	handler.Responses(c)
 
 	urls, accountIDs, bodies := upstream.snapshot()
-	assertAstraProWire(t, urls, bodies)
+	assertAstraProWire(t, c, urls, bodies)
 	assertAstraProAccountSwitch(t, accountIDs)
 	require.NotEqual(t, http.StatusOK, rec.Code, "all-403 must never surface a 200 to the client")
 	require.Equal(t, http.StatusBadGateway, rec.Code)

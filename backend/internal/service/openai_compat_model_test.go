@@ -525,10 +525,14 @@ func TestForwardAsAnthropic_GPTPromptCacheIdentityStableAcrossAppendedTurns(t *t
 		t.Run(mappedModel, func(t *testing.T) {
 			t.Parallel()
 
+			wantModel := mappedModel
+			if mappedModel == "gpt-6-astra" || mappedModel == "gpt-6" {
+				wantModel = "gpt-6.3-astra"
+			}
 			upstream := &httpUpstreamRecorder{responses: []*http.Response{
-				openAICompatSSECompletedResponse("resp_gpt6_first", mappedModel),
-				openAICompatSSECompletedResponse("resp_gpt6_second", mappedModel),
-				openAICompatSSECompletedResponse("resp_another_user", mappedModel),
+				openAICompatSSECompletedResponse("resp_gpt6_first", wantModel),
+				openAICompatSSECompletedResponse("resp_gpt6_second", wantModel),
+				openAICompatSSECompletedResponse("resp_another_user", wantModel),
 			}}
 			svc := &OpenAIGatewayService{
 				httpUpstream: upstream,
@@ -564,8 +568,8 @@ func TestForwardAsAnthropic_GPTPromptCacheIdentityStableAcrossAppendedTurns(t *t
 
 			require.Len(t, upstream.bodies, 2)
 			require.Len(t, upstream.requests, 2)
-			require.Equal(t, mappedModel, gjson.GetBytes(upstream.bodies[0], "model").String())
-			require.Equal(t, mappedModel, gjson.GetBytes(upstream.bodies[1], "model").String())
+			require.Equal(t, wantModel, gjson.GetBytes(upstream.bodies[0], "model").String())
+			require.Equal(t, wantModel, gjson.GetBytes(upstream.bodies[1], "model").String())
 			firstCacheKey := gjson.GetBytes(upstream.bodies[0], "prompt_cache_key").String()
 			secondCacheKey := gjson.GetBytes(upstream.bodies[1], "prompt_cache_key").String()
 			require.NotEmpty(t, firstCacheKey)

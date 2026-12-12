@@ -57,13 +57,18 @@ func (s *OpenAIGatewayService) resolveOpenAICompactFallbackModel(account *Accoun
 	if validateRetiredOpenAIRequestModel(account, requestedModel, true, "") != nil || !account.AllowsOpenAIOAuthModelPolicy(requestedModel) {
 		return ""
 	}
+	// An Astra redirect is final, including on legacy /responses/compact and
+	// on a native compaction retry. Do not substitute the global fallback.
+	if account != nil && account.IsOpenAI() && routeOpenAIAstraModel(requestedModel) != requestedModel {
+		return openAIAstraRouteTarget
+	}
 	if account != nil {
 		if mapped, matched := account.ResolveCompactMappedModel(requestedModel); matched {
 			if mapped = strings.TrimSpace(mapped); mapped != "" {
 				if isRetiredOpenAIModel(account, mapped) {
 					return ""
 				}
-				return mapped
+				return routeOpenAIAccountModel(account, requestedModel, mapped)
 			}
 		}
 	}

@@ -182,9 +182,9 @@ func TestChatCacheDiagnosticChannelMappingUsesOriginalModel(t *testing.T) {
 	}{
 		{"target_filter_rejects_alias", "public-sol", "gpt-6.2-sol", "gpt-6.2-sol", false, false},
 		{"alias_filter_keeps_general_usage", "public-sol", "gpt-6.2-sol", "public-sol", true, false},
-		{"eligible_models_mapped_to_each_other", "gpt-6.2-astra", "gpt-6.2-sol", "", true, true},
+		{"eligible_models_mapped_to_each_other", "gpt-6.1-sol", "gpt-6.2-sol", "", true, true},
 		{"matching_model", "gpt-6.2-sol", "gpt-6.2-sol", "gpt-6.2-sol", true, true},
-		{"other_gpt_mapped", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-astra", true, true},
+		{"other_gpt_mapped", "gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.6-terra", true, true},
 		{"other_gpt_matching", "gpt-5.6-sol", "gpt-5.6-sol", "gpt-5.6-sol", true, true},
 		{"non_gpt_mapped", "team-text-model", "gpt-5.6-sol", "", true, false},
 	} {
@@ -232,7 +232,7 @@ func TestOAuthReliabilityFinalLiteChannelMappedGPT55HandlerContract(t *testing.T
 					if mapped {
 						target = "gpt-5.5"
 					}
-					r := oauthReliabilityRunLiteChannelMappedHandler(t, route, "gpt-6-astra", target, stream, true, true)
+					r := oauthReliabilityRunLiteChannelMappedHandler(t, route, "gpt-6.2-sol", target, stream, true, true)
 					r.upstream.mu.Lock()
 					defer r.upstream.mu.Unlock()
 					if mapped {
@@ -273,7 +273,7 @@ func TestOAuthReliabilityFinalLiteChannelMappedNativeHandlerContract(t *testing.
 				t.Run(fmt.Sprintf("%s/stream=%t/%s", route, stream, tc.name), func(t *testing.T) {
 					source := tc.source
 					if source == "" {
-						source = "gpt-6-astra"
+						source = "gpt-6.2-sol"
 					}
 					r := oauthReliabilityRunLiteChannelMappedHandler(t, route, source, "gpt-5.6-sol", stream, tc.lite, tc.hosted)
 					r.upstream.mu.Lock()

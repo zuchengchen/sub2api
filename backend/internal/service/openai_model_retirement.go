@@ -17,7 +17,7 @@ func isRetiredOpenAIModel(account *Account, model string) bool {
 func validateRetiredOpenAIRequestModel(account *Account, requestedModel string, requireCompact bool, mappedModel string) error {
 	models := []string{requestedModel, resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)}
 	if account != nil && (!account.IsOpenAIPassthroughEnabled() || shouldForwardOpenAIResponsesViaRawChatCompletions(account)) {
-		models = append(models, account.GetMappedModel(requestedModel))
+		models = append(models, resolveOpenAIForwardModel(account, requestedModel, ""))
 	}
 	if mappedModel != "" {
 		models = append(models, mappedModel)

@@ -60,6 +60,14 @@ func claudeMessagesDispatchFamily(model string) string {
 }
 
 func (g *Group) ResolveMessagesDispatchModel(requestedModel string) string {
+	mapped := g.resolveMessagesDispatchModel(requestedModel)
+	if mapped != "" && g != nil && (g.Platform == PlatformOpenAI || g.Platform == PlatformComposite) {
+		return routeOpenAIAstraMapping(requestedModel, mapped)
+	}
+	return mapped
+}
+
+func (g *Group) resolveMessagesDispatchModel(requestedModel string) string {
 	if g == nil {
 		return ""
 	}

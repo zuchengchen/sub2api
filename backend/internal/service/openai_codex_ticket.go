@@ -18,7 +18,7 @@ const (
 	openAICodexTicketExtraKeyPrefix        = "codex_turn_ticket:"
 	openAICodexTicketRevokedExtraKeyPrefix = "codex_turn_ticket_revoked:"
 	openAICookieWSExtraKeyPrefix           = "codex_cookie_ws:"
-	openAICodexTicketDefaultModel          = "gpt-6-astra"
+	openAICodexTicketDefaultModel          = openAIAstraRouteTarget
 	openAICodexTicketDefaultSolModel       = "gpt-5.6-sol"
 	openAICookieWSSlotCount                = 3
 	openAICookieWSGenerationHeader         = "x-sub2api-cookie-generation"

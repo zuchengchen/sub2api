@@ -1727,6 +1727,12 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 		model = base
 	}
+	if model == openai.GPT63AstraModel {
+		if pricing := s.pricingData[model]; pricing != nil {
+			return pricing
+		}
+		return openAIGPT62AstraFallbackPricing
+	}
 	if openai.IsGPT62AstraModelSpelling(model) {
 		if pricing, ok := s.pricingData["gpt-6.2-astra"]; ok {
 			return pricing
@@ -1864,7 +1870,7 @@ func normalizeOpenAIPricingAlias(model string) string {
 	base := normalizeKnownOpenAICodexModel(model)
 	switch base {
 	case "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.6-sol", "gpt-5.6-terra",
-		"gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra":
+		"gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", openai.GPT63AstraModel:
 		return base
 	default:
 		return model

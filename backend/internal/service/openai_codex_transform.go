@@ -16,6 +16,7 @@ import (
 )
 
 var codexModelMap = map[string]string{
+	openai.GPT63AstraModel: openai.GPT63AstraModel,
 	"gpt-6.2-astra":        "gpt-6.2-astra",
 	"gpt-6.2-sol":          "gpt-6.2-sol",
 	"gpt-6.1-terra":        "gpt-6.1-terra",

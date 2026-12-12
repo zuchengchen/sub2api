@@ -504,6 +504,55 @@ func requirePassthroughUpstreamWrite(t *testing.T, upstream *stagedPassthroughCo
 	}
 }
 
+func TestPassthroughLifecycle_RoutesLegacyAstraAcrossSessionUpdates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	turns := make(chan *OpenAIForwardResult, 1)
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	server, _ := startPassthroughLifecycleServerWithHooks(t, ctx, svc, passthroughLifecycleAccount(), func(*gin.Context) *OpenAIWSIngressHooks {
+		return &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, err error) {
+			if err == nil {
+				turns <- result
+			}
+		}}
+	})
+	defer server.Close()
+	client := dialPassthroughLifecycleClientWithPayload(t, server, `{"type":"response.create","model":"gpt-6-astra","stream":false}`)
+	defer client.CloseNow()
+
+	for i, step := range []struct {
+		requested string
+		frameType coderws.MessageType
+	}{
+		{"gpt-6-astra", coderws.MessageText},
+		{"gpt-6.2-astra", coderws.MessageBinary},
+		{"gpt-6-astra", coderws.MessageText},
+	} {
+		if i > 0 {
+			update := fmt.Sprintf(`{"type":"session.update","session":{"model":%q,"instructions":"say gpt-6-astra"}}`, step.requested)
+			require.NoError(t, client.Write(ctx, step.frameType, []byte(update)))
+			frame := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(frame, "session.model").String())
+			require.Equal(t, "say gpt-6-astra", gjson.GetBytes(frame, "session.instructions").String())
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","stream":false}`)))
+		}
+		create := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
+		require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(create, "model").String())
+		upstream.Send(fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_%d","model":"gpt-6.3-astra","usage":{"input_tokens":1,"output_tokens":1}}}`, i))
+		event, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, step.requested, gjson.GetBytes(event, "response.model").String())
+		select {
+		case turn := <-turns:
+			require.Equal(t, step.requested, turn.Model)
+			require.Equal(t, "gpt-6.3-astra", turn.UpstreamModel)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for turn usage")
+		}
+	}
+}
+
 func TestPassthroughLifecycle_ResponsesLiteFirstFramePinsParallelToolCalls(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())

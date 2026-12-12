@@ -111,6 +111,58 @@ func (r *openAIAccountTestRepo) SetError(_ context.Context, id int64, errorMsg s
 	return nil
 }
 
+func TestAccountTestServiceAstraRoutesActualProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, kind, requested, mapped, mode, path, want string
+	}{
+		{"oauth", PlatformOpenAI, AccountTypeOAuth, "gpt-6-astra", "", "", "/responses", "gpt-6.3-astra"},
+		{"oauth compact", PlatformOpenAI, AccountTypeOAuth, "gpt-6.2-astra", "", AccountTestModeCompact, "/responses", "gpt-6.3-astra"},
+		{"api key conflicting mapping", PlatformOpenAI, AccountTypeAPIKey, "gpt-6.2-astra", "gpt-image-2", "", "/responses", "gpt-6.3-astra"},
+		{"api key mapped alias compact", PlatformOpenAI, AccountTypeAPIKey, "public-astra", "gpt-6-astra", AccountTestModeCompact, "/responses", "gpt-6.3-astra"},
+		{"chat completions", PlatformOpenAI, AccountTypeAPIKey, "gpt-6-astra", "", "", "/chat/completions", "gpt-6.3-astra"},
+		{"other provider", PlatformDeepseek, AccountTypeAPIKey, "gpt-6-astra", "", "", "/responses", "gpt-6-astra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, rec := newTestContext()
+			account := &Account{ID: 41, Platform: tc.platform, Type: tc.kind, Concurrency: 1,
+				Credentials: map[string]any{"api_key": "test-key", "access_token": "test-token", "api_protocol": APIProtocolResponses, "base_url": "https://example.com/v1"},
+				Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: tc.path == "/responses"}}
+			if tc.mapped != "" {
+				account.Credentials["model_mapping"] = map[string]any{tc.requested: tc.mapped}
+			}
+			resp := cookieWSHTTPResponse("ok")
+			if tc.mode == AccountTestModeCompact {
+				resp.Body = io.NopCloser(strings.NewReader(compactProbeSSESuccessBody))
+			}
+			if tc.path == "/chat/completions" {
+				resp.Body = io.NopCloser(strings.NewReader("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+			}
+			upstream := &httpUpstreamRecorder{resp: resp}
+			repo := &openAIAccountTestRepo{mockAccountRepoForTest: mockAccountRepoForTest{accountsByID: map[int64]*Account{account.ID: account}}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+			require.NoError(t, svc.TestAccountConnection(c, account.ID, tc.requested, "say ok", tc.mode))
+			require.Len(t, upstream.requests, 1)
+			require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, tc.path), upstream.lastReq.URL.Path)
+			require.Equal(t, tc.want, gjson.GetBytes(decodeCodexProbeTestBody(t, upstream.lastReq), "model").String())
+			require.Contains(t, rec.Body.String(), `"model":"`+tc.want+`"`)
+		})
+	}
+}
+
+func TestIntelligentTestAstraReportsActualModelAndPreservesConfiguration(t *testing.T) {
+	account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1,
+		Credentials: map[string]any{"api_key": "test-key", "base_url": "https://example.com/v1", "model_mapping": map[string]any{"gpt-6.2-astra": "gpt-image-2"}}}
+	upstream := &httpUpstreamRecorder{resp: cookieWSHTTPResponse("ok")}
+	svc := &AccountTestService{accountRepo: &mockAccountRepoForTest{accountsByID: map[int64]*Account{account.ID: account}}, httpUpstream: upstream, cfg: &config.Config{}}
+	record := &IntelligentTestRecord{AccountID: account.ID, TestType: "candy", Input: "say ok", ConfigSnapshot: &IntelligentTestConfig{Model: "gpt-6.2-astra"}}
+	require.NoError(t, svc.RunIntelligentTest(context.Background(), record))
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "gpt-6.3-astra", record.Model)
+	require.Equal(t, record.Model, record.ConfigSnapshot.Execution.Model)
+	require.Equal(t, "gpt-6.2-astra", record.ConfigSnapshot.Model)
+	require.Equal(t, record.ConfigSnapshot.Model, record.ConfigSnapshot.Execution.RequestedModel)
+}
+
 func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, recorder := newTestContext()

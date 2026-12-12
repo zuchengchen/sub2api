@@ -120,7 +120,8 @@ func TestOpenAIModelUnavailableNativeWebSocketCoolsOnlyRejectedModel(t *testing.
 			require.Error(t, err)
 			require.Equal(t, 1, dials)
 			require.Len(t, repo.attempts, 1)
-			repo.requireModelCooldown(t, "gpt-6-astra")
+			// A provider error can mention the old client ID. Cool the wire model.
+			repo.requireModelCooldown(t, "gpt-6.3-astra")
 			var closeErr *OpenAIWSClientCloseError
 			require.ErrorAs(t, err, &closeErr, "the native client has already received its terminal")
 			require.Equal(t, OpenAIModelUnavailableClientMessage, closeErr.Reason())

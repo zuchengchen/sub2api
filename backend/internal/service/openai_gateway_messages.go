@@ -35,6 +35,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 ) (*OpenAIForwardResult, error) {
 	beginOpenAIResponsesValidation(c, body)
 	requestedModel := gjson.GetBytes(body, "model").String()
+	ctx = withOpenAIAstraPolicySource(ctx, requestedModel)
 
 	if err := validateRetiredOpenAIRequestModel(account, requestedModel, false, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel)); err != nil {
 		writeAnthropicError(c, http.StatusNotFound, "invalid_request_error", err.Error())

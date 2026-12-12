@@ -210,6 +210,41 @@ func TestTiboRecentSamplesRoundTrip(t *testing.T) {
 	require.Equal(t, samples, got)
 }
 
+func TestTiboUpgradePreservesHistoricalModelAndReprobesCurrentModel(t *testing.T) {
+	tc := newTiboRouteCase(t, false, false)
+	cfg := tiboTestSettings()
+	now := time.Now()
+	oldAt := now.Add(-time.Minute)
+	prior := astraPolicyTestHistory("healthy", oldAt)
+	prior["model"] = "gpt-6-astra"
+	prior["checked_at"] = oldAt.Format(time.RFC3339Nano)
+	tc.account.Extra[OpenAIAstraPolicyExtraKey] = prior
+
+	state := tc.svc.openAITiboAccountState(tc.account.ID)
+	tc.svc.seedOpenAITiboStateLocked(state, tc.account.Extra, now, cfg)
+	require.True(t, state.http.cold())
+	require.Equal(t, openAITiboUnknown, state.http.effective(now, cfg))
+	require.Equal(t, "gpt-6-astra", state.http.recent[0].Model)
+	require.Equal(t, "healthy", tc.account.OpenAIOAuthModelPolicy().Verdict)
+
+	tc.svc.recordOpenAITiboSample(state, openAITiboRouteHTTP, tc.account, tiboSample(openAITiboDegraded))
+	stored, err := tc.svc.accountRepo.GetByID(context.Background(), tc.account.ID)
+	require.NoError(t, err)
+	raw := stored.Extra[OpenAIAstraPolicyExtraKey]
+	record, ok := parseOpenAITiboVerdictRecord(raw)
+	require.True(t, ok)
+	require.Equal(t, "gpt-6.3-astra", record.Model)
+	require.Equal(t, openAITiboDegraded, record.Verdict)
+	samples := validOpenAIAstraSamples(raw, time.Now())
+	require.Len(t, samples, 2)
+	require.Equal(t, "gpt-6-astra", samples[0].Model)
+	require.Equal(t, "gpt-6.3-astra", samples[1].Model)
+	require.Equal(t, []openAITiboVerdict{openAITiboHealthy, openAITiboDegraded}, recentVerdicts(samples))
+	status := tc.svc.openAITiboRouteStatuses(stored, time.Now())
+	require.Equal(t, "gpt-6-astra", status[0].RecentSamples[0].Model)
+	require.Equal(t, "gpt-6.3-astra", status[0].RecentSamples[1].Model)
+}
+
 func TestTiboRecentSamplesKeepLastTwentyFour(t *testing.T) {
 	for _, count := range []int{0, 10, 24, 30} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
@@ -224,7 +259,7 @@ func TestTiboRecentSamplesKeepLastTwentyFour(t *testing.T) {
 				}
 				at := now.Add(-time.Minute + time.Duration(i)*time.Second)
 				r.observe(tiboSample(verdict), at, cfg)
-				all = append(all, openAITiboRecentSample{Verdict: verdict, At: at})
+				all = append(all, openAITiboRecentSample{Verdict: verdict, At: at, Model: openAICodexTicketDefaultModel})
 				r.observe(tiboSample(openAITiboUnknown), at.Add(time.Millisecond), cfg)
 			}
 			want := all[max(0, len(all)-24):]

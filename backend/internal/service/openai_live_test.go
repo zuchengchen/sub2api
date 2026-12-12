@@ -14,6 +14,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 type liveHTTPUpstreamStub struct {
@@ -142,6 +143,53 @@ func TestCreateUpstreamLiveCallPreservesSession(t *testing.T) {
 	require.Empty(t, upstream.request.Header.Get("OpenAI-Beta"))
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.request.Context()))
 	require.True(t, HTTPUpstreamRedirectsDisabled(upstream.request.Context()))
+}
+
+func TestCreateLiveCallRoutesLegacyAstraAndKeepsRequestedModel(t *testing.T) {
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	for _, tc := range []struct{ name, requested, session string }{
+		{"astra", "gpt-6-astra", "gpt-6-astra"},
+		{"astra_6_2", "gpt-6.2-astra", "gpt-6.2-astra"},
+		{"composite", "gpt-6.2-astra", "gpt-6.3-astra"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := liveTransportTestService(t, false)
+			account := svc.accountRepo.(*liveTestAccountRepo).account
+			store := &liveRouteStore{liveTestStore: &liveTestStore{}, observerDone: make(chan struct{})}
+			upstream := &liveHTTPUpstreamStub{}
+			svc.cache = store
+			svc.httpUpstream = upstream
+			svc.openaiScheduler = &liveRouteScheduler{account: account}
+			svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true")
+			svc.concurrencyService = NewConcurrencyService(&liveTestConcurrencyCache{})
+			svc.liveAttestation = liveAttestationStub{header: "test-attestation"}
+			request := &LiveCallRequest{
+				SDP:     "v=offer",
+				Session: json.RawMessage(`{"model":"` + tc.session + `","instructions":"say gpt-6-astra","metadata":{"model":"gpt-6.2-astra"}}`),
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if tc.session != tc.requested {
+				ctx = WithCompositeRouteDecision(ctx, CompositeRouteDecision{
+					Matched: true, PublicModel: tc.requested, UpstreamModel: tc.session, TargetPlatform: PlatformOpenAI,
+				})
+			}
+			created, err := svc.CreateLiveCall(ctx, request, LiveCallIdentity{UserID: 12, APIKeyID: 13}, 1)
+			require.NoError(t, err)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.body, "session.model").String())
+			require.Equal(t, "say gpt-6-astra", gjson.GetBytes(upstream.body, "session.instructions").String())
+			require.Equal(t, "gpt-6.2-astra", gjson.GetBytes(upstream.body, "session.metadata.model").String())
+			select {
+			case <-store.observerDone:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for Live observer")
+			}
+			record, err := store.GetLiveCall(ctx, hashLiveCallID(created.CallID))
+			require.NoError(t, err)
+			require.Equal(t, tc.requested, record.Model)
+			require.Equal(t, tc.session, gjson.GetBytes(request.Session, "model").String())
+		})
+	}
 }
 
 func TestLiveAttestationCipherRoundTripAndRejectsOtherInstanceKey(t *testing.T) {

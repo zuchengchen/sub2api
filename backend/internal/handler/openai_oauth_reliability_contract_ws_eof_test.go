@@ -131,10 +131,10 @@ func TestOAuthReliabilityContractWSHTTPReaderTerminationPublic(t *testing.T) {
 				n := calls.Add(1)
 				write := func(frame string) bool { return conn.WriteMessage(websocket.TextMessage, []byte(frame)) == nil }
 				if n > 1 {
-					write(`{"type":"response.completed","response":{"id":"resp_reader_recovered","object":"response","model":"gpt-6-astra","status":"completed","output":[],"usage":` + oauthWSReaderUsage + `}}`)
+					write(`{"type":"response.completed","response":{"id":"resp_reader_recovered","object":"response","model":"gpt-6.3-astra","status":"completed","output":[],"usage":` + oauthWSReaderUsage + `}}`)
 					return
 				}
-				if !write(`{"type":"response.created","response":{"id":"resp_reader","object":"response","model":"gpt-6-astra","status":"in_progress"}}`) {
+				if !write(`{"type":"response.created","response":{"id":"resp_reader","object":"response","model":"gpt-6.3-astra","status":"in_progress"}}`) {
 					return
 				}
 				if tc.ending == "retry" {
@@ -162,9 +162,9 @@ func TestOAuthReliabilityContractWSHTTPReaderTerminationPublic(t *testing.T) {
 				case "graceful":
 					_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, "synthetic restart"), time.Now().Add(time.Second))
 				case "completed":
-					write(`{"type":"response.completed","response":{"id":"resp_reader","object":"response","model":"gpt-6-astra","status":"completed","output":[` + oauthWSReaderImage + `],"usage":` + oauthWSReaderUsage + `}}`)
+					write(`{"type":"response.completed","response":{"id":"resp_reader","object":"response","model":"gpt-6.3-astra","status":"completed","output":[` + oauthWSReaderImage + `],"usage":` + oauthWSReaderUsage + `}}`)
 				case "failed":
-					write(`{"type":"response.failed","response":{"id":"resp_reader","object":"response","model":"gpt-6-astra","status":"failed","output":[` + oauthWSReaderImage + `],"error":{"type":"server_error","code":"server_error","message":"synthetic authoritative failure"},"usage":` + oauthWSReaderUsage + `}}`)
+					write(`{"type":"response.failed","response":{"id":"resp_reader","object":"response","model":"gpt-6.3-astra","status":"failed","output":[` + oauthWSReaderImage + `],"error":{"type":"server_error","code":"server_error","message":"synthetic authoritative failure"},"usage":` + oauthWSReaderUsage + `}}`)
 				}
 				// Returning closes the socket without a WS Close frame for EOF,
 				// cancellation and downstream write-error cases. Nothing is replayed
@@ -264,7 +264,7 @@ func TestOAuthReliabilityContractWSHTTPReaderTerminationPublic(t *testing.T) {
 			for len(sent) > 0 {
 				frame := <-sent
 				assert.Equal(t, "response.create", gjson.GetBytes(frame, "type").String())
-				assert.Equal(t, "gpt-6-astra", gjson.GetBytes(frame, "model").String())
+				assert.Equal(t, "gpt-6.3-astra", gjson.GetBytes(frame, "model").String())
 				assert.False(t, gjson.GetBytes(frame, "generate").Exists(), "exercise the real inference, not generate=false prewarm")
 			}
 			require.Len(t, owners, int(wantCalls))

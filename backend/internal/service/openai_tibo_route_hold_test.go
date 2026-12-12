@@ -175,7 +175,7 @@ func TestTiboDwellEndKeepsConfirmSpacing(t *testing.T) {
 }
 
 func TestTiboProbeModelMatchIsCaseInsensitive(t *testing.T) {
-	body := "data: " + string(cookieWSCompletion("GPT-6-Astra", "True")) + "\n\n"
+	body := "data: " + string(cookieWSCompletion("GPT-6.3-Astra", "True")) + "\n\n"
 	sample := openAITiboSampleFromObservation(http.StatusOK, observeOpenAITiboHTTPProbe([]byte(body)))
 	require.Equal(t, openAITiboHealthy, sample.verdict)
 }

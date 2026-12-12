@@ -567,7 +567,7 @@ const hasOpenAIUsageFallback = computed(() => {
 
 const codexTiboRoutes = computed(() =>
   (props.account.codex_turn_tickets ?? [])
-    .filter((ticket) => props.showAstraIndicators || ticket.model !== 'gpt-6-astra')
+    .filter((ticket) => props.showAstraIndicators || !['gpt-6-astra', 'gpt-6.3-astra'].includes(ticket.model))
     .flatMap((ticket) =>
       (ticket.tibo_routes ?? []).map((route) => ({
         model: ticket.model,
