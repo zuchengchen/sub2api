@@ -254,6 +254,9 @@ gateway:
   openai_first_output_timeout_seconds: 0
   # Optional high/xhigh/max override (seconds, 0=use the standard timeout)
   openai_high_effort_first_output_timeout_seconds: 0
+  # OAuth Responses 收到明确的历史推理 ID 缺失错误时，仅对完整内联密文尝试一次同账号恢复。
+  # 关闭后仍保留上下文错误提示和 WS 错误等待上限。
+  openai_missing_reasoning_recovery_enabled: true
   # HTTP semantic first-token timeout in seconds (0=off). Default 60. Does not apply to WebSocket.
   # GATEWAY_STREAM_FIRST_TOKEN_TIMEOUT
   stream_first_token_timeout: 60

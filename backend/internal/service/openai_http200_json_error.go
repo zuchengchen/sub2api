@@ -49,10 +49,21 @@ func (s *OpenAIGatewayService) handleOpenAIHTTP200JSONFailure(
 		markOpenAICyberPolicyEvent(c, body, resp.StatusCode, usage)
 		var guard openAIResponseReplayGuard
 		guard.Observe(body, "response.failed")
+		if openAIMissingReasoningIDFromError(0, body, upstreamError) != "" && GetOpsCyberPolicy(c) == nil {
+			// A bare error in a 200 response is not an authoritative failed turn.
+			if typ == "response.failed" && guard.CanRepairMissingReasoning(c) {
+				if retry := newOpenAIRejectedFieldStreamRetrySignal(c, body); retry != nil {
+					return nil, retry, true
+				}
+			}
+			recordOpenAIMissingReasoning(c, account, passthrough, resp.Header.Get("x-request-id"), "http_error", 0, body)
+			writeOpenAIMissingReasoningError(c)
+			return usage, openAIMissingReasoningError(), true
+		}
 		// A valid JSON error can use the exact same targeted-repair signal as
 		// a failed SSE terminal. Full original JSON supplies progress evidence;
 		// only its canonical error is wrapped for the repair parser.
-		if guard.CanReplay(c) && !openAIStreamClientOutputStarted(c, false) && !IsResponseCommitted(c) {
+		if guard.CanReplay(c) && !openAIStreamClientOutputStarted(c, false) && !IsResponseCommitted(c) && !openAIMissingReasoningPattern.MatchString(strings.TrimSpace(upstreamError.Message)) {
 			failed := append([]byte(`{"type":"response.failed",`), upstreamError.ErrorBody[1:]...)
 			if retry := newOpenAIRejectedFieldStreamRetrySignal(c, failed); retry != nil {
 				return nil, retry, true

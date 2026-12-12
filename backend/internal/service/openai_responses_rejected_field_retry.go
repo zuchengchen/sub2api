@@ -36,14 +36,16 @@ var (
 )
 
 type openAIResponsesRejectedFieldRetryState struct {
-	mu             sync.Mutex
-	budget         *openAIResponsesRejectedFieldRetryBudget
-	seenBodyHashes map[[sha256.Size]byte]struct{}
+	mu                     sync.Mutex
+	budget                 *openAIResponsesRejectedFieldRetryBudget
+	seenBodyHashes         map[[sha256.Size]byte]struct{}
+	missingReasoningSource func() []byte
 }
 
 type openAIResponsesRejectedFieldRetryBudget struct {
-	mu       sync.Mutex
-	attempts int
+	mu                      sync.Mutex
+	attempts                int
+	missingReasoningRetried bool
 }
 
 const openAIResponsesRejectedFieldRetryBudgetContextKey = "openai_responses_rejected_field_retry_budget"
@@ -82,6 +84,10 @@ func newOpenAIResponsesRejectedFieldRetryStateWithBudget(initialBody []byte, bud
 }
 
 func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
+	return s.allow(nextBody, false)
+}
+
+func (s *openAIResponsesRejectedFieldRetryState) allow(nextBody []byte, missingReasoning bool) bool {
 	if s == nil || s.budget == nil || len(nextBody) == 0 {
 		return false
 	}
@@ -93,8 +99,11 @@ func (s *openAIResponsesRejectedFieldRetryState) Allow(nextBody []byte) bool {
 	}
 	s.budget.mu.Lock()
 	defer s.budget.mu.Unlock()
-	if s.budget.attempts >= maxOpenAIResponsesRejectedFieldRetries {
+	if s.budget.attempts >= maxOpenAIResponsesRejectedFieldRetries || (missingReasoning && s.budget.missingReasoningRetried) {
 		return false
+	}
+	if missingReasoning {
+		s.budget.missingReasoningRetried = true
 	}
 	s.seenBodyHashes[bodyHash] = struct{}{}
 	s.budget.attempts++

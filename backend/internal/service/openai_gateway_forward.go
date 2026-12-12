@@ -112,6 +112,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			return s.forwardWithoutHostedWebSearch(ctx, c, account, next)
 		}, mergeOpenAIWebSearchResult, executeResponsesWebSearch)
 	}
+	s.bindMissingReasoningSource(c, account, body)
 	next, err := normalizeResponsesWebSearchHistory(c, body, false)
 	if err != nil {
 		writeResponsesWebSearchRequestError(c, err)
@@ -1270,7 +1271,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		}
 		retryBudget := s.openAIWSRetryTotalBudget()
 		retryStartedAt := time.Now()
-		wsRejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+		wsRejectedFieldRetryState := s.openAIResponsesRetryState(c, account, body)
 		wsAuthAttempt := &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount}
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -1316,7 +1317,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				attempt--
 				continue
 			}
-			if wsErr == nil {
+			if wsErr == nil || IsOpenAIMissingReasoningError(wsErr) {
 				break
 			}
 			if c != nil && c.Writer != nil && c.Writer.Written() {
@@ -1418,6 +1419,9 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				wsResult.ImageInputSize = imageInputSize
 				wsResult.BillingModel = imageBillingModel
 			}
+		}
+		if IsOpenAIMissingReasoningError(wsErr) {
+			return wsResult, wsErr
 		}
 		if wsErr == nil {
 			firstTokenMs := int64(0)
@@ -1560,7 +1564,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 	httpInvalidEncryptedContentRetryTried := false
 	compactModelFallbackRetried := false
 	agentTaskRecoveryTried := false
-	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
+	rejectedFieldRetryState := s.openAIResponsesRetryState(c, account, body)
 	diagnosticUpstreamAttempt := 0
 	for {
 		if validationErr := validateOpenAIOAuthFinalRequest(c, account, upstreamModel, liteHeader, body); validationErr != nil {
@@ -1637,6 +1641,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		}
 
 		// Handle error response
+		rejectedFieldRetryState.checkMissingReasoningOwner(account, resp)
 		if resp.StatusCode >= 400 {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
@@ -1657,6 +1662,17 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			}
 			respBody = s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
+			if retry, metered, matched := rejectedFieldRetryState.missingReasoningHTTP(ctx, c, account, resp, body, respBody, false); matched {
+				if retry != nil {
+					body = retry
+					requestView = newOpenAIRequestView(body)
+					reqBody = nil
+					continue
+				}
+				partial := openAIMeteredErrorPartialResult(c, resp, respBody, upstreamModel, metered)
+				stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, billingModel, upstreamModel, reqStream, startTime)
+				return partial, openAIMissingReasoningError()
+			}
 			invalidEncryptedContentError := upstreamCode == "invalid_encrypted_content" ||
 				(upstreamCode == "thinking_signature_invalid" &&
 					strings.Contains(upstreamMsg, "The encrypted content") &&

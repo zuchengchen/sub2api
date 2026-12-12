@@ -14,9 +14,13 @@ import (
 )
 
 // Upstream work and downstream delivery are independent replay boundaries.
-// Keep only a monotonic bit: no payload is retained, and a later sparse/zero
+// Keep only monotonic evidence and a bounded ID. A later sparse/zero
 // terminal cannot erase already observed work or metered usage.
-type openAIResponseReplayGuard struct{ progressed bool }
+type openAIResponseReplayGuard struct {
+	progressed    bool
+	repairBlocked bool
+	missingItemID string
+}
 
 func (g *openAIResponseReplayGuard) Observe(payload []byte, eventType string) {
 	if g == nil || g.progressed {
@@ -28,24 +32,45 @@ func (g *openAIResponseReplayGuard) Observe(payload []byte, eventType string) {
 	// Malformed fragments and transport heartbeats are not evidence of model
 	// work. Downstream commitment is still checked separately by each caller.
 	if !gjson.ValidBytes(payload) {
+		g.repairBlocked = true
 		return
 	}
 	eventType = strings.TrimSpace(eventType)
+	if eventType == "error" || eventType == "response.failed" {
+		id := openAIMissingReasoningItemID(payload)
+		if id == "" || (g.missingItemID != "" && g.missingItemID != id) {
+			g.repairBlocked = true
+		} else {
+			g.missingItemID = id
+		}
+	}
 	if eventType != "ping" && eventType != "error" && !openAIStreamEventTypeIsTerminal(eventType) &&
 		(openAIStreamDataStartsClientOutput(string(payload), eventType) || openAIStreamDataStartsVisibleOutput(string(payload), eventType)) {
 		g.progressed = true
 		return
 	}
-	if bytes.Contains(payload, []byte(`"usage"`)) {
+	// A function call can be dispatched before any argument bytes arrive.
+	if eventType == "response.output_item.added" {
+		switch gjson.GetBytes(payload, "item.type").Str {
+		case "function_call", "custom_tool_call", "computer_call", "web_search_call", "code_interpreter_call", "file_search_call", "image_generation_call", "mcp_call", "tool_search_call":
+			g.repairBlocked = true
+		}
+	}
+	escaped := bytes.Contains(payload, []byte(`\u`))
+	if escaped || bytes.Contains(payload, []byte(`"usage"`)) {
 		for _, path := range []string{"usage", "response.usage", "data.usage", "data.response.usage"} {
-			if usage, ok := openAIUsageFromGJSON(gjson.GetBytes(payload, path)); ok && openAIUsageHasTokens(&usage) {
+			value := gjson.GetBytes(payload, path)
+			if value.Exists() && value.Type != gjson.Null {
+				g.repairBlocked = true
+			}
+			if usage, ok := openAIUsageFromGJSON(value); ok && openAIUsageHasTokens(&usage) {
 				g.progressed = true
 				return
 			}
 		}
 	}
 	// Buffered terminals can contain output that was never sent as deltas.
-	if bytes.Contains(payload, []byte(`"output"`)) {
+	if escaped || bytes.Contains(payload, []byte(`"output"`)) {
 		for _, path := range []string{"response.output", "output"} {
 			if output := gjson.GetBytes(payload, path); output.IsArray() && len(output.Array()) > 0 {
 				g.progressed = true
@@ -53,9 +78,13 @@ func (g *openAIResponseReplayGuard) Observe(payload []byte, eventType string) {
 			}
 		}
 	}
-	if bytes.Contains(payload, []byte(`"tool_usage"`)) {
+	if escaped || bytes.Contains(payload, []byte(`"tool_usage"`)) {
 		for _, path := range []string{"response.tool_usage", "tool_usage"} {
-			if usage := gjson.GetBytes(payload, path); usage.IsObject() && len(usage.Map()) > 0 {
+			usage := gjson.GetBytes(payload, path)
+			if usage.Exists() && usage.Type != gjson.Null {
+				g.repairBlocked = true
+			}
+			if usage.IsObject() && len(usage.Map()) > 0 {
 				g.progressed = true
 				return
 			}
@@ -68,6 +97,12 @@ func (g *openAIResponseReplayGuard) CanReplay(c *gin.Context) bool {
 		return false
 	}
 	return c == nil || c.Request == nil || c.Request.Context().Err() == nil
+}
+
+// Even a zero-valued usage object is settlement evidence. Keep the stricter
+// boundary local to missing-history recovery.
+func (g *openAIResponseReplayGuard) CanRepairMissingReasoning(c *gin.Context) bool {
+	return g != nil && !g.repairBlocked && g.CanReplay(c)
 }
 
 func openAIResponseReplayGuardForSSE(body string) openAIResponseReplayGuard {

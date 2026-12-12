@@ -552,6 +552,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 	service.SetOpenAIHTTPResponseOwner(c, subject.UserID, apiKey.ID)
+	service.SetOpenAIResponsesReplaySource(c, sessionHashBody)
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(service.RequestTypeFromLegacy(reqStream, false)))
@@ -1117,7 +1118,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if schedulingSucceeded && result != nil {
 					schedulingFirstToken = result.FirstTokenMs
 				}
-				if !service.OpenAIRequestModelRejected(c) {
+				if !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), schedulingSucceeded, schedulingFirstToken, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -3582,7 +3583,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if scheduleModel == "" {
 					scheduleModel = turnRequestedModel
 				}
-				if openAIForwardHasSchedulingSample(result) && !service.OpenAIRequestModelRejected(c) {
+				if openAIForwardHasSchedulingSample(result) && !service.OpenAIRequestModelRejected(c) &&
+					!service.IsOpenAIMissingReasoningError(turnErr) && !errors.Is(turnErr, context.Canceled) &&
+					!errors.Is(turnErr, service.ErrOpenAIWSIngressLeaseLost) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, scheduleModel, turnErr == nil && openAIForwardSucceededForScheduling(result), result.FirstTokenMs)
 				}
 				inboundEndpoint := GetInboundEndpoint(c)
@@ -3738,7 +3741,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 
-			if shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) {
+			if shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsForwardModel, false, nil), false, nil, err)
 			}
 			closeStatus, closeReason := summarizeWSCloseErrorForLog(err)

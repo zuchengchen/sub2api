@@ -37,6 +37,10 @@ func openAIModelUnavailablePartialResult(c *gin.Context, resp *http.Response, bo
 		return nil
 	}
 	usage := openAIModelUnavailableUsage(resp.StatusCode, body)
+	return openAIMeteredErrorPartialResult(c, resp, body, model, usage)
+}
+
+func openAIMeteredErrorPartialResult(c *gin.Context, resp *http.Response, body []byte, model string, usage *OpenAIUsage) *OpenAIForwardResult {
 	if usage == nil {
 		return nil
 	}

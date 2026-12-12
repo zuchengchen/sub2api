@@ -72,7 +72,7 @@ type openAIWSPrewarmResult struct {
 
 // This is a gateway error-settlement budget, not an upstream protocol limit.
 // It never authorizes replay or promises all future metering has arrived.
-const openAIWSPrewarmErrorSettlementTimeout = 2 * time.Second
+const openAIWSErrorSettlementTimeout = 2 * time.Second
 
 // openAIWSPrewarmTerminalError retains the final evidence after a known
 // parameter error began settlement. It is never a transport retry signal.
@@ -247,6 +247,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	prewarmEventCount := 0
 	prewarmTerminalCount := 0
 	var pendingParameterError []byte
+	var pendingJSONDocuments [][]byte
 	var observedUsage OpenAIUsage
 	var prewarmReplayGuard openAIResponseReplayGuard
 	var pendingCtx context.Context
@@ -255,7 +256,20 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if pendingCtx != nil {
 			readCtx = pendingCtx
 		}
-		message, readErr := lease.ReadMessageWithContextTimeout(readCtx, s.openAIWSReadTimeout())
+		var message []byte
+		var readErr error
+		if len(pendingJSONDocuments) > 0 {
+			message, pendingJSONDocuments = pendingJSONDocuments[0], pendingJSONDocuments[1:]
+		} else {
+			message, readErr = lease.ReadMessageWithContextTimeout(readCtx, s.openAIWSReadTimeout())
+			if readErr == nil {
+				// A single WS message can contain both a bare error and its
+				// metered terminal. Apply the same bounded split as a normal turn.
+				if documents, repaired := splitOpenAIConcatenatedJSONDocuments(message); repaired {
+					message, pendingJSONDocuments = documents[0], documents[1:]
+				}
+			}
+		}
 		if readErr != nil && len(pendingParameterError) > 0 {
 			lease.MarkBroken()
 			markOpenAICyberPolicyEvent(c, pendingParameterError, http.StatusSwitchingProtocols, &observedUsage)
@@ -291,17 +305,19 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			parseOpenAIWSResponseUsageFromCompletedEvent(message, &observedUsage)
 		}
 		knownParameter := (eventType == "error" || eventType == "response.failed") &&
-			(openAIWSKnownParameterError(message) || isOpenAIRequestScopedModelError(http.StatusBadRequest, message))
+			(openAIMissingReasoningItemID(message) != "" || openAIWSKnownParameterError(message) || isOpenAIRequestScopedModelError(http.StatusBadRequest, message))
 		if eventType == "error" && (knownParameter || len(pendingParameterError) > 0) {
 			// Once settlement starts, later bare errors are not an invitation to
 			// replay. Read their authoritative terminal and retain its actual usage.
 			if pendingCtx == nil {
 				// One deadline covers all error frames for this prewarm.
 				var pendingCancel context.CancelFunc
-				pendingCtx, pendingCancel = context.WithTimeout(ctx, min(openAIWSPrewarmErrorSettlementTimeout, s.openAIWSReadTimeout()))
+				pendingCtx, pendingCancel = context.WithTimeout(ctx, min(openAIWSErrorSettlementTimeout, s.openAIWSReadTimeout()))
 				defer pendingCancel()
 			}
-			pendingParameterError = append(pendingParameterError[:0], message...)
+			if openAIMissingReasoningItemID(pendingParameterError) == "" {
+				pendingParameterError = append(pendingParameterError[:0], message...)
+			}
 			// Only the selected terminal/EOF error owns settlement. A later
 			// failure can supersede an intermediate bare cyber-policy event.
 			continue
@@ -313,6 +329,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if knownParameter || (len(pendingParameterError) > 0 && isOpenAIWSTerminalEvent(eventType) && !successfulTerminal) {
 			lease.MarkBroken()
 			markOpenAICyberPolicyEvent(c, message, http.StatusSwitchingProtocols, &observedUsage)
+			if openAIMissingReasoningItemID(pendingParameterError) != "" &&
+				(openAIWSSparseMissingReasoningFailure(eventType, message) || openAIMissingReasoningItemID(message) != "") {
+				message = openAIWSMissingReasoningDiagnosis(pendingParameterError, message)
+			}
 			return nil, &openAIWSPrewarmTerminalError{payload: append([]byte(nil), message...), usage: observedUsage, responseID: result.ResponseID}
 		}
 		if isOpenAIWSTerminalEvent(eventType) {

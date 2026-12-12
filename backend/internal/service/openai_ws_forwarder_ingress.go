@@ -957,6 +957,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		clientLifecycle = hooks.ClientLifecycleContext
 	}
 	interruptClient := openAIWSGetInterruptClientReader(c, clientConn, clientLifecycle)
+	ingressControl := ctx
 	attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
 	stopClientClosed := context.AfterFunc(interruptClient.closed, func() { cancelAttempt(context.Cause(interruptClient.closed)) })
 	defer stopClientClosed()
@@ -1311,8 +1312,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				mappedModelBytes = []byte(mappedModel)
 			}
 		}
+		var missingContext openAINativeWSMissingContext
 		canReplayTurn := func() bool {
-			return !wroteDownstream && !clientDisconnected && !turnInterrupt.requested &&
+			return !missingContext.seen && !wroteDownstream && !clientDisconnected && !turnInterrupt.requested &&
 				ctx.Err() == nil && replayGuard.CanReplay(c)
 		}
 		partialResultWithUsage := func() *OpenAIForwardResult {
@@ -1351,8 +1353,22 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			return result
 		}
+		finishMissingContext := func() (*OpenAIForwardResult, error) {
+			lease.MarkBroken()
+			clientDisconnected = clientDisconnected || interruptClient.closed.Err() != nil
+			result := partialResultWithUsage()
+			if canceled := openAINativeWSCanceled(ingressControl); canceled != nil {
+				return result, wrapOpenAIWSIngressTurnError("canceled", canceled, true)
+			}
+			recordOpenAIMissingReasoning(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", 0, missingContext.diagnosis)
+			if result != nil {
+				result.UpstreamTerminalEvent = "response.failed"
+			}
+			closeErr := missingContext.finish(c, responseID, originalModel, wroteDownstream, clientDisconnected, writeClientMessage)
+			return result, wrapOpenAIWSIngressTurnError("missing_reasoning_context", closeErr, true)
+		}
 		for {
-			if clientDisconnected && !turnInterrupt.requested && turnInterrupt.responseID != "" {
+			if missingContext.raw == nil && clientDisconnected && !turnInterrupt.requested && turnInterrupt.responseID != "" {
 				if raw := turnInterrupt.automaticRequest(); len(raw) > 0 {
 					if err := sendInterrupt(raw); err != nil {
 						lease.MarkBroken()
@@ -1365,6 +1381,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				readCtx = context.WithoutCancel(ctx)
 			}
 			timeout := s.openAIWSReadTimeout()
+			if missingContext.raw != nil {
+				// A peer close also cancels the per-attempt context. Keep the
+				// bounded drain alive, but always honor control/lease cancellation.
+				readCtx = ingressControl
+				timeout = min(timeout, time.Until(missingContext.deadline))
+				if timeout <= 0 {
+					return finishMissingContext()
+				}
+			}
 			if !interruptStarted.IsZero() {
 				timeout = min(timeout, time.Until(interruptStarted.Add(s.openAIWSReadTimeout())))
 			}
@@ -1384,6 +1409,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if control != nil {
 				if control.err != nil {
 					clientDisconnected = true
+					if missingContext.raw != nil {
+						// A new interrupt write could consume the entire settlement
+						// window. Drain the existing read for its remaining budget.
+						continue
+					}
 					if turnInterrupt.responseID == "" {
 						interruptStarted = time.Now()
 						continue
@@ -1411,6 +1441,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				continue
 			}
 			if readErr != nil {
+				if missingContext.raw != nil {
+					return finishMissingContext()
+				}
 				if !clientDisconnected && interruptClient.closed.Err() != nil {
 					clientDisconnected = true
 					if turnInterrupt.responseID == "" {
@@ -1490,6 +1523,13 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 			}
 			replayGuard.Observe(upstreamMessage, eventType)
+			if account.Platform == PlatformOpenAI && missingContext.observe(eventType, upstreamMessage) {
+				imageCounter.AddSSEData(upstreamMessage)
+				if eventType == "error" {
+					continue
+				}
+				return finishMissingContext()
+			}
 			if eventType == "error" || eventType == "response.failed" {
 				if !modelRejectionHandled && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
 					s.cooldownOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt, mappedModel)
