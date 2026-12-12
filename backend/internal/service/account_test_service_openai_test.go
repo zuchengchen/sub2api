@@ -161,6 +161,36 @@ func TestIntelligentTestAstraReportsActualModelAndPreservesConfiguration(t *test
 	require.Equal(t, record.Model, record.ConfigSnapshot.Execution.Model)
 	require.Equal(t, "gpt-6.2-astra", record.ConfigSnapshot.Model)
 	require.Equal(t, record.ConfigSnapshot.Model, record.ConfigSnapshot.Execution.RequestedModel)
+	require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
+	require.Equal(t, "low", record.ConfigSnapshot.Execution.ReasoningEffort)
+}
+
+func TestPelicanRunSendsAndRecordsAstraXHigh(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, source string
+	}{
+		{"oauth default", "", ""},
+		{"scheduled", "gpt-6.3-astra", IntelligentTestSourcePelicanSchedule},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &Account{ID: 43, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
+				Credentials: map[string]any{"access_token": "test-token"}}
+			upstream := &httpUpstreamRecorder{resp: cookieWSHTTPResponse("ok")}
+			svc := &AccountTestService{accountRepo: &mockAccountRepoForTest{accountsByID: map[int64]*Account{account.ID: account}}, httpUpstream: upstream, cfg: &config.Config{}}
+			record := &IntelligentTestRecord{AccountID: account.ID, TestType: "pelican", Input: "draw a pelican",
+				ConfigSnapshot: &IntelligentTestConfig{Model: tc.model, Source: tc.source}}
+
+			require.NoError(t, svc.RunIntelligentTest(context.Background(), record))
+			require.Len(t, upstream.requests, 1)
+			body := decodeCodexProbeTestBody(t, upstream.lastReq)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(body, "model").String())
+			require.Equal(t, "xhigh", gjson.GetBytes(body, "reasoning.effort").String())
+			require.Equal(t, "gpt-6.3-astra", record.Model)
+			require.Equal(t, record.Model, record.ConfigSnapshot.Execution.Model)
+			require.Equal(t, "xhigh", record.ConfigSnapshot.Execution.ReasoningEffort)
+			require.Equal(t, tc.model, record.ConfigSnapshot.Execution.RequestedModel)
+		})
+	}
 }
 
 func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.T) {

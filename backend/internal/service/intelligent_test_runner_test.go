@@ -11,7 +11,7 @@ import (
 func TestResolveIntelligentTestModel(t *testing.T) {
 	t.Parallel()
 	oauth := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth}
-	require.Equal(t, "gpt-6.2-astra", resolveIntelligentTestModel(oauth, "pelican", "  "))
+	require.Equal(t, "gpt-6.3-astra", resolveIntelligentTestModel(oauth, "pelican", "  "))
 	require.Equal(t, "gpt-6-astra", resolveIntelligentTestModel(oauth, "candy", ""))
 	require.Equal(t, "gpt-6-astra", resolveIntelligentTestModel(oauth, "tibo", ""))
 	require.Equal(t, "gpt-6-astra", resolveIntelligentTestModel(oauth, "pelican", "gpt-6-astra"))
@@ -39,7 +39,7 @@ func TestApplyIntelligentPayloadPromptPinsReasoningByTestType(t *testing.T) {
 	}{
 		{"tibo", "xhigh"},
 		{"candy", "low"},
-		{"pelican", "low"},
+		{"pelican", "xhigh"},
 		{"custom", "low"},
 		{"", "low"},
 	} {

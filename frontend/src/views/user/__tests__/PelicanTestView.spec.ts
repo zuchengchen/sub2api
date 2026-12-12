@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
-import { createI18n } from 'vue-i18n'
+import { createI18n, type MessageContext } from 'vue-i18n'
 import PelicanTestView from '../PelicanTestView.vue'
 import { pelicanTestsAPI } from '@/api/pelicanTests'
 
@@ -18,7 +18,6 @@ const messages = {
   zh: {
     nav: { pelicanTest: '鹈鹕测试' },
     pelicanTest: {
-      subtitle: '每小时自动',
       empty: '暂无测试结果',
       time: '测试时间',
       group: '测试分组',
@@ -41,7 +40,10 @@ function mountView() {
   const compiled = {
     zh: {
       nav: { pelicanTest: () => messages.zh.nav.pelicanTest },
-      pelicanTest: Object.fromEntries(Object.entries(messages.zh.pelicanTest).map(([key, value]) => [key, () => value]))
+      pelicanTest: {
+        ...Object.fromEntries(Object.entries(messages.zh.pelicanTest).map(([key, value]) => [key, () => value])),
+        subtitle: ({ named }: MessageContext) => `定时测试使用 ${named('model')}（推理深度 ${named('effort')}）`
+      }
     }
   }
   const i18n = createI18n({ legacy: false, locale: 'zh', messages: compiled })
@@ -101,7 +103,7 @@ describe('PelicanTestView', () => {
           prompt: '创建一个HTML，内容是SVG绘制一个火烈鸟骑自行车的2D动画',
           model: '',
           group_name: '',
-          reasoning_effort: 'low',
+          reasoning_effort: '',
           created_at: '2026-09-20T02:50:00Z',
           finished_at: '2026-09-20T02:50:12Z',
           duration_ms: 12000
@@ -131,7 +133,8 @@ describe('PelicanTestView', () => {
     expect(wrapper.findAll('iframe')).toHaveLength(1)
     expect(wrapper.find('iframe').attributes('srcdoc')).toContain('id="latest"')
     expect(wrapper.get('dl').text()).toContain('GPT-不降智')
-    expect(wrapper.get('dl').text()).toContain('gpt-6.2-astra')
+    expect(wrapper.get('dl').text()).toContain('gpt-6.3-astra')
+    expect(wrapper.get('dl').text()).toContain('xhigh')
     expect(wrapper.text()).toContain('火烈鸟')
     const buttons = wrapper.findAll('button')
     expect(buttons).toHaveLength(2)
@@ -143,6 +146,8 @@ describe('PelicanTestView', () => {
     expect(wrapper.find('iframe').attributes('srcdoc')).toContain('id="older"')
     expect(wrapper.get('dl').text()).toContain('GPT-PRO')
     expect(wrapper.get('dl').text()).toContain('gpt-6-astra')
+    expect(wrapper.get('dl').text()).toContain('low')
+    expect(wrapper.text()).toContain('定时测试使用 gpt-6.3-astra（推理深度 xhigh）')
     expect(wrapper.text()).toContain('鹈鹕')
     expect(wrapper.text()).not.toContain('开始测试')
     expect(wrapper.text()).not.toContain('重新测试')

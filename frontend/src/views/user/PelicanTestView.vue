@@ -55,7 +55,7 @@
             </div>
             <div>
               <dt class="text-xs text-gray-400">{{ t('pelicanTest.reasoning') }}</dt>
-              <dd class="mt-1 text-gray-800 dark:text-gray-100">{{ selected.reasoning_effort || 'low' }}</dd>
+              <dd class="mt-1 text-gray-800 dark:text-gray-100">{{ selected.reasoning_effort || PELICAN_TEST_DEFAULTS.effort }}</dd>
             </div>
           </dl>
           <div v-if="selected.prompt" class="border-t border-gray-100 px-4 py-4 dark:border-dark-700">

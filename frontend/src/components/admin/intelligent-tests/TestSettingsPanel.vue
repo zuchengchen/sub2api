@@ -16,7 +16,7 @@
             <option v-if="setting.test_type === 'pelican'" :value="PELICAN_TEST_DEFAULTS.model" />
             <option v-for="model in modelSuggestions" :key="model" :value="model" />
           </datalist>
-          <span class="mt-1 block text-xs text-gray-500">OpenAI 测试推理强度固定为 {{ setting.test_type === 'tibo' ? 'xhigh' : 'low' }}。</span>
+          <span class="mt-1 block text-xs text-gray-500">OpenAI 测试推理强度固定为 {{ reasoningEffort(setting.test_type) }}。</span>
         </label>
         <label class="block text-sm">超时（秒）<input v-model.number="setting.config.timeout_seconds" type="number" class="input mt-2" min="30" max="600" required /></label>
         <label class="block text-sm sm:col-span-2">测试题目<textarea v-model="setting.config.prompt" class="input mt-2 min-h-32" maxlength="16000" required /></label>
@@ -53,6 +53,10 @@ import { extractApiErrorMessage } from '@/utils/apiError'
 import { testName } from './display'
 import TestAssessment from './TestAssessment.vue'
 import TestGeneratedImage from './TestGeneratedImage.vue'
+function reasoningEffort(testType: string) {
+  if (testType === 'pelican') return PELICAN_TEST_DEFAULTS.effort
+  return testType === 'tibo' ? 'xhigh' : 'low'
+}
 function evaluatorHint(evaluator?: string) {
   if (evaluator === 'svg_structure') return '安全展示生成的 SVG，检查基本结构，不为图像内容或模型能力打分。'
   if (evaluator === 'tibo_answer') return '与路由探测同一道题，只看 True / False 答案。'
