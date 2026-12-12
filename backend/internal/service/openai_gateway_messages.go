@@ -564,7 +564,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			if account.IsOpenAIOAuthLike() {
 				resp, err, encryptedRejection = s.sendOpenAIMessagesResponsesRequest(ctx, c, account, upstreamReq, proxyURL, responsesBody)
 			} else {
-				resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
+				resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account, upstreamModel)
 			}
 			if err != nil {
 				return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)

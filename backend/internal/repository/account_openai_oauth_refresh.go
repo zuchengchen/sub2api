@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	dbaccount "github.com/Wei-Shaw/sub2api/ent/account"
@@ -15,7 +17,7 @@ var _ service.OpenAIOAuthRefreshErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIInferenceAuthErrorRepository = (*accountRepository)(nil)
 var _ service.OpenAIFreePlanRepository = (*accountRepository)(nil)
 var _ service.OpenAICredentialDisableRepository = (*accountRepository)(nil)
-var _ service.OpenAIModelUnavailableDisableRepository = (*accountRepository)(nil)
+var _ service.OpenAIModelCooldownRepository = (*accountRepository)(nil)
 
 // GetOpenAICachedInferenceAccount reads the current credential owner and
 // scheduling state without loading the account's groups or proxy records.
@@ -102,21 +104,57 @@ func (r *accountRepository) DisableOpenAICredentialIfUnchanged(ctx context.Conte
 		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive)
 }
 
-func (r *accountRepository) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *service.Account) (bool, error) {
-	if !attempted.IsOpenAICompatible() {
+func openAIModelCooldownExpiredSQL(limit string) string {
+	reset := ollamaCloudUsageParseRFC3339SQL("(" + limit + "->>'rate_limit_reset_at')")
+	return "(" + reset + ")::timestamptz <= statement_timestamp()"
+}
+
+// Merge into the current row so concurrent rejections of distinct models do
+// not overwrite one another. Recheck the deadline on that same row: a second
+// response cannot extend an active cooldown or shorten a longer provider limit.
+// Drop only this policy's expired entries, since clients can try arbitrary IDs.
+var setOpenAIModelCooldownSQL = `
+		WITH updated AS (
+		UPDATE accounts AS a
+		SET extra = jsonb_set(COALESCE(a.extra, '{}'::jsonb), '{model_rate_limits}',
+				COALESCE((
+					SELECT jsonb_object_agg(l.key, l.value)
+					FROM jsonb_each(CASE WHEN jsonb_typeof(a.extra->'model_rate_limits') = 'object'
+						THEN a.extra->'model_rate_limits' ELSE '{}'::jsonb END) AS l
+					WHERE l.value->>'reason' IS DISTINCT FROM $11::text
+						OR (` + openAIModelCooldownExpiredSQL("l.value") + `) IS NOT TRUE
+				), '{}'::jsonb) || jsonb_build_object($8::text, $1::jsonb)),
+			updated_at = NOW()` + openAIRefreshAccountMatch + `
+			AND a.status = $10 AND a.schedulable
+			AND jsonb_build_array(a.extra->'openai_passthrough', a.extra->'openai_oauth_passthrough',
+				a.extra->'openai_passthrough_model_filter') = $9::jsonb
+			AND COALESCE(` + openAIModelCooldownExpiredSQL("a.extra->'model_rate_limits'->$8::text") + `, TRUE)` + openAIRefreshAccountChangedOutbox
+
+func (r *accountRepository) SetOpenAIModelCooldownIfUnchanged(ctx context.Context, attempted *service.Account, model string, until time.Time, reason string) (bool, error) {
+	now := time.Now().UTC()
+	if !attempted.IsOpenAICompatible() || !attempted.IsActive() || !attempted.Schedulable ||
+		!service.ValidOpenAIModelCooldownKey(model) || !until.After(now) {
 		return false, nil
 	}
 	// Model mappings and endpoint keys live in credentials. Match the passthrough
 	// settings as well, without depending on volatile usage metadata.
-	const query = disableOpenAIAccountIfUnchanged + `
-			AND jsonb_build_array(a.extra->'openai_passthrough', a.extra->'openai_oauth_passthrough',
-				a.extra->'openai_passthrough_model_filter') = $9::jsonb` + openAIRefreshAccountChangedOutbox
 	route, err := json.Marshal(service.OpenAIModelUnavailableRoute(attempted))
 	if err != nil {
 		return false, err
 	}
-	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID, query,
-		service.AccountStatusInactive, attempted.Status == service.AccountStatusInactive, string(route))
+	payload := map[string]string{
+		"rate_limited_at":     now.Format(time.RFC3339Nano),
+		"rate_limit_reset_at": until.UTC().Format(time.RFC3339Nano),
+	}
+	if reason = strings.TrimSpace(reason); reason != "" {
+		payload["reason"] = reason
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+	return r.applyOpenAIAuthUpdate(ctx, attempted.ID, attempted.Platform, attempted.Type, attempted.Credentials, attempted.ProxyID,
+		setOpenAIModelCooldownSQL, string(raw), model, string(route), service.StatusActive, string(service.OpenAIModelUnavailableReason))
 }
 
 func (r *accountRepository) SetOpenAIOAuthRefreshErrorIfCredentialsUnchanged(ctx context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string) (bool, error) {

@@ -827,7 +827,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				openAIStreamClientOutputStarted(c, clientOutputStarted),
 			); sanitized {
 				if !suppressCurrentEvent && !failureDelivered && !clientDisconnected && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
-					s.disableOpenAIHTTPModelUnavailable(resp)
+					s.cooldownOpenAIHTTPModelUnavailable(resp)
 				}
 				dataBytes = sanitizedData
 				data = string(sanitizedData)

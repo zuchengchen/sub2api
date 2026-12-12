@@ -835,7 +835,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		// account-state update even when usage/output forbids replay. Responses
 		// converted to Chat already ran failoverOpenAIUpstreamHTTPError once.
 		if !policyChecked && !inference401 && account != nil && account.IsOpenAI() {
-			_ = s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, body, model)
+			_ = s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, model)
 		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,

@@ -47,7 +47,7 @@ func (s *OpenAIGatewayService) probeOpenAICooldownAuth(ctx context.Context, acco
 		!sentOpenAIAccessTokenMatches(account, openAITestResponseAuthorization(account, req)) {
 		return
 	}
-	resp, err := s.doOpenAIInferenceUpstream(req, route.proxyURL, account)
+	resp, err := s.doOpenAIInferenceUpstream(req, route.proxyURL, account, "")
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}

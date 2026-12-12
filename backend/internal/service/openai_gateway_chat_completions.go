@@ -744,7 +744,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		cacheDiagnosticAttempt = cacheDiagnostic.upstreamRequest(account, upstreamReq)
 		diagnosticUpstreamAttempt++
-		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIInferenceUpstream(upstreamReq, proxyURL, account, upstreamModel)
 		cacheDiagnosticAttempt.upstreamResponse(resp, err)
 		if nativeChat.preSendFallback(err) {
 			continue

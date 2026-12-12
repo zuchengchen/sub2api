@@ -123,7 +123,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		return nil, fmt.Errorf("build upstream request: %w", err)
 	}
 
-	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account)
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account, upstreamModel)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
 	}

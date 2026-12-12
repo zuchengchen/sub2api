@@ -126,7 +126,7 @@ func TestCodexOAuthQuotaFailoverIntegration(t *testing.T) {
 	}
 }
 
-func TestCodexOAuthFirstModelRejectionDisablesStickyAccount(t *testing.T) {
+func TestCodexOAuthFirstModelRejectionCoolsOnlyStickyAccountModel(t *testing.T) {
 	require.NoError(t, timezone.Init("UTC"))
 	gin.SetMode(gin.TestMode)
 	store := newCodexIntegrationStore(t)
@@ -151,13 +151,19 @@ func TestCodexOAuthFirstModelRejectionDisablesStickyAccount(t *testing.T) {
 			id := attempts[0].accountID
 			account, err := f.accountRepo.GetByID(ctx, id)
 			require.NoError(t, err)
-			require.Equal(t, service.AccountStatusInactive, account.Status)
-			require.False(t, account.Schedulable)
+			require.Equal(t, service.StatusActive, account.Status)
+			require.True(t, account.Schedulable)
+			require.False(t, account.IsSchedulableForModel("gpt-5.2"))
+			require.True(t, account.IsSchedulableForModel("gpt-5.6-sol"))
+			require.InDelta(t, 1800, account.GetModelRateLimitRemainingTime("gpt-5.2").Seconds(), 10)
 			cached, err := repository.NewSchedulerCache(store.redis).GetAccount(ctx, id)
 			require.NoError(t, err)
 			require.NotNil(t, cached)
-			require.Equal(t, service.AccountStatusInactive, cached.Status)
-			require.False(t, cached.Schedulable)
+			require.Equal(t, service.StatusActive, cached.Status)
+			require.True(t, cached.Schedulable)
+			require.False(t, cached.IsSchedulableForModel("gpt-5.2"))
+			require.True(t, cached.IsSchedulableForModel("gpt-5.6-sol"))
+			require.InDelta(t, 1800, cached.GetModelRateLimitRemainingTime("gpt-5.2").Seconds(), 10)
 			f.drain(t)
 			for _, row := range f.rows(t, f.failoverKey.ID) {
 				require.Equal(t, id, row.accountID)
@@ -179,6 +185,17 @@ func TestCodexOAuthFirstModelRejectionDisablesStickyAccount(t *testing.T) {
 			require.NotEmpty(t, rows)
 			require.Equal(t, next[0].accountID, rows[len(rows)-1].accountID)
 			require.Equal(t, 120, rows[len(rows)-1].input+rows[len(rows)-1].output)
+			// Exclude the backup so a healthy alternative cannot hide an
+			// account-level block of the original credential.
+			selected, _, err := f.gateway.SelectAccountWithScheduler(ctx, f.failoverKey.GroupID, "", "", "gpt-5.6-sol",
+				map[int64]struct{}{next[0].accountID: {}}, service.OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			if selected.ReleaseFunc != nil {
+				selected.ReleaseFunc()
+			}
+			require.True(t, selected.Acquired)
+			require.Equal(t, id, selected.Account.ID)
 			require.Empty(t, upstream.errorsSnapshot())
 		})
 	}

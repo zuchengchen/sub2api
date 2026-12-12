@@ -23,14 +23,16 @@ const oauthReliabilityModelUsage = `{"input_tokens":11,"output_tokens":3,"input_
 type openAIModelUnavailableAccountRepo struct {
 	stubOpenAIAccountRepo
 	attempts []*Account
+	models   []string
 }
 
 func newOpenAIModelUnavailableAccountRepo(account *Account) *openAIModelUnavailableAccountRepo {
 	return &openAIModelUnavailableAccountRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*snapshotOpenAIInferenceAttemptAccount(account)}}}
 }
 
-func (r *openAIModelUnavailableAccountRepo) DisableOpenAIModelUnavailableIfUnchanged(ctx context.Context, attempted *Account) (bool, error) {
+func (r *openAIModelUnavailableAccountRepo) SetOpenAIModelCooldownIfUnchanged(ctx context.Context, attempted *Account, model string, until time.Time, reason string) (bool, error) {
 	r.attempts = append(r.attempts, snapshotOpenAIInferenceAttemptAccount(attempted))
+	r.models = append(r.models, model)
 	current, err := r.GetByID(ctx, attempted.ID)
 	if err != nil {
 		return false, err
@@ -40,8 +42,19 @@ func (r *openAIModelUnavailableAccountRepo) DisableOpenAIModelUnavailableIfUncha
 		!reflect.DeepEqual(OpenAIModelUnavailableRoute(current), OpenAIModelUnavailableRoute(attempted)) {
 		return false, nil
 	}
-	current.Status, current.Schedulable = AccountStatusInactive, false
+	setAccountModelRateLimitSnapshot(current, model, until, reason, time.Now())
 	return true, nil
+}
+
+func (r *openAIModelUnavailableAccountRepo) requireModelCooldown(t *testing.T, model string) {
+	t.Helper()
+	require.Equal(t, []string{model}, r.models)
+	a := &r.accounts[0]
+	require.True(t, a.IsSchedulable())
+	require.True(t, a.IsSchedulableForModel("unrelated-model"))
+	require.False(t, a.IsSchedulableForModel(model))
+	require.Equal(t, string(OpenAIModelUnavailableReason), a.modelRateLimitReason(model))
+	require.WithinDuration(t, time.Now().Add(30*time.Minute), *a.modelRateLimitResetAt(model), 5*time.Second)
 }
 
 func TestOpenAIModelUnavailablePreservesSelectedPassthroughAccount(t *testing.T) {
@@ -233,8 +246,7 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 		require.Equal(t, 3, result.Usage.OutputTokens)
 		require.Empty(t, upstream.bodies)
 		require.Len(t, repo.attempts, 1)
-		require.Equal(t, AccountStatusInactive, repo.accounts[0].Status)
-		require.False(t, repo.accounts[0].Schedulable)
+		repo.requireModelCooldown(t, "gpt-5.2")
 		capture.mu.Lock()
 		require.Len(t, capture.writes, 1)
 		capture.mu.Unlock()
@@ -282,7 +294,7 @@ func TestOpenAIModelUnavailablePooledWebSocketPreservesReplacementAccount(t *tes
 	require.NotNil(t, result, "the second turn must reach its upstream model rejection: %v", err)
 	require.Equal(t, 11, result.Usage.InputTokens)
 	require.Empty(t, repo.attempts)
-	require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot disable the replacement credential")
+	require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot cool down the replacement credential")
 	require.Equal(t, current.Credentials, repo.accounts[0].Credentials)
 }
 

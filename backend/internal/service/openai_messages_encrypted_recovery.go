@@ -116,7 +116,11 @@ func (s *OpenAIGatewayService) sendOpenAIMessagesResponsesRequest(
 		if attemptState != nil {
 			attemptState.body = originalBody
 		}
-		resp, err := s.doOpenAIInferenceUpstream(request, proxyURL, account)
+		modelBody := originalBody
+		if len(modelBody) == 0 {
+			modelBody = diagnosticBody
+		}
+		resp, err := s.doOpenAIInferenceUpstream(request, proxyURL, account, gjson.GetBytes(modelBody, "model").Str)
 		if err != nil || resp == nil || resp.StatusCode != http.StatusBadRequest {
 			return resp, err, false
 		}

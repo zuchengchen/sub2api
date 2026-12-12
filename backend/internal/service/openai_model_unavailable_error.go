@@ -9,14 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tidwall/gjson"
 )
 
 // The model decision applies to the credential and route used for this attempt.
-type OpenAIModelUnavailableDisableRepository interface {
+type OpenAIModelCooldownRepository interface {
 	GetByID(context.Context, int64) (*Account, error)
-	DisableOpenAIModelUnavailableIfUnchanged(context.Context, *Account) (bool, error)
+	SetOpenAIModelCooldownIfUnchanged(context.Context, *Account, string, time.Time, string) (bool, error)
 }
 
 // OpenAIModelUnavailableRoute contains the account routing settings that live
@@ -48,7 +50,7 @@ func sameOpenAIModelAttemptRoute(selected, actual *Account) bool {
 	return true
 }
 
-func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUnavailableDisableRepository {
+func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelCooldownRepository {
 	if s == nil {
 		return nil
 	}
@@ -59,12 +61,31 @@ func (s *OpenAIGatewayService) modelUnavailableAccountRepository() OpenAIModelUn
 	if repo == nil && s.rateLimitService != nil {
 		repo = s.rateLimitService.accountRepo
 	}
-	writer, _ := repo.(OpenAIModelUnavailableDisableRepository)
+	writer, _ := repo.(OpenAIModelCooldownRepository)
 	return writer
 }
 
-func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.Context, attempted *Account) bool {
-	if !attempted.IsOpenAICompatible() {
+// ValidOpenAIModelCooldownKey keeps provider model names separate from the
+// shared image and wallet scopes. Never persist unbounded request content.
+func ValidOpenAIModelCooldownKey(model string) bool {
+	switch model {
+	case "", "AICredits", openAIImageGenerationRateLimitKey, clinePassRateLimitKey, clineCreditsRateLimitKey:
+		return false
+	}
+	return len(model) <= 256 && utf8.ValidString(model) && strings.TrimSpace(model) == model &&
+		strings.IndexFunc(model, unicode.IsControl) < 0
+}
+
+// canonicalModel is the target of this particular attempt, after mapping.
+// Never infer a model from a provider's diagnostic or map the target twice.
+func (s *OpenAIGatewayService) cooldownOpenAIModelUnavailable(ctx context.Context, attempted *Account, canonicalModel string) bool {
+	model := strings.TrimSpace(canonicalModel)
+	if !attempted.IsOpenAICompatible() || !ValidOpenAIModelCooldownKey(model) {
+		return false
+	}
+	// A text endpoint rejecting an image model says nothing about whether
+	// the same credential can serve it on the dedicated images endpoint.
+	if attempted.IsOpenAIOAuthLike() && IsGPTImageGenerationModel(model) && !OpenAIImagesEndpointFromContext(ctx) {
 		return false
 	}
 	writer := s.modelUnavailableAccountRepository()
@@ -73,29 +94,29 @@ func (s *OpenAIGatewayService) disableOpenAIModelUnavailableAccount(ctx context.
 	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
-	applied, err := writer.DisableOpenAIModelUnavailableIfUnchanged(stateCtx, attempted)
+	until := time.Now().Add(upstreamModelNotFoundCooldown)
+	applied, err := writer.SetOpenAIModelCooldownIfUnchanged(stateCtx, attempted, model, until, string(OpenAIModelUnavailableReason))
 	if err != nil {
-		slog.Error("openai_model_unavailable_disable_failed", "account_id", attempted.ID, "error", err)
+		slog.Error("openai_model_unavailable_cooldown_failed", "account_id", attempted.ID, "model", model, "error", err)
 		return false
 	}
 	if applied {
-		s.BlockAccountScheduling(attempted, time.Time{}, string(OpenAIModelUnavailableReason))
-		slog.Info("openai_model_unavailable_account_disabled", "account_id", attempted.ID)
+		slog.Info("openai_model_unavailable_cooldown", "account_id", attempted.ID, "model", model, "until", until)
 	}
 	return applied
 }
 
 // Call at the point where the upstream error is presented as the fixed model
 // rejection. A stream can report the same failure in more than one frame.
-func (s *OpenAIGatewayService) disableOpenAIHTTPModelUnavailable(resp *http.Response) bool {
+func (s *OpenAIGatewayService) cooldownOpenAIHTTPModelUnavailable(resp *http.Response) bool {
 	attempt, ok := openAIUpstreamHTTPAttempt(resp)
 	if !ok || attempt.account == nil || resp.Request.Context().Value(openAIModelUnverifiedResponseKey{}) != nil {
 		return false
 	}
 	attempt.modelUnavailableOnce.Do(func() {
-		attempt.modelDisabled = s.disableOpenAIModelUnavailableAccount(resp.Request.Context(), attempt.account)
+		attempt.modelCooled = s.cooldownOpenAIModelUnavailable(resp.Request.Context(), attempt.account, attempt.canonicalModel)
 	})
-	return attempt.modelDisabled
+	return attempt.modelCooled
 }
 
 type openAIModelUnverifiedResponseKey struct{}
@@ -108,7 +129,7 @@ func markOpenAIModelUnverifiedResponse(resp *http.Response) {
 }
 
 func (s *OpenAIGatewayService) observeOpenAIHTTPModelUnavailable(resp *http.Response, status int, payload []byte) bool {
-	return (isOpenAIModelUnavailableError(status, payload) || openAIErrorHasFixedModelMessage(status, payload)) && s.disableOpenAIHTTPModelUnavailable(resp)
+	return (isOpenAIModelUnavailableError(status, payload) || openAIErrorHasFixedModelMessage(status, payload)) && s.cooldownOpenAIHTTPModelUnavailable(resp)
 }
 
 func (s *OpenAIGatewayService) observeLiteralOpenAIHTTPModelMessage(resp *http.Response, body []byte) {
@@ -117,8 +138,19 @@ func (s *OpenAIGatewayService) observeLiteralOpenAIHTTPModelMessage(resp *http.R
 		return
 	}
 	if openAIErrorHasFixedModelMessage(resp.StatusCode, body) || (attempt.account.IsGrok() && grokErrorHasFixedModelMessage(body)) {
-		s.disableOpenAIHTTPModelUnavailable(resp)
+		s.cooldownOpenAIHTTPModelUnavailable(resp)
 	}
+}
+
+// A provider-specific code may accompany the fixed model error, but explicit
+// credential and quota evidence must still reach the corresponding policy.
+func openAIModelMessageConflictingCode(code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "token_revoked", "token_invalidated", "invalid_api_key", "invalid_token", "token_expired",
+		"insufficient_quota", "usage_limit_reached", "rate_limit_exceeded", "billing_hard_limit_reached":
+		return true
+	}
+	return isOpenAIUpstreamAccessStateCode(code)
 }
 
 // A protocol that forwards an upstream error verbatim can deliver the same
@@ -137,7 +169,8 @@ func openAIErrorHasFixedModelMessage(status int, body []byte) bool {
 			return false
 		}
 		detail := root.Get("detail")
-		return normalized.Message == OpenAIModelUnavailableClientMessage && (normalized.Param == "" || normalized.Param == "model") &&
+		return normalized.Message == OpenAIModelUnavailableClientMessage && !openAIModelMessageConflictingCode(normalized.Code) &&
+			(normalized.Param == "" || normalized.Param == "model") &&
 			(!detail.Exists() || detail.Type == gjson.Null || (detail.Type == gjson.String && detail.Str == normalized.Message))
 	}
 	// ChatGPT uses {"detail":"…"}. Some providers use just {"message":"…"}.
@@ -162,7 +195,7 @@ func openAIErrorHasFixedModelMessage(status int, body []byte) bool {
 			valid = (value.Type == gjson.Number || value.Type == gjson.String) && err == nil && n >= 400 && n <= 599 && (embeddedStatus == 0 || embeddedStatus == n)
 			embeddedStatus = n
 		case "code":
-			valid = value.Type == gjson.String || value.Type == gjson.Null
+			valid = value.Type == gjson.Null || (value.Type == gjson.String && !openAIModelMessageConflictingCode(value.Str))
 		case "param":
 			valid = value.Type == gjson.Null || (value.Type == gjson.String && value.Str == "model")
 		default:
@@ -175,7 +208,7 @@ func openAIErrorHasFixedModelMessage(status int, body []byte) bool {
 
 func (s *OpenAIGatewayService) observeForwardedOpenAIModelMessage(resp *http.Response, status int, body []byte, clientMessage string) {
 	if clientMessage == OpenAIModelUnavailableClientMessage && (openAIErrorHasFixedModelMessage(status, body) || isOpenAIModelUnavailableError(status, body)) {
-		s.disableOpenAIHTTPModelUnavailable(resp)
+		s.cooldownOpenAIHTTPModelUnavailable(resp)
 	}
 }
 
@@ -187,9 +220,9 @@ func (s *OpenAIGatewayService) trackOpenAIModelFailover(resp *http.Response, fai
 		return failure
 	}
 	if openAIErrorHasFixedModelMessage(status, payload) || isOpenAIModelUnavailableError(status, payload) {
-		s.disableOpenAIHTTPModelUnavailable(resp)
+		s.cooldownOpenAIHTTPModelUnavailable(resp)
 	} else if isOpenAIRequestScopedModelError(status, payload) {
-		failure.modelUnavailableDelivery = func() { s.disableOpenAIHTTPModelUnavailable(resp) }
+		failure.modelUnavailableDelivery = func() { s.cooldownOpenAIHTTPModelUnavailable(resp) }
 	}
 	return failure
 }
@@ -249,7 +282,13 @@ func isOpenAIModelUnavailableError(status int, body []byte) bool {
 // Providers can describe an unknown model without a standardized error code.
 // Those hints suffice to stop account rotation or credential penalties.
 func isOpenAIRequestScopedModelError(status int, body []byte) bool {
-	return openAIModelRejection(status, body, true)
+	if openAIModelRejection(status, body, true) {
+		return true
+	}
+	// A bare {"message": "..."} with the exact gateway text has no type
+	// or standardized code. In particular, a 401 here cannot revoke a token.
+	return len(body) <= maxOpenAIErrorNormalizationBytes && bytes.Contains(body, []byte(OpenAIModelUnavailableClientMessage)) &&
+		openAIErrorHasFixedModelMessage(status, body)
 }
 
 func openAIModelRejection(status int, body []byte, includeProviderHints bool) bool {

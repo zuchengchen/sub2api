@@ -619,6 +619,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if err != nil {
 		return err
 	}
+	firstRoutingFields := gjson.GetManyBytes(firstPayload.payloadRaw, "model", "service_tier")
+	if failure := openAIModelCooldownFailure(account, firstRoutingFields[0].String()); failure != nil {
+		return failure
+	}
 
 	useHTTPBridge := !cookieWS && (forceHTTPBridge || s.shouldBridgeOpenAIWSHTTP(account, firstPayload.payloadBytes, firstPayload.previousResponseID))
 	turnState := strings.TrimSpace(c.GetHeader(openAIWSTurnStateHeader))
@@ -687,13 +691,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		bridgeObservedOutput := openAIWSObservedOutputProvenance{legacyPrefix: account.Platform != PlatformOpenAI}
 		bridgeObservedFailoverOutput := openAIWSObservedOutputProvenance{legacyPrefix: account.Platform != PlatformOpenAI}
 		for turn := 1; ; turn++ {
+			upstreamModel := openAIWSPayloadStringFromRaw(currentBridgePayload.payloadRaw, "model")
 			if turn > 1 && hooks != nil && hooks.BeforeRequest != nil {
 				if err := hooks.BeforeRequest(turn, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
 					return err
 				}
 			}
 			if turn > 1 {
-				if err := s.quotaFailureForWSTurn(ctx, account, currentBridgePayload.rawForHash, currentBridgePayload.originalModel); err != nil {
+				if err := s.quotaFailureForWSTurn(ctx, account, currentBridgePayload.rawForHash, currentBridgePayload.originalModel, upstreamModel); err != nil {
 					return err
 				}
 			}
@@ -703,7 +708,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			if hooks != nil && hooks.ObserveClientTurn != nil {
-				hooks.ObserveClientTurn(turn, currentBridgePayload.rawForHash, openAIWSPayloadStringFromRaw(currentBridgePayload.payloadRaw, "model"))
+				hooks.ObserveClientTurn(turn, currentBridgePayload.rawForHash, upstreamModel)
 			}
 			if turnState != "" && c != nil && c.Request != nil {
 				c.Request.Header.Set(openAIWSTurnStateHeader, turnState)
@@ -963,7 +968,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 	readClientMessage = func() ([]byte, error) { return interruptClient.next(ctx, s.openAIWSIngressInterTurnIdleTimeout()) }
 
-	firstRoutingFields := gjson.GetManyBytes(firstPayload.payloadRaw, "model", "service_tier")
 	if cookieWS {
 		reservationPreference := ""
 		if firstPayload.previousResponseID != "" {
@@ -1066,6 +1070,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	agentTaskRecoveryTried := false
+	currentUpstreamModel := firstRoutingFields[0].String()
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
@@ -1100,7 +1105,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if acquireErr != nil {
 			var modelDialErr *openAIWSDialError
 			if errors.As(acquireErr, &modelDialErr) && modelDialErr != nil && isOpenAIRequestScopedModelError(modelDialErr.StatusCode, modelDialErr.ResponseBody) {
-				s.disableOpenAIWSModelUnavailable(ctx, account, modelDialErr.modelAttempt)
+				s.cooldownOpenAIWSModelUnavailable(ctx, account, modelDialErr.modelAttempt, currentUpstreamModel)
 				recordOpenAIWSDialRejected(c, account, acquireErr)
 				return nil, newOpenAIUpstreamFailoverError(modelDialErr.StatusCode, modelDialErr.ResponseHeaders, modelDialErr.ResponseBody, acquireErr.Error(), false)
 			}
@@ -1487,7 +1492,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			replayGuard.Observe(upstreamMessage, eventType)
 			if eventType == "error" || eventType == "response.failed" {
 				if !modelRejectionHandled && openAIWSModelUnavailableFrame(eventType, upstreamMessage) {
-					s.disableOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt)
+					s.cooldownOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt, mappedModel)
 					modelRejectionHandled = true
 				}
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
@@ -1973,7 +1978,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if turn > 1 {
-			if err := s.quotaFailureForWSTurn(ctx, account, currentClientPayload, currentOriginalModel); err != nil {
+			if err := s.quotaFailureForWSTurn(ctx, account, currentClientPayload, currentOriginalModel, currentUpstreamModel); err != nil {
 				return err
 			}
 		}
@@ -1983,7 +1988,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if !skipBeforeTurn && hooks != nil && hooks.ObserveClientTurn != nil {
-			hooks.ObserveClientTurn(turn, currentClientPayload, openAIWSPayloadStringFromRaw(currentPayload, "model"))
+			hooks.ObserveClientTurn(turn, currentClientPayload, currentUpstreamModel)
 		}
 		skipBeforeTurn = false
 		// 剥离本会话已知失效的加密项，阻断同一失效密文随历史反复触发上游拒绝。
@@ -2662,6 +2667,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		currentIdentitySourceRaw = nextPayload.accountIdentitySourceRaw
 		currentClientPayload = nextPayload.rawForHash
 		currentOriginalModel = nextPayload.originalModel
+		currentUpstreamModel = nextRoutingFields[0].String()
 		currentImageBillingModel = nextPayload.imageBillingModel
 		currentImageSizeTier = nextPayload.imageSizeTier
 		currentImageInputSize = nextPayload.imageInputSize

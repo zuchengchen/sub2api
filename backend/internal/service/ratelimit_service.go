@@ -2206,6 +2206,15 @@ const tempUnschedMessageMaxBytes = 2048
 // cooldown expires, instead of re-selecting an account that can never serve
 // the model.
 func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, account *Account, requestedModel string, statusCode int, responseBody []byte) bool {
+	return s.handleModelNotFound(ctx, account, requestedModel, false, statusCode, responseBody)
+}
+
+// The OpenAI gateway has already applied the selected account's model mapping.
+func (s *RateLimitService) handleCanonicalModelNotFound(ctx context.Context, account *Account, model string, statusCode int, responseBody []byte) bool {
+	return s.handleModelNotFound(ctx, account, model, true, statusCode, responseBody)
+}
+
+func (s *RateLimitService) handleModelNotFound(ctx context.Context, account *Account, requestedModel string, canonical bool, statusCode int, responseBody []byte) bool {
 	if s == nil || account == nil || s.accountRepo == nil {
 		return false
 	}
@@ -2224,7 +2233,10 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 	default:
 		return false
 	}
-	modelKey := modelRateLimitKeyForUpstreamModelNotFound(ctx, account, requestedModel)
+	modelKey := strings.TrimSpace(requestedModel)
+	if !canonical {
+		modelKey = modelRateLimitKeyForUpstreamModelNotFound(ctx, account, requestedModel)
+	}
 	if modelKey == "" {
 		return false
 	}
@@ -2232,6 +2244,14 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 		return true
 	}
 	resetAt := time.Now().Add(cooldown)
+	if writer, ok := s.accountRepo.(OpenAIModelCooldownRepository); ok && account.IsOpenAICompatible() {
+		// This includes non-conversation endpoints that use the rate limiter
+		// directly. Respect active deadlines and changes to the credential.
+		if _, err := writer.SetOpenAIModelCooldownIfUnchanged(ctx, account, modelKey, resetAt, string(OpenAIModelUnavailableReason)); err != nil {
+			slog.Warn("upstream_model_not_found_set_model_rate_limit_failed", "account_id", account.ID, "model", modelKey, "error", err)
+		}
+		return true
+	}
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, resetAt, reason); err != nil {
 		slog.Warn("upstream_model_not_found_set_model_rate_limit_failed", "account_id", account.ID, "model", modelKey, "reason", reason, "error", err)
 		return true

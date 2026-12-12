@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -243,13 +244,31 @@ func (s *OpenAIGatewayService) quotaCooldownFailure(a *Account) *UpstreamFailove
 	return nil
 }
 
+// The attempt has not been sent, so a self-contained request may try a
+// different account. There is no upstream HTTP status or account penalty.
+func openAIModelCooldownFailure(a *Account, upstreamModel string) *UpstreamFailoverError {
+	upstreamModel = strings.TrimSpace(upstreamModel)
+	if a.modelRateLimitReason(upstreamModel) != string(OpenAIModelUnavailableReason) || !a.isRateLimitActiveForKey(upstreamModel) {
+		return nil
+	}
+	return &UpstreamFailoverError{
+		Scope:             GatewayFailureScopeRequest,
+		Reason:            OpenAIModelUnavailableReason,
+		ClientStatusCode:  http.StatusBadRequest,
+		ClientMessage:     OpenAIModelUnavailableClientMessage,
+		NextAccountAction: NextAccountRetry,
+	}
+}
+
 // Long-lived sockets can retain an account snapshot from before another replica
-// disabled the account or saw a quota error. Recheck it before sending a new turn.
-func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Account, payload []byte, originalModel string) error {
+// disabled the account or saw a quota or model error. The final upstream model
+// belongs to this socket's route. Only the client model belongs in a retry.
+func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Account, payload []byte, originalModel, upstreamModel string) error {
 	if !a.IsOpenAICompatible() {
 		return nil
 	}
 	unavailable := a.Status == AccountStatusInactive || a.IsOpenAIFreePlan()
+	modelState := a
 	if !unavailable {
 		var latest *Account
 		var err error
@@ -259,6 +278,11 @@ func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Acc
 			latest, err = repo.GetByID(ctx, a.ID)
 		}
 		if err == nil && latest != nil && latest.ID == a.ID {
+			// A just-selected account can be fresher than the shared cache.
+			// Older snapshots also must not undo an explicit model reset.
+			if !latest.UpdatedAt.Before(a.UpdatedAt) {
+				modelState = latest
+			}
 			unavailable = latest.Status == AccountStatusInactive || latest.IsOpenAIFreePlan()
 			recoveredAt, _ := resolveAccountExtraNumber(latest.Extra, OpenAIQuotaRecoveredAtExtraKey)
 			if persistedOpenAIQuotaDeadline(a, time.Now()).IsZero() ||
@@ -280,9 +304,15 @@ func (s *OpenAIGatewayService) quotaFailureForWSTurn(ctx context.Context, a *Acc
 		failure = s.quotaCooldownFailure(a)
 	}
 	if failure == nil {
+		failure = openAIModelCooldownFailure(modelState, upstreamModel)
+	}
+	if failure == nil {
 		return nil
 	}
 	retry := openAIWSIndependentRetryPayload(payload, originalModel)
+	if len(retry) == 0 && IsOpenAIModelUnavailableFailover(failure) {
+		failure.NextAccountAction = NextAccountStop
+	}
 	return newOpenAIWSCurrentTurnFailoverError(failure, retry)
 }
 

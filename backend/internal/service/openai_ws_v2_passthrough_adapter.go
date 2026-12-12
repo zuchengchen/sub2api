@@ -829,6 +829,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	usageMeta.initFromFirstFrame(firstClientMessage, capturedSessionModel)
 	usageMeta.captureRequestedReasoningEffort(originalFirstClientMessage, capturedSessionModel)
 	_, initialUpstreamModel := usageMeta.turnModels(initialRequestModel)
+	if failure := openAIModelCooldownFailure(account, initialUpstreamModel); failure != nil {
+		return failure
+	}
 	SetOpsUpstreamModel(c, initialUpstreamModel)
 	if hooks != nil && hooks.ObserveClientTurn != nil {
 		hooks.ObserveClientTurn(1, originalFirstClientMessage, initialUpstreamModel)
@@ -923,7 +926,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
 		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
-			s.disableOpenAIWSModelUnavailable(ctx, account, modelAttempt)
+			s.cooldownOpenAIWSModelUnavailable(ctx, account, modelAttempt, initialUpstreamModel)
 			recordOpenAIWSDialRejected(c, account, dialErr)
 			return newOpenAIUpstreamFailoverError(statusCode, handshakeHeaders, responseBody, err.Error(), false)
 		}
@@ -1037,6 +1040,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 
 	completedTurns := atomic.Int32{}
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
+	// Only an accepted response.create owns a model rejection. Control frames
+	// between turns must not cool down the preceding turn's model.
+	var pendingRejectionModel atomic.Pointer[string]
+	pendingRejectionModel.Store(usageMeta.upstreamModel.Load())
 	var currentClientCreate atomic.Pointer[[]byte]
 	var hasConnectionState atomic.Bool
 	searchEnabledOnConnection := openAIWSWebSearchDeclared(firstClientMessage)
@@ -1172,18 +1179,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return payload, nil, err
 					}
 				}
-				var retrySource []byte
-				if !hasConnectionState.Load() {
-					retrySource = rawCreate
-				}
-				if err := s.quotaFailureForWSTurn(ctx, account, retrySource, requestModelForThisFrame); err != nil {
-					return payload, nil, err
-				}
-				if hooks != nil && hooks.BeforeTurn != nil {
-					if err := hooks.BeforeTurn(turnNo); err != nil {
-						return payload, nil, err
-					}
-				}
 				if hooks != nil && hooks.MapRequestModel != nil {
 					upstreamModel, err := hooks.MapRequestModel(turnNo, requestModelForThisFrame)
 					if err != nil {
@@ -1224,6 +1219,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				model = capturedSessionModel
 			}
 			if isResponseCreate {
+				var retrySource []byte
+				if !hasConnectionState.Load() {
+					retrySource = rawCreate
+				}
+				if err := s.quotaFailureForWSTurn(ctx, account, retrySource, requestModelForThisFrame, model); err != nil {
+					return payload, nil, err
+				}
+				if hooks != nil && hooks.BeforeTurn != nil {
+					if err := hooks.BeforeTurn(turnNo); err != nil {
+						return payload, nil, err
+					}
+				}
 				if err := s.CheckOpenAIAstraModelPolicy(ctx, account, model); err != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "model is no longer available on this account; reconnect", err)
 				}
@@ -1325,11 +1332,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
-	lastModelRejectionTurn := int32(-1)
-	disableForModelRejection := func() {
-		if turn := completedTurns.Load(); turn != lastModelRejectionTurn {
-			s.disableOpenAIWSModelUnavailable(ctx, account, modelAttempt)
-			lastModelRejectionTurn = turn
+	cooldownForModelRejection := func() {
+		// An error frame and its response.failed may describe one rejection.
+		if model := pendingRejectionModel.Swap(nil); model != nil {
+			// The relay invokes AfterTurn before writing a standalone terminal
+			// to the client. Exclude this rejection from account health now.
+			MarkOpenAIRequestModelRejection(c)
+			s.cooldownOpenAIWSModelUnavailable(ctx, account, modelAttempt, *model)
 		}
 	}
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
@@ -1346,6 +1355,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if startedAt == nil {
 					return time.Time{}
 				}
+				// Publish only when the relay is about to write this turn.
+				// Earlier, a late control frame could be attributed to a
+				// request still being inspected by ObserveClientTurn.
+				pendingRejectionModel.Store(usageMeta.upstreamModel.Load())
 				return *startedAt
 			},
 			// Passthrough idle is enforced only after a completed turn by
@@ -1443,6 +1456,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				if openAIWSPassthroughIsTerminalOutput(payload) {
 					webSearchHistory.complete(completedResponseID, writeErr == nil)
+					pendingRejectionModel.Store(nil)
 					currentClientCreate.Store(nil)
 					turnLifecycle.finishTerminalWrite(writeErr == nil, clientFrameConn.markTurnCompleted)
 				}
@@ -1468,7 +1482,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					if msgType == coderws.MessageBinary && bytes.Contains(payload, []byte(OpenAIModelUnavailableClientMessage)) {
 						eventType := gjson.GetBytes(payload, "type").String()
 						if (eventType == "error" || eventType == "response.failed") && openAIErrorHasFixedModelMessage(http.StatusBadRequest, payload) {
-							disableForModelRejection()
+							cooldownForModelRejection()
 						}
 					}
 					return nil
@@ -1480,7 +1494,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if eventType == "error" || eventType == "response.failed" {
 					cyberHit := markOpenAIWSV2PassthroughCyberPolicy(c, payload)
 					if openAIWSModelUnavailableFrame(eventType, payload) {
-						disableForModelRejection()
+						cooldownForModelRejection()
 						return nil
 					}
 					if cyberHit {
