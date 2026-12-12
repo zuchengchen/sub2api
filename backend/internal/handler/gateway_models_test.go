@@ -382,6 +382,7 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 	const groupID int64 = 28
 	const mappedModel = "gpt-5.3-codex"
 	const alias = "team-coder"
+	const astra = "gpt-6.3-astra"
 	accounts := []service.Account{
 		{ID: 1, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Extra: astraHandlerExtra("healthy")},
 		{
@@ -400,10 +401,11 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 		}
 	}
 	tests := []struct {
-		name     string
-		accounts []service.Account
-		config   service.GroupModelAllowlist
-		want     []string
+		name      string
+		groupName string
+		accounts  []service.Account
+		config    service.GroupModelAllowlist
+		want      []string
 	}{
 		{
 			name:     "unmapped and mapped accounts retain defaults and aliases",
@@ -423,8 +425,28 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 		{
 			name:     "custom list can select defaults and aliases",
 			accounts: accounts,
-			config:   service.GroupModelAllowlist{Enabled: true, Models: []string{alias, "gpt-5.6-sol", mappedModel, "unknown-model"}},
-			want:     []string{alias, "gpt-5.6-sol", mappedModel},
+			config:   service.GroupModelAllowlist{Enabled: true, Models: []string{alias, "gpt-5.6-sol", mappedModel, astra, "unknown-model"}},
+			want:     []string{alias, "gpt-5.6-sol", mappedModel, astra},
+		},
+		{
+			name:      "welfare group with a disabled Astra selection keeps the default catalog",
+			groupName: service.TiboWelfareGroupName,
+			accounts:  accounts[:1],
+			config:    service.GroupModelAllowlist{Models: []string{astra}},
+			want:      subscriptionDefaults,
+		},
+		{
+			name:      "healthy group wildcard includes Astra alongside older models",
+			groupName: service.TiboHealthyGroupName,
+			accounts:  accounts[:1],
+			config:    service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-6.2-astra"}},
+			want:      subscriptionDefaults,
+		},
+		{
+			name:     "group selection of Astra respects account mappings",
+			accounts: accounts[1:],
+			config:   service.GroupModelAllowlist{Enabled: true, Models: []string{alias, astra}},
+			want:     []string{alias},
 		},
 		{
 			name:     "unavailable custom selection remains empty",
@@ -469,7 +491,7 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 				c, _ := gin.CreateTestContext(rec)
 				c.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
 				c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{
-					Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, ModelAllowlist: tt.config},
+					Group: &service.Group{ID: groupID, Name: tt.groupName, Platform: service.PlatformOpenAI, ModelAllowlist: tt.config},
 				})
 				h.Models(c)
 				require.Equal(t, http.StatusOK, rec.Code)
