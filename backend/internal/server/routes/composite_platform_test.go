@@ -83,6 +83,39 @@ func TestCompositeTargetPlatformMiddlewareResolvesModelAndRestoresBody(t *testin
 	require.Equal(t, http.StatusNoContent, w.Code)
 }
 
+func TestCompositeTargetPlatformAstraCompactKeepsSourceForForwarder(t *testing.T) {
+	resolver := service.NewCompositeRouteResolver(compositeRouteRepoStub{
+		routes: []service.CompositeModelRoute{{
+			ID: 1, GroupID: 1, PublicModel: "gpt-6.2-astra", MatchType: service.CompositeRouteMatchExact,
+			TargetPlatform: service.PlatformOpenAI, UpstreamModel: "gpt-5.5",
+			Endpoint: service.CompositeRouteEndpointAny, Enabled: true,
+		}},
+	})
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		id := int64(1)
+		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
+			GroupID: &id, Group: &service.Group{ID: id, Platform: service.PlatformComposite},
+		})
+	}, compositeTargetPlatformMiddleware(resolver))
+	const payload = `{"model":"gpt-6.2-astra","input":"gpt-6-astra"}`
+	const path = "/v1/responses/compact"
+	router.POST(path, func(c *gin.Context) {
+		target, ok := service.ResolvedUpstreamModelFromContext(c.Request.Context())
+		require.True(t, ok)
+		require.Equal(t, "gpt-6.3-astra", target)
+		body, err := io.ReadAll(c.Request.Body)
+		require.NoError(t, err)
+		require.JSONEq(t, payload, string(body))
+		c.Status(http.StatusNoContent)
+	})
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, http.StatusNoContent, w.Code)
+}
+
 func TestCompositeTargetPlatformMiddlewareUsesExplicitRouteAndRewritesBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

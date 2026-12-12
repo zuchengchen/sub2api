@@ -936,7 +936,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
 	ctx := c.Request.Context()
 	mode = normalizeAccountTestMode(mode)
-	if err := validateRetiredOpenAIRequestModel(account, modelID, false, account.GetMappedModel(modelID)); err != nil {
+	if err := validateRetiredOpenAIRequestModel(account, modelID, false, routeOpenAIAccountModel(account, modelID, account.GetMappedModel(modelID))); err != nil {
 		return s.sendErrorAndEnd(c, err.Error())
 	}
 
@@ -953,7 +953,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// account model mapping. Native remote compaction v2 rides the ordinary
 	// /responses wire and does NOT apply the legacy compact-only mapping
 	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
-	testModelID = account.GetMappedModel(testModelID)
+	testModelID = routeOpenAIAccountModel(account, testModelID, account.GetMappedModel(testModelID))
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}

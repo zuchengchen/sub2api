@@ -145,7 +145,7 @@ func TestForward_AstraOAuth_ModeMatrix_Preserved(t *testing.T) {
 			for _, tt := range cases {
 				t.Run(tt.name+"/"+branch+"/stream="+map[bool]string{true: "true", false: "false"}[stream], func(t *testing.T) {
 					s := newAstraOAuthSetup(t, passthrough)
-					inner := `{"id":"resp_test","model":"gpt-6-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+					inner := `{"id":"resp_test","model":"gpt-6.3-astra","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 					s.upstream.resp = &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -161,7 +161,9 @@ func TestForward_AstraOAuth_ModeMatrix_Preserved(t *testing.T) {
 						"OAuth account must hit the Codex responses endpoint")
 
 					forwarded := s.upstream.lastBody
-					require.Equal(t, "gpt-6-astra", gjson.GetBytes(forwarded, "model").String())
+					require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(forwarded, "model").String())
+					require.Equal(t, "gpt-6-astra", result.Model)
+					require.Equal(t, "gpt-6.3-astra", result.UpstreamResponseModel)
 
 					mode := gjson.GetBytes(forwarded, "reasoning.mode")
 					if tt.wantMod == "" {
@@ -190,7 +192,7 @@ func TestForward_AstraOAuth_NonStreamAggregation_PreservesResponseReasoningMode(
 	gin.SetMode(gin.TestMode)
 	s := newAstraOAuthSetup(t, false)
 	// response.completed.response carries a top-level reasoning:{mode:pro,effort:max}.
-	inner := `{"id":"resp_astra","object":"response","created_at":0,"status":"completed","model":"gpt-6-astra","reasoning":{"mode":"pro","effort":"max"},"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	inner := `{"id":"resp_astra","object":"response","created_at":0,"status":"completed","model":"gpt-6.3-astra","reasoning":{"mode":"pro","effort":"max"},"output":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}]},{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	s.upstream.resp = &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -208,6 +210,7 @@ func TestForward_AstraOAuth_NonStreamAggregation_PreservesResponseReasoningMode(
 	require.Equal(t, "pro", gjson.Get(downstream, "reasoning.mode").String(),
 		"aggregated response object must keep reasoning.mode")
 	require.Equal(t, "max", gjson.Get(downstream, "reasoning.effort").String())
+	require.Equal(t, "hi", gjson.Get(downstream, `output.#(type=="message").content.0.text`).String())
 }
 
 // TestForward_AstraOAuth_Stream_PreservesResponseReasoningMode drives client
@@ -216,7 +219,7 @@ func TestForward_AstraOAuth_NonStreamAggregation_PreservesResponseReasoningMode(
 func TestForward_AstraOAuth_Stream_PreservesResponseReasoningMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	s := newAstraOAuthSetup(t, false)
-	inner := `{"id":"resp_astra","object":"response","created_at":0,"status":"completed","model":"gpt-6-astra","reasoning":{"mode":"pro","effort":"max"},"output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
+	inner := `{"id":"resp_astra","object":"response","created_at":0,"status":"completed","model":"gpt-6.3-astra","reasoning":{"mode":"pro","effort":"max"},"output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`
 	s.upstream.resp = &http.Response{
 		StatusCode: http.StatusOK,
 		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
@@ -242,4 +245,5 @@ func TestForward_AstraOAuth_Stream_PreservesResponseReasoningMode(t *testing.T) 
 	require.Equal(t, "pro", gjson.Get(completedJSON, "response.reasoning.mode").String(),
 		"streamed completed response object must keep reasoning.mode")
 	require.Equal(t, "max", gjson.Get(completedJSON, "response.reasoning.effort").String())
+	require.Equal(t, "hi", gjson.Get(completedJSON, `response.output.#(type=="message").content.0.text`).String())
 }

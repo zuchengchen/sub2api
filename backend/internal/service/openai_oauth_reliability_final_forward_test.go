@@ -109,7 +109,7 @@ func TestOAuthLiteHostedSearchHistoryForwardedOnStandardHTTP(t *testing.T) {
 			}
 			account := newCodexSynthTestAccount(9232, AccountTypeOAuth)
 			account.Extra["openai_passthrough"] = tc.route == "passthrough"
-			upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_history", "gpt-6-astra")}
+			upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_history", "gpt-6.3-astra")}
 			svc := &OpenAIGatewayService{cfg: codexSynthEnabledConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
 			if tc.route == "metadata_with_image_bridge" {
 				svc.cfg.Gateway.ForceCodexCLI = true
@@ -127,7 +127,7 @@ func TestOAuthLiteHostedSearchHistoryForwardedOnStandardHTTP(t *testing.T) {
 			if tc.marker {
 				require.Equal(t, "keep", sent.Get("client_metadata.fixture_key").String())
 			}
-			require.Equal(t, "gpt-6-astra", sent.Get("model").String())
+			require.Equal(t, "gpt-6.3-astra", sent.Get("model").String())
 			require.Equal(t, "all_turns", sent.Get("reasoning.context").String())
 			require.Equal(t, gjson.False, sent.Get("parallel_tool_calls").Type)
 			require.JSONEq(t, `[{"type":"web_search","external_web_access":false}]`, sent.Get("tools").Raw)
@@ -161,6 +161,9 @@ func TestOAuthLiteHostedSearchHistoryCompactHTTP(t *testing.T) {
 				if native {
 					path = "/v1/responses"
 					var err error
+					// Exercise fallback on a model without a forced Astra redirect.
+					body, err = sjson.SetBytes(body, "model", "gpt-6.2-sol")
+					require.NoError(t, err)
 					body, err = sjson.SetBytes(body, "stream", true)
 					require.NoError(t, err)
 					body, err = sjson.SetRawBytes(body, "input.-1", []byte(`{"type":"compaction_trigger"}`))
@@ -186,11 +189,12 @@ func TestOAuthLiteHostedSearchHistoryCompactHTTP(t *testing.T) {
 				require.NotNil(t, result)
 				if native {
 					require.Len(t, upstream.bodies, 2)
+					require.Equal(t, "gpt-6.2-sol", gjson.GetBytes(upstream.bodies[0], "model").String())
 					require.Equal(t, "gpt-6-sol", gjson.GetBytes(upstream.bodies[1], "model").String())
 				} else {
 					require.Len(t, upstream.bodies, 1)
+					require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.bodies[0], "model").String())
 				}
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(upstream.bodies[0], "model").String())
 				for i, wire := range upstream.bodies {
 					require.Empty(t, upstream.requests[i].Header.Get(responsesLiteHeader))
 					require.JSONEq(t, oauthLiteSearchHistoryItem, gjson.GetBytes(wire, `input.#(type=="web_search_call")`).Raw)

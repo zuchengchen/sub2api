@@ -117,6 +117,9 @@ func (r *CompositeRouteResolver) Resolve(ctx context.Context, groupID int64, mod
 			if upstreamModel == "" {
 				upstreamModel = model
 			}
+			if route.TargetPlatform == PlatformOpenAI {
+				upstreamModel = routeOpenAIAstraMapping(model, upstreamModel)
+			}
 			return CompositeRouteDecision{
 				Matched:        true,
 				Source:         CompositeRouteSourceExplicit,

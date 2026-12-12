@@ -90,15 +90,15 @@ func (c *openAIWSPolicyEnforcingFrameConn) Close() error {
 }
 
 // openAIWSPassthroughPolicyModelForFrame returns the model actually forwarded
-// by a passthrough WS frame. Passthrough only replaces authentication, so an
-// account's ordinary model_mapping and Codex aliases must not rewrite it.
+// by a passthrough WS frame. Mandatory OpenAI routing applies here. Ordinary
+// account model_mapping and unrelated Codex aliases keep their wire values.
 func openAIWSPassthroughPolicyModelForFrame(account *Account, payload []byte) string {
 	if account == nil || len(payload) == 0 {
 		return ""
 	}
 	original := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-	if original == "" {
-		return ""
+	if account.Platform == PlatformOpenAI {
+		return routeOpenAIAstraModel(original)
 	}
 	return original
 }
@@ -1201,10 +1201,16 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// → 不带 model 的 response.create fallback 到 gpt-4o" 的
 			// 绕过路径。这里只看 session.update 事件中的 session.model
 			// 字段，response.create 自己的 model 仍然由其本帧字段决定。
+			usageMeta.updateSessionRequestModel(payload)
+			if eventType == "session.update" && account.Platform == PlatformOpenAI {
+				payload, filterErr = routeOpenAIAstraModelInJSON(payload, "session.model")
+				if filterErr != nil {
+					return payload, nil, filterErr
+				}
+			}
 			if updated := openAIWSPassthroughPolicyModelFromSessionFrame(account, payload); updated != "" {
 				capturedSessionModel = updated
 			}
-			usageMeta.updateSessionRequestModel(payload)
 			if requestModelForThisFrame == "" {
 				requestModelForThisFrame = usageMeta.requestModelForFrame(payload)
 			}

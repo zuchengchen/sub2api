@@ -410,6 +410,32 @@ func TestProxyLiveSidebandForwardsTextAndBinary(t *testing.T) {
 	require.Equal(t, coderws.MessageBinary, clientBinary.messageType)
 	require.Equal(t, []byte{1, 2, 3}, clientBinary.payload)
 
+	for _, frame := range []struct {
+		kind coderws.MessageType
+		body string
+		want string
+	}{
+		{coderws.MessageText, `{"type":"session.update","session":{"model":"gpt-6-astra","instructions":"say gpt-6-astra"}}`,
+			`{"type":"session.update","session":{"model":"gpt-6.3-astra","instructions":"say gpt-6-astra"}}`},
+		{coderws.MessageBinary, `{"type":"response.create","response":{"model":"gpt-6.2-astra","metadata":{"model":"gpt-6-astra"}}}`,
+			`{"type":"response.create","response":{"model":"gpt-6.3-astra","metadata":{"model":"gpt-6-astra"}}}`},
+		{coderws.MessageText, `{"type":"response.create","model":"gpt-6-astra"}`,
+			`{"type":"response.create","model":"gpt-6.3-astra"}`},
+		{coderws.MessageText, `{"type":"session.update","session":{"model":"gpt-live-test"}}`,
+			`{"type":"session.update","session":{"model":"gpt-live-test"}}`},
+		{coderws.MessageBinary, `{"type":"client.text","session":{"model":"gpt-6-astra"}}`,
+			`{"type":"client.text","session":{"model":"gpt-6-astra"}}`},
+	} {
+		require.NoError(t, client.Write(ctx, frame.kind, []byte(frame.body)))
+		select {
+		case forwarded := <-upstream.writes:
+			require.Equal(t, frame.kind, forwarded.messageType)
+			require.Equal(t, frame.want, string(forwarded.payload))
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for forwarded Live frame")
+		}
+	}
+
 	upstream.reads <- liveTestFrame{messageType: coderws.MessageText, payload: []byte(`{"type":"server.text"}`)}
 	messageType, payload, err := client.Read(ctx)
 	require.NoError(t, err)

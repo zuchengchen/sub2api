@@ -991,6 +991,9 @@ func prioritizeOpenAICompactAccounts(accounts []*Account) []*Account {
 // would be sent for a given request, honoring the legacy compact-only mapping
 // when the caller is on the /responses/compact path.
 func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedModel string, requireCompact bool) string {
+	if routed := routeOpenAIAccountModel(account, requestedModel, requestedModel); routed != requestedModel {
+		return routed
+	}
 	// Forward checks the raw Chat Completions fallback before passthrough.
 	// These API-key accounts therefore apply normal account model_mapping and
 	// upstream normalization, but never compact_model_mapping.
@@ -1021,7 +1024,7 @@ func resolveOpenAIAccountUpstreamModelForRequest(account *Account, requestedMode
 	if requireCompact && account != nil {
 		if compactModel, matched := account.ResolveCompactMappedModel(strings.TrimSpace(requestedModel)); matched {
 			if compactModel = strings.TrimSpace(compactModel); compactModel != "" {
-				return compactModel
+				return routeOpenAIAccountModel(account, requestedModel, compactModel)
 			}
 		}
 	}
@@ -1058,6 +1061,7 @@ func resolveOpenAIForwardMappedModels(account *Account, requestedModel string, r
 	if billingModel == "" {
 		billingModel = requestedModel
 	}
+	billingModel = routeOpenAIAccountModel(account, requestedModel, billingModel)
 	upstreamModel = resolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 	if strings.TrimSpace(upstreamModel) == "" {
 		upstreamModel = billingModel

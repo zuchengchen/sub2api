@@ -111,7 +111,7 @@ func TestHTTPToWSNativeIncrementalImagesAndSizeFallback(t *testing.T) {
 	require.Equal(t, 2, strings.Count(string(replay), "data:image/png;base64,"))
 	require.True(t, gjson.GetBytes(replay, "tools").IsArray())
 	require.Equal(t, "call_lookup", gjson.GetBytes(replay, "input.3.call_id").String())
-	require.Equal(t, "gpt-6-astra", gjson.GetBytes(replay, "model").String())
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(replay, "model").String())
 	require.Equal(t, "xhigh", gjson.GetBytes(replay, "reasoning.effort").String())
 	require.False(t, gjson.GetBytes(replay, "previous_response_id").Exists())
 	// HTTP output does not advance the WS checkpoint. On this same linear

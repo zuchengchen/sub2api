@@ -24,7 +24,7 @@ func openAITiboProbePayload() map[string]any {
 }
 
 func openAICookieWSIsProbePayloadRaw(payload []byte) bool {
-	if !gjson.ValidBytes(payload) || gjson.GetBytes(payload, "model").String() != openAICodexTicketDefaultModel ||
+	if !gjson.ValidBytes(payload) || routeOpenAIAstraModel(gjson.GetBytes(payload, "model").String()) != openAICodexTicketDefaultModel ||
 		strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String()) != "" ||
 		strings.TrimSpace(gjson.GetBytes(payload, "instructions").String()) != "" ||
 		len(gjson.GetBytes(payload, "tools").Array()) != 0 {

@@ -981,7 +981,7 @@ func TestOpenAIGatewayService_Forward_MissingInstructionsUsesEffectiveModelTempl
 	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-6-astra","stream":true,"store":true,"input":[{"type":"text","text":"hi"}]}`))
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Equal(t, "gpt-6-astra", gjson.GetBytes(upstream.lastBody, "model").String())
+	require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(upstream.lastBody, "model").String())
 	instructions := gjson.GetBytes(upstream.lastBody, "instructions").String()
 	require.True(t, strings.HasPrefix(strings.TrimSpace(instructions), "You are Codex, an agent based on GPT-6."))
 	require.NotContains(t, instructions, "You are Codex, a coding agent based on GPT-5.")

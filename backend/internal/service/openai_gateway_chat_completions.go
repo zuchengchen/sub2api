@@ -137,7 +137,20 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	nativeReplayAuthorization := nativeReasoningChatAuthorization{mode: NativeReasoningReplayModeOff}
 	if isCodexOAuthAccount(account) && !account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() &&
 		(s.pluginManager == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account)) {
-		nativeReplayAuthorization = s.resolveNativeReasoningChatAuthorization(c, nativeReplayModel)
+		// A grant for the legacy 6.2 endpoint remains scoped to that endpoint.
+		// Bind the replay and all cache checks to the actual upstream model.
+		grantModel := nativeReplayModel
+		if nativeReplayModel == openAIAstraRouteTarget {
+			source := requestedModel
+			if routeOpenAIAstraModel(source) != openAIAstraRouteTarget {
+				source = configuredOpenAIForwardModel(account, requestedModel, defaultMappedModel)
+			}
+			if normalizeKnownOpenAICodexModel(source) == "gpt-6.2-astra" {
+				grantModel = "gpt-6.2-astra"
+			}
+		}
+		nativeReplayAuthorization = s.resolveNativeReasoningChatAuthorization(c, grantModel)
+		nativeReplayAuthorization.model = nativeReplayModel
 	}
 	nativeChat := s.beginNativeReasoningChat(c, account, body, nativeReplayAuthorization)
 	if nativeChat != nil {

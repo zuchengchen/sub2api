@@ -149,21 +149,21 @@ func TestOpenAIResponsesNonstreamWSPartialSettlementOnce(t *testing.T) {
 				if err != nil {
 					return
 				}
-				if gjson.GetBytes(request, "model").String() != "gpt-6-astra" {
-					t.Errorf("mapped model changed on wire")
+				if model := gjson.GetBytes(request, "model").String(); model != "gpt-6.3-astra" {
+					t.Errorf("upstream response.create model = %q, want gpt-6.3-astra", model)
 					return
 				}
 				n := frames.Add(1)
 				if n > 1 {
-					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_recovered","model":"gpt-6-astra","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_recovered","model":"gpt-6.3-astra","status":"completed","output":[],"usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
 					return
 				}
-				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-6-astra","status":"in_progress"}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.created","response":{"id":"resp_partial","model":"gpt-6.3-astra","status":"in_progress"}}`))
 				if tc.prefix != "" {
 					_ = conn.WriteMessage(websocket.TextMessage, []byte(tc.prefix))
 				}
 				if !tc.recoverable {
-					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.in_progress","response":{"id":"resp_partial","model":"gpt-6-astra","usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
+					_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.in_progress","response":{"id":"resp_partial","model":"gpt-6.3-astra","usage":{"input_tokens":11,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}}}}`))
 				}
 				switch tc.failure {
 				case "capacity":
@@ -328,7 +328,7 @@ func TestOpenAIResponsesNonstreamWSPartialSettlementOnce(t *testing.T) {
 					require.Equal(t, "resp_partial", log.RequestID)
 				}
 				require.NotNil(t, log.UpstreamModel)
-				require.Equal(t, "gpt-6-astra", *log.UpstreamModel)
+				require.Equal(t, "gpt-6.3-astra", *log.UpstreamModel)
 				require.NotNil(t, log.ReasoningEffort)
 				require.Equal(t, "high", *log.ReasoningEffort)
 				require.Equal(t, 2, log.CacheReadTokens)

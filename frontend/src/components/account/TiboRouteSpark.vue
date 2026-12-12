@@ -22,12 +22,12 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { TiboRouteVerdict } from '@/types'
+import type { TiboRouteSample } from '@/types'
 
 const props = withDefaults(defineProps<{
   model: string
   verdict: string
-  samples?: { verdict: TiboRouteVerdict; at?: string }[]
+  samples?: TiboRouteSample[]
   compact?: boolean
 }>(), {
   samples: () => [],
@@ -38,7 +38,7 @@ const { t } = useI18n()
 const sampleLimit = 24
 
 const shortName = computed(() => {
-  if (props.model === 'gpt-6-astra') return 'astra'
+  if (props.model === 'gpt-6-astra' || props.model === 'gpt-6.3-astra') return 'astra'
   if (props.model === 'gpt-5.6-sol') return 'sol'
   return props.model
 })
@@ -54,15 +54,15 @@ const slots = computed(() => {
 
 const sparkLabel = computed(() => t('admin.accounts.openai.codexTiboRecentSamples'))
 
-function slotClass(slot: { verdict: TiboRouteVerdict; at?: string } | null) {
+function slotClass(slot: TiboRouteSample | null) {
   if (!slot) return 'bg-gray-200 dark:bg-gray-700'
   if (slot.verdict === 'healthy') return 'bg-emerald-500'
   return 'bg-red-500'
 }
 
-function slotTitle(slot: { verdict: TiboRouteVerdict; at?: string } | null) {
+function slotTitle(slot: TiboRouteSample | null) {
   if (!slot) return t('admin.accounts.openai.codexTiboSampleEmpty')
   const label = t(`admin.accounts.openai.codexTiboRouteVerdict.${slot.verdict}`)
-  return slot.at ? `${label} · ${slot.at}` : label
+  return [slot.model || props.model, label, slot.at].filter(Boolean).join(' · ')
 }
 </script>

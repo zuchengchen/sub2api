@@ -271,7 +271,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	// token 计数都返回 no available accounts。
 	c.Request = c.Request.WithContext(service.WithOpenAIProfitControlSuppressed(c.Request.Context()))
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
-	currentRoutingModel := routingModel
+	currentRoutingModel := service.NormalizeOpenAICompatRequestedModel(openAIChannelForwardModel(channelMapping, routingModel))
 	if preferredMappedModel != "" {
 		currentRoutingModel = preferredMappedModel
 	}

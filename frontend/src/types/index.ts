@@ -1245,6 +1245,12 @@ export interface OpenAICookieWSSlotStatus {
 export type TiboRouteName = 'http' | 'bps' | 'cookie_ws'
 export type TiboRouteVerdict = 'healthy' | 'unknown' | 'degraded' | 'unavailable'
 
+export interface TiboRouteSample {
+  verdict: TiboRouteVerdict
+  at?: string
+  model?: string
+}
+
 // Admin view of one Tibo HTTP route. `verdict` is the effective verdict used
 // for routing; `confirmed` is the last confirmed one and may differ from it
 // once the confirmation goes stale.
@@ -1259,7 +1265,7 @@ export interface TiboRouteStatus {
   last_sample?: 'healthy' | 'unknown' | 'degraded'
   last_http?: number
   last_answer?: string
-  recent_samples?: { verdict: TiboRouteVerdict; at?: string }[]
+  recent_samples?: TiboRouteSample[]
   probes_hour: number
   flips_hour: number
   // Calibration counters since the gateway process started. A vote window

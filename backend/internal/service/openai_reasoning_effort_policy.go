@@ -53,6 +53,9 @@ type openAIReasoningEffortPolicy struct {
 	maxEffort string
 	overLimit string
 	mappings  []ReasoningEffortMapping
+	// Messages applies policy after conversion, when the body already carries
+	// the upstream model. Keep any legacy Astra rule scoped to the caller's ID.
+	astraSource string
 }
 
 // ReasoningEffortOverLimitError is returned when a group policy is set to deny
@@ -463,7 +466,20 @@ func WithOpenAIReasoningEffortPolicyForMessages(ctx context.Context, body []byte
 		}
 		mappings = noneMappings
 	}
-	return WithOpenAIReasoningEffortPolicy(ctx, maxEffort, mappings, overLimit)
+	ctx = WithOpenAIReasoningEffortPolicy(ctx, maxEffort, mappings, overLimit)
+	return withOpenAIAstraPolicySource(ctx, gjson.GetBytes(body, "model").String())
+}
+
+func withOpenAIAstraPolicySource(ctx context.Context, model string) context.Context {
+	if ctx == nil || routeOpenAIAstraModel(model) == model {
+		return ctx
+	}
+	policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy)
+	if !ok || policy.astraSource != "" || len(policy.mappings) == 0 {
+		return ctx
+	}
+	policy.astraSource = model
+	return context.WithValue(ctx, openAIReasoningEffortPolicyContextKey{}, policy)
 }
 
 // ApplyOpenAIReasoningEffortPolicyFromContext applies a policy previously bound
@@ -476,7 +492,7 @@ func ApplyOpenAIReasoningEffortPolicyFromContext(ctx context.Context, body []byt
 	if !ok {
 		return body, false, nil
 	}
-	return ApplyOpenAIReasoningEffortPolicy(body, policy.maxEffort, policy.mappings, policy.overLimit)
+	return applyReasoningEffortPolicyForModel(body, policy.maxEffort, policy.mappings, policy.overLimit, policy.astraSource)
 }
 
 func mapReasoningEffort(raw string, mappings []ReasoningEffortMapping, requestModel string) (string, bool) {
@@ -521,6 +537,10 @@ func sanitizeGroupReasoningEffortPolicy(group *Group) {
 // so upstream defaults stay in control. It understands both OpenAI and
 // Anthropic request field shapes.
 func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit string) ([]byte, bool, error) {
+	return applyReasoningEffortPolicyForModel(body, maxEffort, mappings, overLimit, "")
+}
+
+func applyReasoningEffortPolicyForModel(body []byte, maxEffort string, mappings []ReasoningEffortMapping, overLimit, astraSource string) ([]byte, bool, error) {
 	maxRank, hasMax := reasoningEffortRank(maxEffort)
 	if len(body) == 0 || (!hasMax && len(mappings) == 0) {
 		return body, false, nil
@@ -529,6 +549,9 @@ func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []Reason
 	canonicalMax := NormalizeMaxReasoningEffort(maxEffort)
 
 	requestModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	if requestModel == openAIAstraRouteTarget && astraSource != "" {
+		requestModel = astraSource
+	}
 	result := body
 	changed := false
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
@@ -573,6 +596,7 @@ func ApplyReasoningEffortPolicy(body []byte, maxEffort string, mappings []Reason
 }
 
 func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHooks) ([]byte, error) {
+	payload = PreserveAstraReasoningEffort(payload, gjson.GetBytes(payload, "model").String(), "reasoning.effort")
 	if hooks == nil || (hooks.MaxReasoningEffort == "" && len(hooks.ReasoningEffortMappings) == 0) {
 		return payload, nil
 	}

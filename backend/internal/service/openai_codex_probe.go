@@ -100,7 +100,8 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
 		return fmt.Errorf("invalid Codex probe JSON object")
 	}
-	model := normalizeOpenAIModelForUpstream(account, firstNonEmptyString(body["model"]))
+	requestedModel := firstNonEmptyString(body["model"])
+	model := normalizeOpenAIModelForUpstream(account, routeOpenAIAccountModel(account, requestedModel, requestedModel))
 	body["model"] = model
 	descriptor, hasDescriptor := openai.CodexCatalogModelForSlug(model)
 	profile, _ := resolveCodexWireProfile(identity.version, codexProbeConfig(s.cfg).Gateway.CodexWire.Profile)

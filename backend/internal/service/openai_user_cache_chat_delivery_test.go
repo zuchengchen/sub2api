@@ -34,12 +34,16 @@ func TestGPTFamilyChatCacheDeliveryDiagnosticHTTP(t *testing.T) {
 
 func testChatCacheDeliveryDiagnosticHTTP(t *testing.T, model string) {
 	t.Helper()
+	upstreamModel := model
+	if model == "gpt-6.2-astra" {
+		upstreamModel = "gpt-6.3-astra"
+	}
 	for _, stream := range []bool{false, true} {
 		t.Run(strconvBoolForUserCacheTest(stream), func(t *testing.T) {
 			path := userCacheDiagnosticTestEnv(t)
 			t.Setenv("SUB2_USER_CACHE_DIAGNOSTIC_MODEL", model)
-			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"PRIVATE_RESPONSE","model":%q,"status":"completed","output":[{"id":"PRIVATE_MESSAGE","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"PRIVATE_ANSWER"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":9500},"output_tokens":30,"total_tokens":10030}}}`, model)
-			wire := "data: " + fmt.Sprintf(`{"type":"response.created","response":{"id":"PRIVATE_RESPONSE","model":%q,"status":"in_progress"}}`, model) + "\n\n" +
+			terminal := fmt.Sprintf(`{"type":"response.completed","response":{"id":"PRIVATE_RESPONSE","model":%q,"status":"completed","output":[{"id":"PRIVATE_MESSAGE","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"PRIVATE_ANSWER"}]}],"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":9500},"output_tokens":30,"total_tokens":10030}}}`, upstreamModel)
+			wire := "data: " + fmt.Sprintf(`{"type":"response.created","response":{"id":"PRIVATE_RESPONSE","model":%q,"status":"in_progress"}}`, upstreamModel) + "\n\n" +
 				"data: " + `{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"PRIVATE_ANSWER"}` + "\n\n" +
 				"data: " + terminal + "\n\ndata: [DONE]\n\n"
 			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(wire))}}
@@ -65,6 +69,7 @@ func testChatCacheDeliveryDiagnosticHTTP(t *testing.T, model string) {
 			require.NoError(t, response.Body.Close())
 			require.NoError(t, <-completed)
 			require.Equal(t, 200, response.StatusCode)
+			require.Equal(t, upstreamModel, gjson.GetBytes(upstream.lastBody, "model").String())
 			require.Contains(t, string(raw), "PRIVATE_ANSWER")
 			if stream {
 				require.True(t, strings.HasSuffix(string(raw), "data: [DONE]\n\n"))

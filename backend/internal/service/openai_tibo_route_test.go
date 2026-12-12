@@ -164,7 +164,7 @@ func (tc *tiboRouteCase) hosts() []string {
 func requireTiboProbe(t *testing.T, body []byte) {
 	t.Helper()
 	require.Contains(t, string(body), openAITiboProbePrompt)
-	require.Contains(t, string(body), `"model":"gpt-6-astra"`)
+	require.Contains(t, string(body), `"model":"gpt-6.3-astra"`)
 	require.Contains(t, string(body), `"effort":"xhigh"`)
 }
 
@@ -218,6 +218,7 @@ func TestTiboProbeAPIKeyUsesResponsesBaseURL(t *testing.T) {
 	require.Equal(t, "http://127.0.0.1:18083/v1/responses", tc.upstream.requests[0].URL.String())
 	require.Equal(t, "Bearer sk-test", tc.upstream.requests[0].Header.Get("Authorization"))
 	require.NotEqual(t, "chatgpt.com", tc.upstream.requests[0].Host)
+	requireTiboProbe(t, tc.upstream.bodies[0])
 }
 
 func TestTiboRouteHTTPTrueStaysOnHTTP(t *testing.T) {

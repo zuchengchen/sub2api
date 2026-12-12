@@ -91,7 +91,7 @@ func autoContinuationPayload(t *testing.T, items ...string) map[string]any {
 }
 
 func autoContinuationEvent(id, output string) []byte {
-	return []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","model":"gpt-6-astra","output":[%s],"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":90}}}}`, id, output))
+	return []byte(fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"status":"completed","model":"gpt-6.3-astra","output":[%s],"usage":{"input_tokens":100,"output_tokens":5,"input_tokens_details":{"cached_tokens":90}}}}`, id, output))
 }
 
 func TestHTTPToWSAutoContinuationToolAndText(t *testing.T) {
@@ -159,7 +159,7 @@ func TestHTTPToWSAutoContinuationToolAndText(t *testing.T) {
 				require.Equal(t, i > 0, c.GetBool("openai_ws_auto_incremental"), c.GetString("openai_ws_auto_incremental_reason"))
 				require.Equal(t, i > 0, c.GetBool("openai_ws_auto_incremental_succeeded"))
 				raw := <-requests
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(raw, "model").String())
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(raw, "model").String())
 				require.Equal(t, "xhigh", gjson.GetBytes(raw, "reasoning.effort").String())
 				if i == 0 {
 					require.False(t, gjson.GetBytes(raw, "previous_response_id").Exists())

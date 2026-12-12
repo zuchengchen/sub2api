@@ -87,8 +87,8 @@ func TestAstraOAuthModelPolicyWebSocketSameModelNextTurn(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("first frame did not reach upstream")
 			}
-			require.Equal(t, "gpt-6-astra", gjson.GetBytes(first, "model").String())
-			upstream.Send(`{"type":"response.completed","response":{"id":"resp_first","model":"gpt-6-astra","usage":{"input_tokens":1,"output_tokens":1}}}`)
+			require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(first, "model").String())
+			upstream.Send(`{"type":"response.completed","response":{"id":"resp_first","model":"gpt-6.3-astra","usage":{"input_tokens":1,"output_tokens":1}}}`)
 			_, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
 			require.NoError(t, err)
 			select {
@@ -103,7 +103,7 @@ func TestAstraOAuthModelPolicyWebSocketSameModelNextTurn(t *testing.T) {
 			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(payload)))
 			select {
 			case second := <-upstream.writes:
-				require.Equal(t, "gpt-6-astra", gjson.GetBytes(second, "model").String())
+				require.Equal(t, "gpt-6.3-astra", gjson.GetBytes(second, "model").String())
 			case err := <-serverErr:
 				t.Fatalf("second websocket turn: %v", err)
 			case <-ctx.Done():

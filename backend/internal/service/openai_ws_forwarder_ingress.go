@@ -452,13 +452,19 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				requestModel = mappedModel
 			}
 		}
-		if err := validateRetiredOpenAIRequestModel(account, requestModel, false, account.GetMappedModel(requestModel)); err != nil {
+		// Keep the original redirect through account resolution. Otherwise
+		// an account mapping for the 6.3 target could override this turn.
+		if account.IsOpenAI() {
+			requestModel = openAITextBodyModel(originalModel, "", requestModel)
+		}
+		mappedModel := resolveOpenAIForwardModel(account, requestModel, "")
+		if err := validateRetiredOpenAIRequestModel(account, requestModel, false, mappedModel); err != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
 		}
 		if err := s.CheckOpenAIAstraModelPolicy(ctx, account, requestModel); err != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "model is no longer available on this account; reconnect", err)
 		}
-		upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestModel))
+		upstreamModel := normalizeOpenAIModelForUpstream(account, mappedModel)
 		if cookieWS && !s.openAICookieWSEnabledForModel(account, upstreamModel) {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "this Cookie websocket session does not support switching models", nil)
 		}
@@ -1293,7 +1299,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if originalModel != "" {
 			mappedModel = strings.TrimSpace(gjson.GetBytes(payload, "model").String())
 			if mappedModel == "" {
-				mappedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
+				mappedModel = normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, originalModel, ""))
 			}
 			needModelReplace = mappedModel != "" && mappedModel != originalModel
 			if needModelReplace {

@@ -32,7 +32,7 @@ func LatestOpenAIAstraSample(raw any) (string, time.Time) {
 
 func validOpenAIAstraSamples(raw any, now time.Time) []openAITiboRecentSample {
 	model, _ := openAITiboExtraField(raw, "model").(string)
-	if !isOpenAIGPT6AstraModel(model) {
+	if model != openAICodexTicketDefaultModel && !isOpenAIGPT6AstraModel(model) {
 		return nil
 	}
 	var rows []map[string]any
@@ -62,7 +62,14 @@ func validOpenAIAstraSamples(raw any, now time.Time) []openAITiboRecentSample {
 		if err != nil || at.IsZero() || at.After(now) {
 			continue
 		}
-		result = append(result, openAITiboRecentSample{Verdict: openAITiboVerdict(value), At: at})
+		sampleModel := model // Older records store the model once for the whole window.
+		if rawModel, exists := row["model"]; exists {
+			sampleModel, _ = rawModel.(string)
+			if sampleModel != openAICodexTicketDefaultModel && !isOpenAIGPT6AstraModel(sampleModel) {
+				continue
+			}
+		}
+		result = append(result, openAITiboRecentSample{Verdict: openAITiboVerdict(value), At: at, Model: sampleModel})
 	}
 	slices.SortStableFunc(result, func(a, b openAITiboRecentSample) int { return a.At.Compare(b.At) })
 	if len(result) > openAITiboRecentSampleLimit {

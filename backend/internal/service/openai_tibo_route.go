@@ -198,13 +198,14 @@ type openAITiboTransition struct {
 type openAITiboRecentSample struct {
 	Verdict openAITiboVerdict
 	At      time.Time
+	Model   string
 }
 
 func (r *openAITiboRouteState) rememberSample(sample openAITiboProbeSample, now time.Time) {
 	if !sample.verdict.definitive() {
 		return
 	}
-	r.recent = append(r.recent, openAITiboRecentSample{Verdict: sample.verdict, At: now})
+	r.recent = append(r.recent, openAITiboRecentSample{Verdict: sample.verdict, At: now, Model: openAICodexTicketDefaultModel})
 	if extra := len(r.recent) - openAITiboRecentSampleLimit; extra > 0 {
 		r.recent = append([]openAITiboRecentSample(nil), r.recent[extra:]...)
 	}

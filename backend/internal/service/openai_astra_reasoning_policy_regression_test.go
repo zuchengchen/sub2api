@@ -48,14 +48,14 @@ func TestCanonicalRequestedReasoningEffortPreservesDisabled(t *testing.T) {
 func TestMessagesAstraReasoningPolicyForward(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, tc := range []struct {
-			name, model, options, want string
-			configured                 bool
+			name, model, upstreamModel, options, want string
+			configured                                bool
 		}{
-			{"disabled mapped", "gpt-6-astra", `,"thinking":{"type":"disabled"}`, "low", true},
-			{"disabled overrides high", "gpt-6-astra", `,"thinking":{"type":"disabled"},"output_config":{"effort":"high"}`, "low", true},
-			{"legal high preserved", "gpt-6-astra", `,"output_config":{"effort":"high"}`, "high", true},
-			{"mapping must be configured", "gpt-6-astra", `,"thinking":{"type":"disabled"}`, "none", false},
-			{"other model unchanged", "gpt-6-luna", `,"thinking":{"type":"disabled"}`, "none", true},
+			{"disabled mapped", "gpt-6-astra", "gpt-6.3-astra", `,"thinking":{"type":"disabled"}`, "low", true},
+			{"disabled overrides high", "gpt-6-astra", "gpt-6.3-astra", `,"thinking":{"type":"disabled"},"output_config":{"effort":"high"}`, "low", true},
+			{"legal high preserved", "gpt-6-astra", "gpt-6.3-astra", `,"output_config":{"effort":"high"}`, "high", true},
+			{"mapping must be configured", "gpt-6-astra", "gpt-6.3-astra", `,"thinking":{"type":"disabled"}`, "none", false},
+			{"other model unchanged", "gpt-6-luna", "gpt-6-luna", `,"thinking":{"type":"disabled"}`, "none", true},
 		} {
 			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
 				body := []byte(fmt.Sprintf(`{"model":%q,"max_tokens":32,"stream":%t,"system":"Keep the fixture intact.","messages":[{"role":"user","content":"Read the fixture."},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_astra_fixture","name":"Read","input":{"path":"fixture.txt"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_astra_fixture","content":"Original tool output."}]}],"tools":[{"name":"Read","description":"Read fixture","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]%s}`, tc.model, stream, tc.options))
@@ -74,7 +74,7 @@ func TestMessagesAstraReasoningPolicyForward(t *testing.T) {
 					}, "")
 				}
 				c.Request = c.Request.WithContext(ctx)
-				upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_astra_policy_fixture", tc.model)}
+				upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_astra_policy_fixture", tc.upstreamModel)}
 				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
 				result, err := svc.ForwardAsAnthropic(ctx, c, newOpenAIOAuthNamespaceTestAccount(), body, "", "")
 				if !tc.configured {
@@ -90,7 +90,9 @@ func TestMessagesAstraReasoningPolicyForward(t *testing.T) {
 				require.NotNil(t, result)
 				require.Len(t, upstream.bodies, 1, "mapping happens before sending and must not add a retry")
 				forwarded := upstream.bodies[0]
-				require.Equal(t, tc.model, gjson.GetBytes(forwarded, "model").String())
+				require.Equal(t, tc.upstreamModel, gjson.GetBytes(forwarded, "model").String())
+				require.Equal(t, tc.model, result.Model)
+				require.Equal(t, tc.upstreamModel, result.UpstreamResponseModel)
 				require.Equal(t, tc.want, gjson.GetBytes(forwarded, "reasoning.effort").String())
 				require.NotNil(t, result.ReasoningEffort)
 				require.Equal(t, tc.want, *result.ReasoningEffort)

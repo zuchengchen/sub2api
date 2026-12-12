@@ -46,3 +46,18 @@ func TestOpenAITiboHTTPProbeAcceptsDecoratedTrue(t *testing.T) {
 	obs := observeOpenAITiboHTTPProbe([]byte(body))
 	require.False(t, obs.trueAnswer)
 }
+
+func TestOpenAITiboHTTPProbeVerifiesActualAstraVersion(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		want  openAITiboVerdict
+	}{
+		{"gpt-6.3-astra", openAITiboHealthy},
+		{"gpt-6.2-astra", openAITiboDegraded},
+		{"gpt-6-astra", openAITiboDegraded},
+	} {
+		body := []byte("data: " + string(cookieWSCompletion(tc.model, "True")) + "\n\n")
+		sample := openAITiboSampleFromObservation(200, observeOpenAITiboHTTPProbe(body))
+		require.Equal(t, tc.want, sample.verdict, tc.model)
+	}
+}
