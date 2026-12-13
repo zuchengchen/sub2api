@@ -2428,13 +2428,11 @@ func openAIFastPolicySettingsFromContext(ctx context.Context) *OpenAIFastPolicyS
 	return nil
 }
 
-// openAIModelSupportsUltrafast reports whether OpenAI offers the Ultrafast
-// service tier for the model. It is the single
-// source for both the group-forced tier gate and the Ultrafast billing
-// multiplier, so a model can never be forced onto Ultrafast yet billed below it.
+// Group forcing and billing share the set of models with Ultrafast support.
+// OAuth eligibility is checked separately against the selected account.
 func openAIModelSupportsUltrafast(model string) bool {
 	normalized := normalizeKnownOpenAICodexModel(model)
-	return isOpenAIGPT6AstraModel(normalized) || normalized == "gpt-6.1-sol" || normalized == "gpt-6.2-sol" || normalized == "gpt-6.2-astra"
+	return isOpenAIGPT6AstraModel(normalized) || normalized == "gpt-6.1-sol" || pro500UltrafastModelID(normalized) != ""
 }
 
 // openAIGroupForcedServiceTier returns the service_tier that the trusted request
@@ -2457,12 +2455,12 @@ func openAIGroupForcedServiceTier(ctx context.Context, account *Account, model s
 		return ""
 	}
 	if group.ForceOpenAIUltrafast && openAIModelSupportsUltrafast(model) {
-		if base := openai.GPT62ModelID(model); base != "" && account.IsOpenAIOAuthLike() {
+		if base := pro500UltrafastModelID(model); base != "" && account.IsOpenAIOAuthLike() {
 			if isOpenAIPro500Account(account) {
 				return OpenAIFastTierUltrafast
 			}
 			metadata, ok := account.GetUpstreamModelMetadata(base)
-			if ok && hasReportedGPT62Ultrafast(metadata.CodexToolCapabilities["service_tiers"]) {
+			if ok && hasReportedUltrafast(metadata.CodexToolCapabilities["service_tiers"]) {
 				return OpenAIFastTierUltrafast
 			}
 		} else {

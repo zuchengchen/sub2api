@@ -15,7 +15,16 @@ func isOpenAIPro500Account(account *Account) bool {
 	return account.IsOpenAIOAuthLike() && IsOpenAIPro500PlanType(account.GetCredential("plan_type"))
 }
 
-func withGPT62Pro500UltrafastTier(modelID string, tiers json.RawMessage) json.RawMessage {
+// pro500UltrafastModelID identifies models whose OAuth tier depends on the
+// plan or an explicit grant for that exact upstream model.
+func pro500UltrafastModelID(model string) string {
+	if model == openai.GPT63AstraModel || normalizeKnownOpenAICodexModel(model) == openai.GPT63AstraModel {
+		return openai.GPT63AstraModel
+	}
+	return openai.GPT62ModelID(model)
+}
+
+func withPro500UltrafastTier(modelID string, tiers json.RawMessage) json.RawMessage {
 	if gjson.GetBytes(tiers, `#(id=="ultrafast")`).Exists() {
 		return tiers
 	}
@@ -41,10 +50,10 @@ func withGPT62Pro500UltrafastTier(modelID string, tiers json.RawMessage) json.Ra
 	return updated
 }
 
-// effectiveGPT62OAuthServiceTiers applies the current plan to the synced catalog.
+// effectiveOAuthServiceTiers applies the current plan to the synced catalog.
 // A marked backfill entry is a local default, so it should disappear on a downgrade.
-func effectiveGPT62OAuthServiceTiers(account *Account, modelID string, tiers json.RawMessage) json.RawMessage {
-	if !account.IsOpenAIOAuthLike() || openai.GPT62ModelID(modelID) == "" {
+func effectiveOAuthServiceTiers(account *Account, modelID string, tiers json.RawMessage) json.RawMessage {
+	if !account.IsOpenAIOAuthLike() || pro500UltrafastModelID(modelID) == "" {
 		return tiers
 	}
 	if gjson.GetBytes(tiers, `#(_sub2api_pro500_default==true)`).Exists() {
@@ -62,12 +71,12 @@ func effectiveGPT62OAuthServiceTiers(account *Account, modelID string, tiers jso
 		}
 	}
 	if isOpenAIPro500Account(account) {
-		return withGPT62Pro500UltrafastTier(modelID, tiers)
+		return withPro500UltrafastTier(modelID, tiers)
 	}
 	return tiers
 }
 
-func hasReportedGPT62Ultrafast(tiers json.RawMessage) bool {
+func hasReportedUltrafast(tiers json.RawMessage) bool {
 	for _, tier := range gjson.GetBytes(tiers, `#(id=="ultrafast")#`).Array() {
 		if tier.Get(pro500BackfillTierMarker).Type != gjson.True {
 			return true

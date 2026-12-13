@@ -357,7 +357,7 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 	}
 	if isOpenAIPro500Account(account) {
 		for _, modelID := range capabilityIDs {
-			if openai.GPT62ModelID(modelID) == "" {
+			if pro500UltrafastModelID(modelID) == "" {
 				continue
 			}
 			metadata := catalog.Metadata[modelID]
@@ -369,7 +369,7 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			if metadata.CodexToolCapabilities == nil {
 				metadata.CodexToolCapabilities = make(map[string]json.RawMessage)
 			}
-			metadata.CodexToolCapabilities["service_tiers"] = effectiveGPT62OAuthServiceTiers(account, modelID, metadata.CodexToolCapabilities["service_tiers"])
+			metadata.CodexToolCapabilities["service_tiers"] = effectiveOAuthServiceTiers(account, modelID, metadata.CodexToolCapabilities["service_tiers"])
 			catalog.Metadata[modelID] = metadata
 		}
 	}

@@ -2722,6 +2722,10 @@ func getDefaultGrokImagineVideoPrice(model string, resolution string) (float64, 
 }
 
 func openAIUltrafastMultiplier(model string, pricingAt time.Time) float64 {
+	if model == openai.GPT63AstraModel {
+		// Preserve the existing 6.3 rate for client-selected and forced UF.
+		return serviceTierCostMultiplier(OpenAIFastTierUltrafast)
+	}
 	if openai.IsGPT62ModelSpelling(model) {
 		return gpt62UltrafastMultiplierAt(pricingAt)
 	}

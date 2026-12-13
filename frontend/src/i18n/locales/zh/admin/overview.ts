@@ -1278,7 +1278,7 @@ export default {
         force: '强制使用 Fast（priority）',
         hint: '开启后，此分组的 OpenAI 请求会强制写入 service_tier=priority；全局 Fast/Flex 策略仍可过滤或拦截。保存后新请求立即生效，已建立的 WebSocket 会话需重连。',
         forceUltrafast: '强制使用 Ultra Fast（ultrafast）',
-        ultrafastHint: '对支持的模型强制使用 Ultra Fast（service_tier=ultrafast）。Pro 500 账号默认在 GPT-6.2 Sol 和 Astra 的目录中声明 Ultra Fast。其他套餐沿用上游账号目录提供的档位。不可用时，若同时开启强制 Fast 则使用 Fast，否则跟随客户端。6.2 Sol 和 Astra 在太平洋时间 2027 年 2 月 28 日及之前按标准价 3 倍计费，之后为 6 倍。GPT-6 Astra 和 GPT-6.1 Sol 为 6 倍。免费 Fast 不包含 Ultra Fast。',
+        ultrafastHint: '按实际上游模型强制使用 Ultra Fast（service_tier=ultrafast）。Pro 500 账号默认支持 GPT-6.3 Astra、GPT-6.2 Sol 和 Astra 的 Ultra Fast，其他套餐按上游账号目录判断。不可用时，若同时开启强制 Fast 则使用 Fast，否则跟随客户端。默认倍率为 GPT-6.3 Astra 2 倍，GPT-6 Astra 和 GPT-6.1 Sol 6 倍。GPT-6.2 Sol 和 Astra 在太平洋时间 2027 年 2 月 28 日及之前为 3 倍，之后为 6 倍。渠道可单独设置倍率。免费 Fast 不包含 Ultra Fast。',
         free: '免费 Fast',
         freeHint: '该分组的 Fast 请求仍使用 priority 档位，但客户实际费用按同一请求的 Standard 价格计算。'
       },
