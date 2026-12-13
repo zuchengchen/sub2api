@@ -1908,7 +1908,7 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 		}
 		if pro500Catalog {
 			var tierChanged bool
-			body, tierChanged, err = addGPT62Pro500UltrafastToCodexManifest(body)
+			body, tierChanged, err = addPro500UltrafastToCodexManifest(body)
 			if err != nil {
 				return nil, err
 			}
@@ -1945,7 +1945,7 @@ func (s *OpenAIGatewayService) fetchCachedOpenAIModels(ctx context.Context, requ
 	}
 }
 
-func addGPT62Pro500UltrafastToCodexManifest(body []byte) ([]byte, bool, error) {
+func addPro500UltrafastToCodexManifest(body []byte) ([]byte, bool, error) {
 	envelope, models, err := modelCatalogEntries(body, "models")
 	if err != nil {
 		return nil, false, err
@@ -1960,12 +1960,12 @@ func addGPT62Pro500UltrafastToCodexManifest(body []byte) ([]byte, bool, error) {
 		if err := json.Unmarshal(model["slug"], &slug); err != nil {
 			continue
 		}
-		modelID := openai.GPT62ModelID(slug)
+		modelID := pro500UltrafastModelID(slug)
 		if modelID == "" {
 			continue
 		}
 		current := model["service_tiers"]
-		tiers := withGPT62Pro500UltrafastTier(modelID, current)
+		tiers := withPro500UltrafastTier(modelID, current)
 		if bytes.Equal(tiers, current) {
 			continue
 		}

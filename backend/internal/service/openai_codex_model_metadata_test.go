@@ -305,7 +305,7 @@ func TestCodexToolCapabilitiesNeverAdvertiseNullServiceTiers(t *testing.T) {
 	require.JSONEq(t, `[]`, string(merged.CodexToolCapabilities["service_tiers"]))
 }
 
-func TestConfiguredCodexManifestKeepsSharedGPT62Ultrafast(t *testing.T) {
+func TestConfiguredCodexManifestKeepsSharedUltrafast(t *testing.T) {
 	const firstPriority = `{"id":"priority","name":"Provider Fast"}`
 	const firstUltrafast = `{"id":"ultrafast","name":"Provider Ultra Fast","provider_details":{"version":2}}`
 	const firstTiers = "[" + firstPriority + "," + firstUltrafast + "]"
@@ -326,6 +326,8 @@ func TestConfiguredCodexManifestKeepsSharedGPT62Ultrafast(t *testing.T) {
 		name, publicModel, upstreamModel, otherTiers, want string
 	}{
 		{"shared Astra tiers with different descriptors", "gpt-6.2-astra", "gpt-6.2-astra", secondTiers, firstTiers},
+		{"shared 6.3 Astra tiers with different descriptors", "gpt-6.3-astra", "gpt-6.3-astra", secondTiers, firstTiers},
+		{"6.3 Astra peer only offers Fast", "gpt-6.3-astra", "gpt-6.3-astra", "", "[" + firstPriority + "]"},
 		{"shared Sol tiers through a configured alias", "my-sol", "gpt-6.2-sol", secondTiers, firstTiers},
 		{"identical tiers keep all entries", "gpt-6.2-astra", "gpt-6.2-astra", firstTiers, firstTiers},
 		{"explicit peer Fast tier", "gpt-6.2-astra", "gpt-6.2-astra", `[{"id":"priority"}]`, "[" + firstPriority + "]"},

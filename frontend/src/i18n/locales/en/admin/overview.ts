@@ -1280,7 +1280,7 @@ export default {
         force: 'Force Fast (priority)',
         hint: 'Forces service_tier=priority on OpenAI requests in this group. The global Fast/Flex policy can still filter or block it. New requests update immediately after saving; existing WebSocket sessions must reconnect.',
         forceUltrafast: 'Force Ultra Fast (ultrafast)',
-        ultrafastHint: 'Forces Ultra Fast (service_tier=ultrafast) on supported models. Pro 500 accounts advertise Ultra Fast for GPT-6.2 Sol and Astra by default. Other subscriptions use the tiers advertised by their account. If unavailable, Force Fast takes precedence over the client tier. GPT-6.2 Sol and Astra cost 3× Standard through February 28, 2027 (Pacific time), then 6×. GPT-6 Astra and GPT-6.1 Sol cost 6×. Free Fast excludes Ultra Fast.',
+        ultrafastHint: 'Forces Ultra Fast (service_tier=ultrafast) when the upstream model supports it. Pro 500 accounts include Ultra Fast by default for GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.2 Astra. Other subscriptions use the tiers advertised by the account. If unavailable, Force Fast takes precedence over the client tier. Default rates are 2× Standard for GPT-6.3 Astra and 6× for GPT-6 Astra and GPT-6.1 Sol. GPT-6.2 Sol and Astra cost 3× through February 28, 2027 (Pacific time), then 6×. Channel rates can override these defaults. Free Fast excludes Ultra Fast.',
         free: 'Free Fast',
         freeHint: 'Fast requests in this group still use the priority tier, but customers are charged the equivalent Standard price.'
       },

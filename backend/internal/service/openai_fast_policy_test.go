@@ -669,16 +669,34 @@ func TestApplyOpenAIFastPolicyToBody_GroupForceUltrafastStillHonorsGlobalPolicy(
 func TestOpenAIModelSupportsUltrafast(t *testing.T) {
 	for _, model := range []string{
 		"gpt-6-astra", "gpt-6", "GPT-6-Astra", "openai/gpt-6-astra",
+		"gpt-6.3-astra", "openai/gpt-6.3-astra", "gpt-6.3-astra-openai-compact",
 		"gpt-6.1-sol", "gpt-6.1-sol-high", "openai/gpt-6.1-sol", "gpt-6.1-sol-openai-compact",
 	} {
 		require.True(t, openAIModelSupportsUltrafast(model), model)
 	}
 	for _, model := range []string{
 		"", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5", "gpt-5.4-mini",
-		"gpt-6.1-solar", "grok-4", "claude-opus-5-5",
+		"gpt-6.1-solar", "gpt-6.3-astra-custom", "gpt-6.3-sol", "grok-4", "claude-opus-5-5",
 	} {
 		require.False(t, openAIModelSupportsUltrafast(model), model)
 	}
+}
+
+func TestAstra63UltrafastRequiresGrantForUpstreamModel(t *testing.T) {
+	const model = "gpt-6.3-astra"
+	ctx := openAIUltrafastGroupContext()
+	require.Equal(t, OpenAIFastTierUltrafast, openAIGroupForcedServiceTier(ctx, &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, model))
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeSetupToken, Credentials: map[string]any{"plan_type": "pro"}}
+	grant := map[string]json.RawMessage{"service_tiers": json.RawMessage(`[{"id":"ultrafast"}]`)}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"gpt-6.2-astra": {CodexToolCapabilities: grant},
+	}})
+	require.Empty(t, openAIGroupForcedServiceTier(ctx, account, routeOpenAIAstraModel("gpt-6.2-astra")))
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		model: {CodexToolCapabilities: grant},
+	}})
+	require.Equal(t, OpenAIFastTierUltrafast, openAIGroupForcedServiceTier(ctx, account, model))
+	require.Empty(t, openAIGroupForcedServiceTier(t.Context(), account, model))
 }
 
 func TestOpenAIGroupForcedServiceTier(t *testing.T) {

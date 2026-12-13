@@ -193,6 +193,11 @@ func TestOpenAIAstraRoutingPricing(t *testing.T) {
 	require.InDelta(t, 0.4e-6, price.CacheReadPricePerToken, 1e-12)
 	require.NotNil(t, price.CacheCreation12hPricePerToken)
 	require.InDelta(t, 20e-6, *price.CacheCreation12hPricePerToken, 1e-12)
+	require.Equal(t, 2.0, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, price))
+	override := 1.0
+	channel, err := static.GetModelPricingWithChannel("gpt-6.3-astra", &ChannelModelPricing{UltrafastMultiplier: &override})
+	require.NoError(t, err)
+	require.Equal(t, override, configuredServiceTierMultiplier(OpenAIFastTierUltrafast, channel))
 	original, err := static.GetModelPricing("gpt-6-astra")
 	require.NoError(t, err)
 	require.InDelta(t, 10e-6, original.InputPricePerToken, 1e-12)
