@@ -22,6 +22,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"golang.org/x/net/http2"
 )
 
@@ -3526,12 +3527,13 @@ func TestFetchCodexModelsManifestOAuthFreshWindowZeroUpstreamRequests(t *testing
 	require.EqualValues(t, 1, calls.Load(), "新鲜期内重复请求不得打到 chatgpt.com")
 }
 
-func TestFetchCodexModelsManifestOAuthPro500AdvertisesGPT62Ultrafast(t *testing.T) {
+func TestFetchCodexModelsManifestOAuthPro500AdvertisesUltrafast(t *testing.T) {
 	const upstreamBody = `{"vendor":{"preserve":true},"models":[
 		{"slug":"gpt-6.2-astra","model_messages":{"keep":"provider text"},"service_tiers":[{"id":"priority","name":"Provider Fast","custom":true}]},
 		{"slug":"gpt-6.2-sol-max"},
 		{"slug":"gpt-6.2-sol","service_tiers":[{"id":"ultrafast","name":"Workspace Ultra"}]},
-		{"slug":"gpt-6.1-sol","service_tiers":[]}
+		{"slug":"gpt-6.1-sol","service_tiers":[]},
+		{"slug":"gpt-6.3-astra"}
 	]}`
 	const upstreamETag = `W/"provider"`
 	var calls atomic.Int32
@@ -3558,7 +3560,7 @@ func TestFetchCodexModelsManifestOAuthPro500AdvertisesGPT62Ultrafast(t *testing.
 	envelope, models, err := modelCatalogEntries(manifest.Body, "models")
 	require.NoError(t, err)
 	require.JSONEq(t, `{"preserve":true}`, string(envelope["vendor"]))
-	require.Len(t, models, 4)
+	require.Len(t, models, 5)
 
 	var astra, sol map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(models[0], &astra))
@@ -3575,6 +3577,7 @@ func TestFetchCodexModelsManifestOAuthPro500AdvertisesGPT62Ultrafast(t *testing.
 	require.Contains(t, string(tiers[1]), `"ultrafast"`)
 	require.JSONEq(t, `{"slug":"gpt-6.2-sol","service_tiers":[{"id":"ultrafast","name":"Workspace Ultra"}]}`, string(models[2]))
 	require.JSONEq(t, `{"slug":"gpt-6.1-sol","service_tiers":[]}`, string(models[3]))
+	require.Equal(t, OpenAIFastTierUltrafast, gjson.GetBytes(models[4], "service_tiers.1.id").String())
 
 	conditional, err := s.FetchCodexModelsManifest(ctx, account, "0.137.0", manifest.ETag)
 	require.NoError(t, err)
@@ -3979,6 +3982,9 @@ func TestAstraUltrafastCatalogUsesAccountCapabilities(t *testing.T) {
 		want                     bool
 	}{
 		{AccountTypeAPIKey, "https://api.openai.com", "gpt-6-astra", true},
+		{AccountTypeAPIKey, "https://api.openai.com", "gpt-6.3-astra", true},
+		{AccountTypeAPIKey, "https://proxy.example", "gpt-6.3-astra", false},
+		{AccountTypeOAuth, "https://chatgpt.com", "gpt-6.3-astra", true},
 		{AccountTypeAPIKey, "https://api.openai.com", "gpt-6.1-sol", false},
 		{AccountTypeAPIKey, "https://proxy.example", "gpt-6-astra", false},
 		{AccountTypeOAuth, "https://chatgpt.com", "gpt-6-astra", false},

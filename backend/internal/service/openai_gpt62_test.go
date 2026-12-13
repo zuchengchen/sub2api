@@ -56,7 +56,7 @@ func TestGPT62OfflineCodexCatalogAndAccountTiers(t *testing.T) {
 	}
 }
 
-func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
+func TestSubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 	const fastOnly = `[{"id":"priority","name":"Fast","description":"account Fast"}]`
 	const both = `[{"id":"priority","name":"Fast"},{"id":"ultrafast","name":"Ultrafast","description":"workspace grant"}]`
 	for _, tc := range []struct {
@@ -74,6 +74,10 @@ func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 		{"enterprise", "gpt-6.2-astra", both, true},
 		{"edu", "gpt-6.2-sol", fastOnly, false},
 		{"pro", "gpt-6.2-sol", both, true},
+		{"promax", "gpt-6.3-astra", fastOnly, true},
+		{"pro500", "gpt-6.3-astra", "", true},
+		{"pro", "gpt-6.3-astra", fastOnly, false},
+		{"pro", "gpt-6.3-astra", both, true},
 	} {
 		t.Run(tc.plan+"/"+tc.model+"/"+tc.snapshot, func(t *testing.T) {
 			account := Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Credentials: map[string]any{"plan_type": tc.plan}}
@@ -98,7 +102,11 @@ func TestGPT62SubscriptionUltrafastInManifestAndForcedRequests(t *testing.T) {
 				require.Equal(t, "account Fast", tiers[0].(map[string]any)["description"])
 			}
 			ctx := context.WithValue(context.Background(), ctxkey.Group, group)
-			forced := openAIGroupForcedServiceTier(ctx, &account, tc.model+"-max")
+			model := tc.model
+			if openai.IsGPT62ModelSpelling(model) {
+				model += "-max"
+			}
+			forced := openAIGroupForcedServiceTier(ctx, &account, model)
 			if tc.want {
 				require.Equal(t, "ultrafast", tiers[1].(map[string]any)["id"])
 				require.Equal(t, OpenAIFastTierUltrafast, forced)
