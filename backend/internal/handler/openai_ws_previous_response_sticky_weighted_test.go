@@ -154,6 +154,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 
 	apiKey := &service.APIKey{
 		ID:      1813,
+		UserID:  1713,
 		GroupID: &groupID,
 		User:    &service.User{ID: 1713, Status: service.StatusActive},
 		Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
@@ -192,6 +193,9 @@ func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInSticky
 	cancelRead()
 	require.NoError(t, err)
 	require.Equal(t, "resp_ws_weighted_turn_1", gjson.GetBytes(msgA, "response.id").String())
+	bound, err := gatewaySvc.ValidateOpenAIHTTPResponseOwner(t.Context(), groupID, "resp_ws_weighted_turn_1", apiKey.User.ID, apiKey.ID)
+	require.NoError(t, err)
+	require.True(t, bound, "the first terminal frame must publish the authenticated owner before reconnect")
 	require.NoError(t, connA.Close(coderws.StatusNormalClosure, "done"))
 
 	// Make higher-priority account 9913 schedulable before reconnecting on Socket B.
