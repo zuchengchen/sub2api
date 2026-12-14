@@ -19,6 +19,7 @@ func TestOAuthReliabilityFinalLiteHTTPRejectsBeforeUpstream(t *testing.T) {
 	for _, route := range []string{"responses", "passthrough", "chat", "messages"} {
 		for _, stream := range []bool{false, true} {
 			cases := []struct{ name, fields, param string }{
+				{"explicit_image", `"tools":[{"type":"image_generation"}]`, "tools[0].type"},
 				{"explicit_hosted", `"tools":[{"type":"web_search"}]`, "tools[0].type"},
 				{"additional_hosted", `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}]`, "input[0].tools[0].type"},
 				{"nested_hosted", `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"private_name","tools":[{"type":"image_generation"}]}]}]`, "input[0].tools[0].tools[0].type"},
@@ -336,7 +337,7 @@ func TestOAuthReliabilityFinalAstraEffortHTTPContract(t *testing.T) {
 					c, recorder := oauthReliabilityContractContext("/v1/"+route, body)
 					result, err := oauthReliabilityContractForward(svc, c, account, route, body)
 					require.Equal(t, original, body)
-					if effort == "low" {
+					if effort == "low" || effort == "none" {
 						require.NoError(t, err)
 						require.NotNil(t, result)
 						require.Len(t, upstream.bodies, 1)

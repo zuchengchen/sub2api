@@ -438,6 +438,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
 			appendOpenAIResponsesValidationDiagnostic(c, account, body, probeBody, resp, diagnosticUpstreamAttempt)
+			if billing := openAIHTTPOverloadBilling(account, probeBody); billing != nil {
+				usage = &billing.metered
+				responseErr = s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
+				break
+			}
 			if retry, metered, matched := rejectedFieldRetryState.missingReasoningHTTP(ctx, c, account, resp, body, probeBody, true); matched {
 				if retry != nil {
 					body = retry
@@ -906,6 +911,23 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	if isOpenAIRequestBodyTooLargeError(statusCode, "", responseBody) {
 		return true
 	}
+	// OAuth passthrough normally preserves an arbitrary 503. Only a
+	// confirmed capacity rejection before execution can enter the bounded
+	// retry loop. Even zero or malformed usage is evidence against replay.
+	if statusCode == http.StatusServiceUnavailable && account.UsesOpenAICodexProtocol() &&
+		isOpenAIRequestScopedCapacityShed("", responseBody) {
+		var guard openAIResponseReplayGuard
+		guard.Observe(responseBody, "response.failed")
+		if !guard.CanReplay(nil) || !gjson.ValidBytes(responseBody) {
+			return false
+		}
+		for _, path := range []string{"usage", "response.usage", "data.usage", "data.response.usage", "tool_usage", "response.tool_usage"} {
+			if gjson.GetBytes(responseBody, path).Exists() {
+				return false
+			}
+		}
+		return true
+	}
 	if account != nil && account.IsPoolMode() && account.IsPoolModeRetryableStatus(statusCode) {
 		return true
 	}
@@ -1200,6 +1222,7 @@ func (s *OpenAIGatewayService) handleFailoverErrorResponsePassthrough(
 		AccountID:            account.ID,
 		AccountName:          account.Name,
 		UpstreamStatusCode:   resp.StatusCode,
+		Billing:              openAIHTTPOverloadEvidence(account, responseBody).diagnostic(false),
 		UpstreamRequestID:    resp.Header.Get("x-request-id"),
 		Passthrough:          true,
 		Kind:                 "failover",
@@ -1241,6 +1264,9 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 			UpstreamStatus: resp.StatusCode,
 		})
 	}
+	if sanitized, ok := sanitizeOpenAIRejectedInputArray(resp.StatusCode, body); ok && !cyberHit {
+		body = sanitized
+	}
 
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -1270,6 +1296,7 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		AccountID:            account.ID,
 		AccountName:          account.Name,
 		UpstreamStatusCode:   resp.StatusCode,
+		Billing:              openAIHTTPOverloadEvidence(account, responseBody).diagnostic(false),
 		UpstreamRequestID:    resp.Header.Get("x-request-id"),
 		Passthrough:          true,
 		Kind:                 "http_error",
@@ -2256,6 +2283,20 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 	message string,
 	replayBoundary ...OpsReplayBoundary,
 ) string {
+	return s.recordOpenAIStreamBillingError(c, account, passthrough, upstreamRequestID, kind, payload, message, nil, replayBoundary...)
+}
+
+func (s *OpenAIGatewayService) recordOpenAIStreamBillingError(
+	c *gin.Context,
+	account *Account,
+	passthrough bool,
+	upstreamRequestID string,
+	kind string,
+	payload []byte,
+	message string,
+	billing *OpsOverloadBilling,
+	replayBoundary ...OpsReplayBoundary,
+) string {
 	if openAIMissingReasoningItemID(payload) != "" && GetOpsCyberPolicy(c) == nil {
 		recordOpenAIMissingReasoning(c, account, passthrough, upstreamRequestID, kind, 0, payload)
 		return openAIMissingReasoningMessage
@@ -2295,6 +2336,10 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 			Message:            message,
 			Detail:             detail,
 		}
+		if billing == nil && kind == "failover" {
+			billing = openAIHTTPOverloadEvidence(account, payload).diagnostic(false)
+		}
+		event.Billing = billing
 		if len(replayBoundary) > 0 {
 			event.ReplayBoundary = &replayBoundary[0]
 		}
@@ -2476,6 +2521,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	usage := &OpenAIUsage{}
 	imageCounter := newOpenAIImageOutputCounter()
 	var streamedBilling strings.Builder
+	billing := newOpenAIOverloadBilling(account)
 	estimateRequestBody := takeOpenAIUsageEstimateRequestBody(c)
 	var firstTokenMs *int
 	responseID := ""
@@ -2595,7 +2641,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				// The bare error is the only failure signal when the upstream ends
 				// the stream without an authoritative response.failed. Record the
 				// original payload so the post-output failure stays queryable.
-				s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage)
+				s.recordOpenAIStreamBillingError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage, billing.diagnostic(false))
 				afterOutputFailureRecorded = true
 			}
 		}
@@ -2636,8 +2682,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
 		// Keep upstream metering immutable; failure settlement must not reuse
 		// local estimates that are retained for the existing success path.
+		if billing.overloaded {
+			*usage = billing.metered
+		}
 		resultUsage := *usage
-		if streamedBilling.Len() > 0 {
+		if !billing.skipEstimate() && streamedBilling.Len() > 0 {
 			applyEstimatedOpenAIUsageIfMissing(&resultUsage, originalModel, estimateRequestBody, streamedBilling.String())
 		}
 		return &openaiStreamingResultPassthrough{
@@ -2697,6 +2746,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
 			replayGuard.Observe(dataBytes, eventType)
+			billing.observe(dataBytes, eventType)
+			if billing.overloaded && eventType == "error" {
+				codexFailureTerminal = true
+			}
 			if eventType == "error" && openAIMissingReasoningItemID(dataBytes) != "" {
 				codexFailureTerminal = true
 			}
@@ -2790,7 +2843,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					MarkOpenAIRequestModelRejection(c)
 				}
 				if !outputStarted && !cyberHit && (!codexFailureTerminal || eventType == "response.failed") && isOpenAIModelUnavailableTerminalEvent(dataBytes) {
-					s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+					s.recordOpenAIStreamBillingError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage, billing.diagnostic(false))
 					s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorResponses)
 					return resultWithUsage(), errors.New("upstream rejected the requested model")
 				}
@@ -2807,7 +2860,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					// An API-key upstream may send only the error frame and close.
 					if outputStarted && (eventType == "response.failed" || !codexFailureTerminal) {
 						if !afterOutputFailureRecorded {
-							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage)
+							s.recordOpenAIStreamBillingError(c, account, true, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage, billing.diagnostic(false))
 							afterOutputFailureRecorded = true
 						}
 						upstreamFailureRecorded = true
@@ -2823,6 +2876,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						}
 					}
 					if shouldFailover && replayGuard.CanReplay(c) {
+						// A bare error can be followed by the only authoritative
+						// metering. Delay pre-output failover until that event or EOF.
+						if billing.overloaded && eventType == "error" && codexFailureTerminal {
+							sawFailedEvent = true
+							continue
+						}
+
 						return resultWithUsage(),
 							s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp)
 					}
@@ -2831,7 +2891,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 							if !upstreamFailureRecorded {
-								s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage)
+								s.recordOpenAIStreamBillingError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage, billing.diagnostic(false))
 							}
 							MarkResponseCommitted(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -2849,7 +2909,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				if eventType == "response.failed" && !cyberHit {
 					status := openAIStreamFailureStatus(dataBytes, failedMessage)
 					if !upstreamFailureRecorded {
-						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+						s.recordOpenAIStreamBillingError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage, billing.diagnostic(false))
 					}
 					errType := "upstream_error"
 					if status == http.StatusBadRequest {
@@ -2967,6 +3027,12 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if (sawDone || sawTerminalEvent) && line == "" && (!codexFailureTerminal || !sawBareError) {
 			break
 		}
+	}
+
+	if billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
+		!openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) &&
+		openAIStreamErrorEventShouldFailover(bareErrorPayload, failedMessage) {
+		return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, bareErrorPayload, failedMessage, mappedModel, resp)
 	}
 	if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
 		return resultWithUsage(), finishOpenAIMissingReasoningStream(c, account, true, upstreamRequestID, responseID, originalModel, bareErrorPayload, nil, clientDisconnected)
@@ -3167,7 +3233,14 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 				return nil, failoverErr
 			}
 		}
-		msg = s.recordOpenAIStreamUpstreamError(c, account, true, resp.Header.Get("x-request-id"), "stream_failed", terminalPayload, msg)
+		billing := newOpenAIOverloadBilling(account)
+		if billing.enabled && isOpenAIUpstreamCapacityShedEvent(terminalPayload) {
+			forEachOpenAISSEFrame(bodyText, func(eventType string, payload []byte) { billing.observe(payload, eventType) })
+			if billing.overloaded {
+				*usage = billing.metered
+			}
+		}
+		msg = s.recordOpenAIStreamBillingError(c, account, true, resp.Header.Get("x-request-id"), "stream_failed", terminalPayload, msg, billing.diagnostic(false))
 		partial := &openaiNonStreamingResultPassthrough{
 			OpenAIUsage: usage, usage: usage, responseID: extractOpenAIResponseIDFromJSONBytes(terminalPayload),
 			imageCount: countOpenAIImageOutputsFromSSEBody(bodyText), imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),

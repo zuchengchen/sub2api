@@ -601,6 +601,12 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 		return effective, effective != original, nil
 	}
 
+	return rewriteReasoningEffortFields(body, requestModel, canonicalMax, deny, evaluateEffort)
+}
+
+// Keep the active configuration_update and raw JSON patching rules identical
+// for policy admission and final-model compatibility.
+func rewriteReasoningEffortFields(body []byte, requestModel, canonicalMax string, deny bool, evaluateEffort func(string) (string, bool, error)) ([]byte, bool, error) {
 	result := body
 	changed := false
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
@@ -631,7 +637,7 @@ func applyReasoningEffortPolicy(body []byte, modelOverride, maxEffort string, ma
 
 	// 公开 Responses API 用独立的持久推理配置，降档时不能同时保留该配置和固定档位。
 	const persistentPath = "reasoning.experimental.persistent"
-	if hasMax && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
+	if canonicalMax != "" && openai.GPT63ModelID(requestModel) != "" && gjson.GetBytes(result, persistentPath).IsObject() {
 		if deny {
 			return body, false, &ReasoningEffortOverLimitError{Requested: "persistent", Max: canonicalMax}
 		}
@@ -718,6 +724,18 @@ func applyOpenAIWSReasoningEffortPolicy(payload []byte, hooks *OpenAIWSIngressHo
 	return payload, nil
 }
 
+func normalizeOpenAIWSEffort(account *Account, payload []byte, model string, hooks *OpenAIWSIngressHooks) ([]byte, error) {
+	maxEffort := ""
+	if hooks != nil {
+		maxEffort = hooks.MaxReasoningEffort
+	}
+	normalized, _, err := normalizeOpenAIExplicitNone(account, model, payload, maxEffort)
+	if err != nil {
+		return payload, err
+	}
+	return enforceOpenAIWSGPT63PersistentCeiling(normalized, model, hooks)
+}
+
 // enforceOpenAIWSGPT63PersistentCeiling enforces max_reasoning_effort on GPT-6.3
 // Persistent mode ("disabled") once the frame's effective model is resolved
 // (after session-model inheritance or channel/account model_mapping).
@@ -748,7 +766,14 @@ func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account
 	if account == nil || account.Platform != PlatformOpenAI || openai.GPT63ModelID(upstreamModel) == "" {
 		return body, false, nil
 	}
-	maxEffort, overLimit := "", ""
+	maxEffort, overLimit := openAIEffortCeilingFromContext(ctx)
+	if strings.TrimSpace(maxEffort) == "" {
+		return body, false, nil
+	}
+	return applyReasoningEffortPolicy(body, upstreamModel, maxEffort, nil, overLimit, true)
+}
+
+func openAIEffortCeilingFromContext(ctx context.Context) (maxEffort, overLimit string) {
 	if ctx != nil {
 		if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
 			maxEffort, overLimit = policy.maxEffort, policy.overLimit
@@ -757,10 +782,7 @@ func enforceOpenAIGPT63PersistentCeilingFromContext(ctx context.Context, account
 			maxEffort, overLimit = group.MaxReasoningEffort, group.MaxReasoningEffortOverLimit
 		}
 	}
-	if strings.TrimSpace(maxEffort) == "" {
-		return body, false, nil
-	}
-	return applyReasoningEffortPolicy(body, upstreamModel, maxEffort, nil, overLimit, true)
+	return maxEffort, overLimit
 }
 
 // ApplyOpenAIReasoningEffortPolicy is retained for OpenAI forwarding callers.

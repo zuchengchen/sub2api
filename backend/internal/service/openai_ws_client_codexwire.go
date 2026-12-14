@@ -155,7 +155,12 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	// the existing dialer rather than silently bypassing their configured proxy.
 	plaintextProxy := target != nil && (target.Scheme == "ws" || target.Scheme == "http") && strings.TrimSpace(req.ProxyURL) != ""
 	if plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
-		return fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+		recordOpenAIWSRecoveryEvent("dial")
+		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+		if status == http.StatusForbidden {
+			recordOpenAIWSRecoveryEvent("forbidden")
+		}
+		return conn, status, responseHeaders, err
 	}
 	ordered, leftover := codexwire.SplitCodexWSHeaders(headers)
 	// 未命中模板头（如 x-codex-turn-state 已挪进 client_metadata 后不应再出现；
@@ -185,6 +190,7 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	if cfg.Gateway.OpenAIWS.DialTimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.Gateway.OpenAIWS.DialTimeoutSeconds) * time.Second
 	}
+	recordOpenAIWSRecoveryEvent("dial")
 	wsConn, res, err := codexwire.DialWS(ctx, req.WSURL, ordered, req.ProxyURL, codexwire.DialOptions{
 		DisableCompression: openAIWSCompressionDisabled(ctx),
 		TLSProfile:         profile,
@@ -196,6 +202,9 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		var body []byte
 		if res != nil {
 			status = res.StatusCode
+			if status == http.StatusForbidden {
+				recordOpenAIWSRecoveryEvent("forbidden")
+			}
 			respHeaders = res.Headers
 			body = res.Body
 		}

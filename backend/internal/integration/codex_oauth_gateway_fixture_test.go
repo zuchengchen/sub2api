@@ -44,6 +44,7 @@ type codexIntegrationRequest struct {
 }
 
 type codexIntegrationUpstream struct {
+	faults         *codexIntegrationFaults
 	server, proxy  *httptest.Server
 	mu             sync.Mutex
 	requests       []codexIntegrationRequest
@@ -240,7 +241,9 @@ func (u *codexIntegrationUpstream) capture(r *http.Request, body []byte, ws bool
 			marker = "http-missing-reference"
 		}
 		if item.Get("role").String() == "user" {
-			if label := item.Get("content.0.text").String(); label != "" {
+			if label := item.Get("content"); label.Type == gjson.String && u.faults != nil {
+				marker = label.Str
+			} else if label := item.Get("content.0.text").String(); label != "" {
 				marker = label
 			}
 		}
@@ -277,6 +280,9 @@ func (u *codexIntegrationUpstream) serve(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if u.faults != nil && u.faults.handshake != nil && u.faults.handshake(w, r) {
+			return
+		}
 		u.serveWS(w, r)
 		return
 	}
@@ -305,6 +311,9 @@ func (u *codexIntegrationUpstream) serve(w http.ResponseWriter, r *http.Request)
 	record, ok := u.capture(r, body, false)
 	if !ok {
 		http.Error(w, "unknown synthetic account/body", 400)
+		return
+	}
+	if u.faults != nil && u.faults.http != nil && u.faults.http(w, record) {
 		return
 	}
 	if record.marker == "http-missing-reference" || gjson.GetBytes(body, `input.#(type=="reasoning").id`).Str == codexIntegrationMissingReasoningID {

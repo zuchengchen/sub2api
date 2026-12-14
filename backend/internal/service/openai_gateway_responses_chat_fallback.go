@@ -69,6 +69,15 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 			responsesReq.Reasoning.Effort = gjson.GetBytes(body, "reasoning.effort").String()
 		}
 	}
+	if normalized, changed, err := normalizeOpenAIExplicitNoneFromContext(ctx, account, upstreamModel, body); err != nil {
+		writeOpenAIProtocolValidationError(c, err, false)
+		return nil, err
+	} else if changed {
+		body = normalized
+		if responsesReq.Reasoning != nil {
+			responsesReq.Reasoning.Effort = gjson.GetBytes(body, "reasoning.effort").String()
+		}
+	}
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
 		writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -175,6 +184,13 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorResponses); partial != nil {
+			partial.Model, partial.BillingModel = originalModel, billingModel
+			partial.Stream, partial.Duration = clientStream, time.Since(startTime)
+			partial.UpstreamEndpoint, partial.ReasoningEffort = grokChatRawEndpoint, reasoningEffort
+			partial.ServiceTier = resolvedOpenAIUpstreamServiceTier(c, serviceTier)
+			return partial, err
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}

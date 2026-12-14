@@ -418,11 +418,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 	}
 	if account.Platform == PlatformOpenAI {
-		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+		policyBody, changed, policyErr := applyOpenAIMessagesEffortPolicy(ctx, account, upstreamModel, body, responsesBody)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			} else if _, invalid := policyErr.(*openAIReasoningEffortValidationError); invalid {
+				writeOpenAIProtocolValidationError(c, policyErr, true)
 			}
 			return nil, policyErr
 		}
@@ -618,6 +620,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// 8. Handle error response with failover
 		if resp.StatusCode >= 400 {
 			respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+			if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorMessages); partial != nil {
+				stampOpenAIModelErrorPartialResult(c, partial, responsesBody, originalModel, billingModel, upstreamModel, clientStream, startTime)
+				return partial, err
+			}
 			if !account.IsOpenAIOAuthLike() {
 				appendOpenAIResponsesValidationDiagnostic(c, account, responsesBody, respBody, resp, 1)
 			}
@@ -1006,6 +1012,7 @@ func openAICompatBufferedPriorModel(event *apicompat.ResponsesStreamEvent) (stri
 // 只有 Grok 折叠非终止 model：保留一条按既有上限截断的声明和冲突位。
 // 后面的不同声明只置冲突，不按事件数量或原文长度继续保存。
 type openAICompatPriorModelAudit struct {
+	billing openAIOverloadBilling
 	// Keep the exact failed envelope for semantic classification and strict
 	// parameter repair. Bounded to avoid retaining oversized terminal output.
 	failurePayload []byte
@@ -1017,7 +1024,7 @@ type openAICompatPriorModelAudit struct {
 }
 
 func newOpenAICompatPriorModelAudit(account *Account) openAICompatPriorModelAudit {
-	return openAICompatPriorModelAudit{enabled: account != nil && account.IsGrok()}
+	return openAICompatPriorModelAudit{enabled: account != nil && account.IsGrok(), billing: newOpenAIOverloadBilling(account)}
 }
 
 func (a *openAICompatPriorModelAudit) record(event *apicompat.ResponsesStreamEvent) {
@@ -1071,7 +1078,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		}
 	}
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	scanner := s.newUpstreamSSEScanner(resp.Body, resp.Header)
 
 	streamInterval := time.Duration(0)
 	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
@@ -1156,6 +1163,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						guard.Observe(rawPayload, rawEventType)
 					}
 					s.parseSSEUsageBytesWithType(rawPayload, rawEventType, &usage)
+					prior.billing.observe(rawPayload, rawEventType)
 					payload = string(restoreCodexToolNamesFromContext(c, rawPayload))
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
@@ -1190,6 +1198,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						guard.Observe(payload, eventType)
 					}
 					s.parseSSEUsageBytesWithType(payload, eventType, &usage)
+					prior.billing.observe(payload, eventType)
 				}
 				if pendingBareError != nil {
 					return pendingBareError, usage, acc, prior, nil
@@ -1217,6 +1226,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				guard.Observe(rawPayload, rawEventType)
 			}
 			s.parseSSEUsageBytesWithType(rawPayload, rawEventType, &usage)
+			prior.billing.observe(rawPayload, rawEventType)
 			payload = string(restoreCodexToolNamesFromContext(c, rawPayload))
 			outputSlots.Observe([]byte(payload))
 
@@ -1242,7 +1252,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				if response.Usage != nil {
 					retainOpenAITerminalUsage(&usage, copyOpenAIUsageFromResponsesUsage(response.Usage))
 				}
-				if shouldStageOpenAICompatParameterError(account, []byte(payload)) {
+				if (prior.billing.overloaded && event.Type == "error" && len(rawPayload) <= 64*1024) || shouldStageOpenAICompatParameterError(account, []byte(payload)) {
 					// A following response.failed can carry authoritative usage.
 					// Keep the bare event private until terminal/EOF before deciding.
 					pendingBareError = response
@@ -1263,6 +1273,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					guard.Observe(payload, eventType)
 				}
 				s.parseSSEUsageBytesWithType(payload, eventType, &usage)
+				prior.billing.observe(payload, eventType)
 			}
 			if pendingBareError != nil {
 				return pendingBareError, usage, acc, prior, nil

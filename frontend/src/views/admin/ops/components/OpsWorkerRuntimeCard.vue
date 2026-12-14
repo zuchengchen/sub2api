@@ -11,6 +11,8 @@ const props = defineProps<{
 const { t } = useI18n()
 const workers = computed(() => props.status?.workers ?? [])
 const runningCount = computed(() => workers.value.filter((w) => w.Lifecycle?.State === 'running').length)
+const wsCounters = ['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_attempt',
+  'bridge_success', 'bridge_failure', 'terminal_edge', 'output_turns', 'first_output_ms'] as const
 </script>
 
 <template>
@@ -29,6 +31,18 @@ const runningCount = computed(() => workers.value.filter((w) => w.Lifecycle?.Sta
         <span class="font-mono text-gray-800 dark:text-gray-100">{{ worker.Descriptor.Name }}</span>
         <span>{{ worker.Lifecycle.State === 'running' ? t('admin.ops.workerRuntime.running') : t('admin.ops.workerRuntime.stopped') }}</span>
       </div>
+      <details v-if="status.openai_ws" class="border-t border-gray-200 pt-2 text-xs dark:border-white/10">
+        <summary class="cursor-pointer font-medium text-gray-800 dark:text-gray-100">
+          {{ t('admin.ops.wsRecovery.title') }}
+        </summary>
+        <p class="my-2 text-gray-500 dark:text-gray-400">{{ t('admin.ops.wsRecovery.scope') }}</p>
+        <dl class="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2">
+          <div v-for="key in wsCounters" :key="key" class="flex items-baseline justify-between gap-2">
+            <dt class="text-gray-600 dark:text-gray-300">{{ t(`admin.ops.wsRecovery.${key}`) }}</dt>
+            <dd class="font-mono tabular-nums text-gray-900 dark:text-white">{{ status.openai_ws[key]?.toLocaleString() ?? '—' }}</dd>
+          </div>
+        </dl>
+      </details>
     </div>
   </div>
 </template>

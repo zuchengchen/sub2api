@@ -39,6 +39,27 @@ describe('OpsErrorDetailModal', () => {
     mocks.listRequestErrorUpstreamErrors.mockResolvedValue({ items: [] })
   })
 
+  it.each([
+    ['absent', 'skip_estimate'],
+    ['upstream', 'metered'],
+    ['upstream_zero', 'skip_estimate']
+  ])('shows audited overload usage %s with decision %s', async (source, decision) => {
+    mocks.getRequestErrorDetail.mockResolvedValue({
+      id: 1, status_code: 503, created_at: '2026-08-19T00:00:00Z',
+      upstream_errors: JSON.stringify([{}, { billing: {
+        terminal: 'overload', usage_source: source, decision, effective_output: false
+      } }])
+    })
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 1, errorType: 'request' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.ops.errorDetail.overload.' + source)
+    expect(wrapper.text()).toContain('admin.ops.errorDetail.overload.' + decision)
+    expect(wrapper.text()).toContain('admin.ops.errorDetail.overload.empty')
+  })
+
   it('prioritizes upstream root cause and deduplicates diagnostic payloads', async () => {
     mocks.getRequestErrorDetail.mockResolvedValue({
       id: 1,
@@ -78,6 +99,7 @@ describe('OpsErrorDetailModal', () => {
     expect(wrapper.text()).toContain('provider rate limit exhausted')
     expect(wrapper.text()).toContain('admin.ops.errorDetail.upstreamStatus')
     expect(wrapper.text()).toContain('429')
+    expect(wrapper.text()).not.toContain('admin.ops.errorDetail.overload.title')
     expect(wrapper.findAll('pre')).toHaveLength(2)
     expect(wrapper.text()).not.toContain('admin.ops.errorDetail.payloads.upstream_detail')
     expect(wrapper.find('[data-testid="error-detail-reported-headers"]').exists()).toBe(false)

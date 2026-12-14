@@ -387,6 +387,7 @@ type codexIntegrationGateway struct {
 	accountRepo    service.AccountRepository
 	accountTests   *service.AccountTestService
 	workers        *service.UsageRecordWorkerPool
+	billingCache   *service.BillingCacheService
 	concurrency    *service.ConcurrencyService
 	slots          service.ConcurrencyCache
 	users          []*service.User
@@ -422,6 +423,10 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	cfg.Gateway.Scheduling.LoadBatchEnabled = true
 	cfg.Gateway.OpenAIWS.PrewarmGenerateEnabled = len(prewarm) > 0 && prewarm[0]
 	cfg.Gateway.OpenAIWS.Enabled = mode != "http"
+	if upstream.faults != nil && upstream.faults.handshake != nil {
+		cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+		cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes = 1 << 20
+	}
 	cfg.Gateway.OpenAIWS.OAuthEnabled = mode != "http"
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
@@ -451,6 +456,9 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	settings := service.NewSettingService(repository.NewSettingRepository(store.ent), cfg)
 	f := &codexIntegrationGateway{store: store, upstream: upstream, mode: mode, accountRepo: accounts, expected: make(map[int64]int)}
 	group := &service.Group{Name: "integration-shared-" + mode, Platform: service.PlatformOpenAI, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 2}
+	if upstream.faults != nil && upstream.faults.subscription {
+		group.SubscriptionType = service.SubscriptionTypeSubscription
+	}
 	require.NoError(t, groups.Create(ctx, group))
 	failoverGroup := &service.Group{Name: "integration-failover-" + mode, Platform: service.PlatformOpenAI, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 2}
 	require.NoError(t, groups.Create(ctx, failoverGroup))
@@ -515,6 +523,14 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 			u.Status = service.StatusDisabled
 		}
 		require.NoError(t, users.Create(ctx, u))
+		if group.SubscriptionType == service.SubscriptionTypeSubscription {
+			now := time.Now().UTC()
+			require.NoError(t, subs.Create(ctx, &service.UserSubscription{
+				UserID: u.ID, GroupID: group.ID, StartsAt: now.Add(-time.Hour), ExpiresAt: now.Add(24 * time.Hour),
+				DailyWindowStart: &now, WeeklyWindowStart: &now, MonthlyWindowStart: &now,
+				Status: service.SubscriptionStatusActive, AssignedAt: now,
+			}))
+		}
 		k := &service.APIKey{UserID: u.ID, Key: fmt.Sprintf("sk-integration-%s-user-%d", mode, i), Name: "integration", GroupID: &group.ID, Status: service.StatusActive, Quota: 100, Concurrency: 4}
 		require.NoError(t, keys.Create(ctx, k))
 		f.users, f.keys = append(f.users, u), append(f.keys, k)
@@ -532,6 +548,7 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	keyService := service.NewAPIKeyService(keys, users, groups, subs, rates, repository.NewAPIKeyCache(store.redis), cfg)
 	keyService.SetConcurrencyService(f.concurrency)
 	billingCache := service.NewBillingCacheService(repository.NewBillingCache(store.redis), users, subs, keys, repository.NewUserRPMCache(store.redis), rates, cfg, nil)
+	f.billingCache = billingCache
 	t.Cleanup(billingCache.Stop)
 	subscriptions := service.NewSubscriptionService(groups, subs, billingCache, store.ent, cfg)
 	t.Cleanup(subscriptions.Stop)
@@ -563,7 +580,21 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	t.Cleanup(f.workers.Stop)
 	h := handler.NewOpenAIGatewayHandler(f.gateway, f.concurrency, billingCache, keyService, f.workers, nil, nil, nil, cfg)
 	router := gin.New()
-	routes.RegisterGatewayRoutes(router, &handler.Handlers{OpenAIGateway: h, Gateway: &handler.GatewayHandler{}, AsyncImage: &handler.AsyncImageHandler{}}, middleware.NewAPIKeyAuthMiddleware(keyService, subscriptions, cfg), keyService, subscriptions, nil, settings, nil, cfg)
+	var ops *service.OpsService
+	if upstream.faults != nil && upstream.faults.ledger {
+		cfg.Ops.Enabled = true
+		ops = service.NewOpsService(repository.NewOpsRepository(store.db), repository.NewSettingRepository(store.ent), cfg, accounts, users, f.concurrency, nil, f.gateway, nil)
+		start := func() *service.BillingOutboxWorker {
+			return service.ProvideBillingOutboxWorker(repository.NewBillingOutboxRepository(store.db), usageBilling, keyService, nil, f.gateway)
+		}
+		worker := start()
+		upstream.faults.restart = func() {
+			worker.Stop()
+			worker = start()
+		}
+		t.Cleanup(func() { worker.Stop() })
+	}
+	routes.RegisterGatewayRoutes(router, &handler.Handlers{OpenAIGateway: h, Gateway: &handler.GatewayHandler{}, AsyncImage: &handler.AsyncImageHandler{}}, middleware.NewAPIKeyAuthMiddleware(keyService, subscriptions, cfg), keyService, subscriptions, ops, settings, nil, cfg)
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.activeHandlers.Add(1)
 		defer f.activeHandlers.Add(-1)

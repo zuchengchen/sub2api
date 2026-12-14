@@ -456,7 +456,7 @@ func prepareOpenAIInputTokensCountRequest(
 		if err != nil {
 			return nil, err
 		}
-		fields, _, err = ApplyOpenAIReasoningEffortPolicyFromContext(withOpenAIAstraPolicySource(ctx, originalModel), fields)
+		fields, _, err = applyOpenAIMessagesEffortPolicy(withOpenAIAstraPolicySource(ctx, originalModel), account, upstreamModel, body, fields)
 		if err != nil {
 			return nil, err
 		}

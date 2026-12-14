@@ -183,6 +183,15 @@
         </div>
       </div>
 
+      <div v-if="overloadDecisions.length" class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
+        <h3 class="text-sm font-bold text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.overload.title') }}</h3>
+        <div v-for="(item, index) in overloadDecisions" :key="index" class="mt-2 text-sm text-gray-700 dark:text-gray-200">
+          {{ t('admin.ops.errorDetail.overload.' + item.source) }} ·
+          {{ t('admin.ops.errorDetail.overload.' + item.decision) }} ·
+          {{ t('admin.ops.errorDetail.overload.' + (item.output ? 'partial' : 'empty')) }}
+        </div>
+      </div>
+
       <div class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
         <h3 class="text-sm font-black uppercase tracking-wider text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.diagnosticPayloads') }}</h3>
         <div v-if="!diagnosticPayloadSections.length" class="mt-4 text-sm text-gray-500 dark:text-gray-400">{{ t('common.noData') }}</div>
@@ -324,6 +333,25 @@ const rootCauseMessage = computed(() => {
     if (value) return value
   }
   return ''
+})
+
+// Old events have no usage provenance. Show only validated decisions
+// from this attempt, without inferring billing from status or token counts.
+const overloadDecisions = computed(() => {
+  const raw = detail.value?.upstream_errors
+  if (!raw) return []
+  try {
+    const attempts: unknown = JSON.parse(raw)
+    if (!Array.isArray(attempts)) return []
+    return attempts.flatMap(({ billing } = {}) => {
+      if (billing?.terminal !== 'overload' || typeof billing.effective_output !== 'boolean') return []
+      if (!['upstream', 'upstream_zero', 'absent', 'invalid', 'estimated'].includes(billing.usage_source)) return []
+      if (!['skip_estimate', 'metered', 'preserve_partial'].includes(billing.decision)) return []
+      return [{ source: billing.usage_source, decision: billing.decision, output: billing.effective_output }]
+    })
+  } catch {
+    return []
+  }
 })
 
 const diagnosticPayloadSections = computed(() => {

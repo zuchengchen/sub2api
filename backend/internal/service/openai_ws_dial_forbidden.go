@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 // openAIWSUpstreamForbiddenReason classifies a 403 on the upstream WebSocket
@@ -23,6 +22,22 @@ import (
 // HTTP fallback and no account switch.
 const openAIWSUpstreamForbiddenReason = "upstream_forbidden"
 
+const (
+	OpenAIWSEdgeForbiddenReason    GatewayFailureReason = "edge_forbidden"
+	OpenAIWSUnknownForbiddenReason GatewayFailureReason = "unknown_forbidden"
+)
+
+// IsOpenAIWSHandshakeRejection excludes explicit credential, model and
+// account rejections. A plain 403 alone cannot identify the edge.
+func (e *UpstreamFailoverError) IsOpenAIWSHandshakeRejection() bool {
+	if e == nil || e.Stage == GatewayFailureStageAccountAuth {
+		return false
+	}
+	// During local backoff there is no upstream status to attribute to a dial.
+	return (e.StatusCode == http.StatusServiceUnavailable && e.Reason == OpenAIWSEdgeForbiddenReason) ||
+		(e.StatusCode == http.StatusForbidden && (e.Reason == OpenAIWSEdgeForbiddenReason || e.Reason == OpenAIWSUnknownForbiddenReason))
+}
+
 const openAIWSDialRejectBodyMaxBytes = 1024
 
 // openAIWSDialForbidden returns the dial error when err is an upstream
@@ -35,24 +50,10 @@ func openAIWSDialForbidden(err error) (*openAIWSDialError, bool) {
 	return dialErr, true
 }
 
-// openAIWSDialForbiddenIsEdge reports whether a handshake 403 carries no
-// account-level evidence. OpenAI account rejections are structured JSON;
-// edge blocks are HTML, bare text, empty, or flagged by cf-mitigated.
+// A handshake rejection is an edge signal only with positive, consistent
+// transport evidence. An unidentified 403 is not an account strike either.
 func openAIWSDialForbiddenIsEdge(dialErr *openAIWSDialError) bool {
-	if dialErr == nil {
-		return false
-	}
-	if strings.TrimSpace(dialErr.ResponseHeaders.Get("cf-mitigated")) != "" {
-		return true
-	}
-	body := []byte(strings.TrimSpace(string(dialErr.ResponseBody)))
-	if len(body) == 0 {
-		return true
-	}
-	if isCloudflareBotBlockResponse(body) || isOpenAIEdgeChallenge403(body) {
-		return true
-	}
-	return !gjson.ValidBytes(body)
+	return openAIWSEdgeBackoffEligibleFailure(dialErr)
 }
 
 func openAIWSDialRejectClass(dialErr *openAIWSDialError) string {
@@ -61,9 +62,17 @@ func openAIWSDialRejectClass(dialErr *openAIWSDialError) string {
 	}
 	if dialErr != nil && dialErr.StatusCode == http.StatusForbidden {
 		if openAIWSDialForbiddenIsEdge(dialErr) {
-			return "edge_forbidden"
+			return string(OpenAIWSEdgeForbiddenReason)
 		}
-		return "account_forbidden"
+		// Account penalties require an actual structured rejection. An arbitrary
+		// JSON object, a clipped response or bare text cannot identify its issuer.
+		if openAIUnambiguousJSONObject(dialErr.ResponseBody) {
+			err := parseRawJSONView(dialErr.ResponseBody).Get("error")
+			if openAIStream403AccountFailure(dialErr.ResponseBody, "") || err.Get("type").Str == "permission_error" || err.Get("code").Str == "account_forbidden" || err.Get("code").Str == "account_deactivated" {
+				return "account_forbidden"
+			}
+		}
+		return string(OpenAIWSUnknownForbiddenReason)
 	}
 	return "handshake_rejected"
 }
@@ -110,12 +119,18 @@ func recordOpenAIWSDialRejected(c *gin.Context, account *Account, err error) {
 // the account 403 policy; edge blocks never consume the account strike budget.
 func (s *OpenAIGatewayService) newOpenAIWSDialForbiddenFailoverError(ctx context.Context, account *Account, canonicalModel string, dialErr *openAIWSDialError) *UpstreamFailoverError {
 	shouldDisable := false
-	if !openAIWSDialForbiddenIsEdge(dialErr) {
+	reason := GatewayFailureReason(openAIWSDialRejectClass(dialErr))
+	if reason == "account_forbidden" {
 		shouldDisable = s.handleOpenAIAccountUpstreamError(ctx, account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, canonicalModel)
 	}
 	message := "upstream websocket handshake forbidden"
 	if dialErr.Err != nil {
 		message = sanitizeUpstreamErrorMessage(strings.TrimSpace(dialErr.Err.Error()))
 	}
-	return s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, message, shouldDisable, false)
+	failure := s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, message, shouldDisable, false)
+	if failure.Reason == "" && !failure.RequestScopedTransient && (reason == OpenAIWSEdgeForbiddenReason || reason == OpenAIWSUnknownForbiddenReason) {
+		failure.Reason = reason
+		failure.Scope = GatewayFailureScopeRequest
+	}
+	return failure
 }

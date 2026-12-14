@@ -678,6 +678,8 @@ func buildOpenAIWSHTTPBridgeFailedEvent(responseID, model string, createdAt int6
 	return body
 }
 
+type openAIWSIngressStartKey struct{}
+
 func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	ctx context.Context,
 	c *gin.Context,
@@ -855,6 +857,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	}
 
 	turnStart := time.Now()
+	receivedAt, ok := ctx.Value(openAIWSIngressStartKey{}).(time.Time)
+	if !ok || receivedAt.IsZero() {
+		receivedAt = turnStart
+	}
 	rejectedFieldRetryState := openAIResponsesRejectedFieldRetryStateForRequest(c, body)
 	var resp *http.Response
 	httpAttempt := 0
@@ -907,6 +913,30 @@ retryHTTPBridge:
 		}
 		appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, httpAttempt)
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
+		// A metered HTTP rejection is the terminal for this turn. No model,
+		// field or account retry may run once upstream work is evidenced.
+		if billing := openAIHTTPOverloadBilling(account, respBody); completeBody && billing != nil {
+			partial := openAIMeteredErrorPartialResult(c, resp, respBody, originalModel, &billing.metered)
+			stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, originalModel, actualModel, true, turnStart)
+			partial.OpenAIWSMode = true
+			_ = s.handleOpenAIInferenceHTTPError(ctx, account, resp, respBody, actualModel)
+			const msg = "Upstream is overloaded"
+			setOpsUpstreamError(c, resp.StatusCode, msg, "")
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+				ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
+				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+				UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
+				Kind: "http_error", Message: msg, Billing: billing.diagnostic(false), Passthrough: true,
+			})
+			if canceled := openAINativeWSCanceled(ctx); canceled != nil {
+				return partial, canceled
+			}
+			clientError := buildOpenAIResponseFailedEvent(partial.ResponseID, originalModel, 0, []byte(`{"error":{"code":"server_error","message":"Upstream is overloaded"}}`), msg)
+			if writeErr := writeClientMessage(clientError); writeErr == nil {
+				markOpenAIWSClientVisibleFailure(c, "response.failed", clientError)
+			}
+			return partial, fmt.Errorf("upstream http bridge overloaded: status=%d", resp.StatusCode)
+		}
 		if resp.StatusCode == http.StatusBadRequest &&
 			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
 			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
@@ -999,6 +1029,7 @@ retryHTTPBridge:
 	var replayGuard openAIResponseReplayGuard
 	imageCounter := newOpenAIImageOutputCounter()
 	var firstTokenMs *int
+	var observedFirstOutput bool
 	reqStream := openAIWSPayloadBoolFromRaw(body, "stream", true)
 	eventCount := 0
 	tokenEventCount := 0
@@ -1183,6 +1214,9 @@ retryHTTPBridge:
 			}
 			lastEventType = eventType
 		}
+		if !observedFirstOutput {
+			observedFirstOutput = observeOpenAIWSFirstOutput(eventType, upstreamMessage, time.Since(receivedAt))
+		}
 		if isOpenAIWSTokenEvent(eventType) {
 			tokenEventCount++
 			if firstTokenMs == nil {
@@ -1329,7 +1363,7 @@ retryHTTPBridge:
 		// 重试。账号状态与终止事件判定（下方 handleOpenAIWSTerminalTransientFailure）
 		// 仍使用未改写的 upstreamMessage。
 		clientMessage := prepareOpenAIImageOutput(c, upstreamMessage)
-		if normalized, changed := normalizeOpenAIModelUnavailableClientEvent(clientMessage); changed {
+		if normalized, changed := normalizeOpenAIParameterErrorClientEvent(clientMessage); changed {
 			clientMessage = normalized
 		}
 		if eventType == "error" || eventType == "response.failed" {

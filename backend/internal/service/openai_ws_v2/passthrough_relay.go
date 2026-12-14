@@ -93,7 +93,10 @@ type RelayOptions struct {
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
-	Now               func() time.Time
+	// Called until it returns true for the current turn, including turns
+	// whose only usable output arrives in the completed response.
+	ObserveFirstOutput func(event string, payload []byte, elapsed time.Duration) bool
+	Now                func() time.Time
 }
 
 type RelayTraceEvent struct {
@@ -123,6 +126,7 @@ type relayState struct {
 	activeTurn              *relayTurnTiming
 	pendingBareError        *observedUpstreamEvent
 	isFirstTokenEvent       func(eventType string, message []byte) bool
+	observeFirstOutput      func(event string, payload []byte, elapsed time.Duration) bool
 }
 
 type relayExitSignal struct {
@@ -146,6 +150,7 @@ type observedUpstreamEvent struct {
 }
 
 type relayTurnTiming struct {
+	observedFirstOutput   bool
 	startAt               time.Time
 	firstTokenMs          *int
 	firstResponseModel    string
@@ -188,7 +193,7 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
+	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, observeFirstOutput: options.ObserveFirstOutput}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -795,6 +800,9 @@ func observeUpstreamMessage(
 		turnTiming = state.activeTurn
 	}
 	// 每个 turn 独立记录首 token；连接级 firstTokenMs 只反映整条连接的第一个 token。
+	if turnTiming != nil && !turnTiming.observedFirstOutput && state.observeFirstOutput != nil {
+		turnTiming.observedFirstOutput = state.observeFirstOutput(eventType, message, now.Sub(turnTiming.startAt))
+	}
 	if turnTiming != nil && turnTiming.firstTokenMs == nil && state.startsFirstToken(eventType, message) {
 		ms := int(now.Sub(turnTiming.startAt).Milliseconds())
 		if ms >= 0 {
@@ -1086,7 +1094,7 @@ func parseUsageAndAccumulate(
 	eventType string,
 	onParseFailure func(eventType string, usageRaw string),
 ) Usage {
-	if state == nil || len(message) == 0 || !shouldParseUsage(eventType) || !bytes.Contains(message, []byte(`"usage"`)) {
+	if state == nil || len(message) == 0 || !shouldParseUsage(eventType) || (!bytes.Contains(message, []byte(`"usage"`)) && !bytes.Contains(message, []byte(`\u`))) {
 		return Usage{}
 	}
 	usageResult := gjson.GetBytes(message, "response.usage")
@@ -1097,7 +1105,12 @@ func parseUsageAndAccumulate(
 		return Usage{}
 	}
 	usageRaw := strings.TrimSpace(usageResult.Raw)
-	if usageRaw == "" || !strings.HasPrefix(usageRaw, "{") {
+	imageGen := gjson.GetBytes(message, "response.tool_usage.image_gen")
+	if !imageGen.Exists() {
+		imageGen = gjson.GetBytes(message, "tool_usage.image_gen")
+	}
+	// A malformed terminal must not replace a valid earlier progress report.
+	if !openai.UsageValid(usageResult) || (imageGen.IsObject() && !openai.UsageValid(imageGen)) {
 		recordUsageParseFailure()
 		if onParseFailure != nil {
 			onParseFailure(eventType, usageRaw)
@@ -1126,10 +1139,6 @@ func parseUsageAndAccumulate(
 		imageInputTokens = usageResult.Get("prompt_tokens_details.image_tokens").Int()
 	}
 	// 与 HTTP Responses 同口径：usage 缺图片计数时由托管工具 tool_usage.image_gen 回填。
-	imageGen := gjson.GetBytes(message, "response.tool_usage.image_gen")
-	if !imageGen.Exists() {
-		imageGen = gjson.GetBytes(message, "tool_usage.image_gen")
-	}
 	if imageTokens <= 0 {
 		imageTokens = max(imageGen.Get("output_tokens_details.image_tokens").Int(), 0)
 	}
@@ -1137,7 +1146,10 @@ func parseUsageAndAccumulate(
 		imageInputTokens = max(imageGen.Get("input_tokens_details.image_tokens").Int(), 0)
 	}
 
-	requireTotals := isTerminalEvent(strings.TrimSpace(eventType))
+	// Failed responses may report only the consumed input. Keep successful
+	// terminals on the complete-totals contract.
+	kind := strings.TrimSpace(eventType)
+	requireTotals := isTerminalEvent(kind) && kind != "response.failed" && kind != "error"
 	inputTokens, inputOK := parseUsageIntField(inputResult, requireTotals)
 	outputTokens, outputOK := parseUsageIntField(outputResult, requireTotals)
 	cachedTokens, cachedOK := parseUsageIntField(cachedResult, false)

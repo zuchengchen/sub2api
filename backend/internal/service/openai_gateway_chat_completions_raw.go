@@ -84,6 +84,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if normalized, changed, err := normalizeOpenAIExplicitNoneFromContext(ctx, account, upstreamModel, body); err != nil {
+		writeOpenAIProtocolValidationError(c, err, false)
+		return nil, err
+	} else if changed {
+		body = normalized
+	}
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -246,6 +252,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// 7. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorChat); partial != nil {
+			partial.Model, partial.BillingModel = originalModel, billingModel
+			partial.Stream, partial.Duration = clientStream, time.Since(startTime)
+			partial.UpstreamEndpoint, partial.ReasoningEffort, partial.ServiceTier = grokChatRawEndpoint, reasoningEffort, serviceTier
+			return partial, err
+		}
 		if account.Platform == PlatformGrok {
 			kind := "http_error"
 			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
@@ -355,6 +367,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
+	billing := newOpenAIOverloadBilling(account)
+	var overloadPayload []byte
 
 	writeClientLine := func(line string) error {
 		_, err := c.Writer.WriteString(line + "\n")
@@ -405,11 +419,21 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
+				if billing.enabled {
+					if !billing.effectiveOutput {
+						billing.effectiveOutput = openAIRawChatEffectiveOutput(payload)
+					}
+					if strings.Contains(payload, `"error"`) && isOpenAIUpstreamCapacityShedEvent([]byte(payload)) {
+						billing.observe([]byte(payload), "error")
+						overloadPayload = []byte(payload)
+					} else if strings.Contains(payload, `"usage"`) {
+						billing.observeUsage([]byte(payload), "")
+					}
+				}
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && (billing.effectiveOutput || (!billing.enabled && !isOpenAIChatUsageOnlyStreamChunk(payload))) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -444,6 +468,16 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if billing.overloaded {
+		msg := s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", overloadPayload, extractOpenAISSEErrorMessage(overloadPayload), billing.diagnostic(false))
+		MarkOpsStreamFailure(c, "upstream_error", "server_is_overloaded", msg, openAIStreamFailureStatus(overloadPayload, msg))
+		err := fmt.Errorf("upstream chat stream overloaded: %s", msg)
+		if billing.skipEstimate() {
+			return nil, err
+		}
+		usage = billing.metered
+		return resultWithUsage(), err
+	}
 	scanErr := scanner.Err()
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
@@ -576,6 +610,22 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	var usage OpenAIUsage
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsedUsage
+	}
+	billing := newOpenAIOverloadBilling(account)
+	if billing.enabled && isOpenAIUpstreamCapacityShedEvent(respBody) {
+		billing.observe(respBody, "response.failed")
+		if billing.overloaded {
+			msg := s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", respBody, extractOpenAISSEErrorMessage(respBody), billing.diagnostic(false))
+			status := openAIStreamFailureStatus(respBody, msg)
+			writeChatCompletionsError(c, status, "upstream_error", msg)
+			var partial *OpenAIForwardResult
+			if billing.source == "upstream" {
+				partial = openAIMeteredErrorPartialResult(c, resp, respBody, originalModel, &billing.metered)
+				partial.BillingModel, partial.UpstreamModel = billingModel, upstreamModel
+				partial.Duration, partial.ServiceTier, partial.ReasoningEffort = time.Since(startTime), serviceTier, reasoningEffort
+			}
+			return partial, fmt.Errorf("upstream chat response overloaded: %s", msg)
+		}
 	}
 	responseModel := gjson.GetBytes(respBody, "model").String()
 	if requiresBillableGrokChatUsage(account, billingModel, upstreamModel, responseModel) && !hasBillableGrokChatUsage(usage) {

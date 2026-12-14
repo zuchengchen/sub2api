@@ -82,6 +82,10 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
+	var failure *service.UpstreamFailoverError
+	if errors.As(err, &failure) && !failure.ShouldReportAccountScheduleFailure() {
+		return false
+	}
 	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
 }
@@ -749,6 +753,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
@@ -1069,7 +1074,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.String("normalization", "call_output_to_user_message"),
 			)
 		}
-		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, attemptSource, account, &passthroughFailoverState)
+		attemptBody, replayErr := h.deriveOpenAIForwardAttemptBody(reqLog, attemptSource, account, &passthroughFailoverState)
+		if replayErr != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.rejectOpenAICrossModeReasoning(c, replayErr, streamStarted)
+			return
+		}
 		if cacheObserver != nil {
 			model := service.ResolveOpenAIAccountUpstreamModelForRequest(account, attemptForwardModel, requireCompact)
 			if cacheSample == nil && model != lastDiagnosticModel {
@@ -1232,7 +1244,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					// 池模式：同账号重试
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
-						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
+							overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -1640,6 +1653,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	effectiveMappedModel := preferredMappedModel
@@ -1937,7 +1951,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					// 池模式：同账号重试
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
-						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
+							overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -3553,11 +3568,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
+	// Keep this latch outside both retry loops. A later turn can have its
+	// previous_response_id removed when the history is reconstructed.
+	skipInitialEdgeBridge := releasePreconnectSlots != nil || previousResponseID != ""
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
-		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) {
+		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) ||
+			!overloadWait.reserve(ctx, failoverErr, sameAccountRetryCount[account.ID]+1) {
 			return false
 		}
 		sameAccountRetryCount[account.ID]++
@@ -4199,6 +4219,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if cacheTurns != nil {
 				cacheTurns.startAttempt(account.ID)
 			}
+			hooks.SkipInitialEdgeBridge = skipInitialEdgeBridge
+			skipInitialEdgeBridge = true
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if cacheTurns != nil {
 				cacheTurns.lastErr = err
@@ -5205,6 +5227,14 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 			intendedStatus, message = credentialFailoverClientResponse(failoverErr)
 			errorType = "api_error"
 			closeStatus = coderws.StatusTryAgainLater
+		} else if failoverErr.IsOpenAIWSHandshakeRejection() {
+			intendedStatus = failoverErr.StatusCode
+			closeStatus = coderws.StatusTryAgainLater
+			message = "upstream websocket handshake rejected, please retry later"
+			if failoverErr.Reason == service.OpenAIWSEdgeForbiddenReason {
+				service.RecordOpenAIWSTerminalEdge()
+				message = "upstream edge rejected the websocket handshake, please retry later"
+			}
 		} else {
 			switch failoverErr.StatusCode {
 			case http.StatusTooManyRequests:

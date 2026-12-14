@@ -50,14 +50,18 @@ func (f *flushBeforeUpstreamRead) Read(p []byte) (int, error) {
 }
 
 // newUpstreamSSEScanner 构造读取上游 SSE 流的行扫描器，按配置放大单行上限。
-func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader) *bufio.Scanner {
+func (s *OpenAIGatewayService) newUpstreamSSEScanner(r io.Reader, headers ...http.Header) *bufio.Scanner {
 	scanner := bufio.NewScanner(r)
 	maxLineSize := defaultMaxLineSize
 	if s.cfg != nil && s.cfg.Gateway.MaxLineSize > 0 {
 		maxLineSize = s.cfg.Gateway.MaxLineSize
 	}
 	scanner.Buffer(make([]byte, 0, 64*1024), maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, nil))
+	var split bufio.SplitFunc
+	if len(headers) > 0 {
+		split = openAIResponsesJSONFailureSplit(headers[0], maxLineSize, bufio.ScanLines)
+	}
+	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, split))
 	return scanner
 }
 
@@ -161,6 +165,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		AccountID:          account.ID,
 		AccountName:        account.Name,
 		UpstreamStatusCode: resp.StatusCode,
+		Billing:            openAIHTTPOverloadEvidence(account, respBody).diagnostic(false),
 		UpstreamRequestID:  resp.Header.Get("x-request-id"),
 		Kind:               "failover",
 		Message:            upstreamMsg,

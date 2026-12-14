@@ -624,6 +624,7 @@ func sanitizeOpsUpstreamErrors(entry *OpsInsertErrorLogInput) error {
 	for i, ev := range events {
 		out := *ev
 		out.ReplayBoundary = cloneOpsReplayBoundary(ev.ReplayBoundary)
+		out.Billing = cloneOpsOverloadBilling(ev.Billing)
 		normalizeOpsUpstreamProxyAttribution(&out)
 		// Only boundOpsUpstreamErrors may stamp this; never trust caller input.
 		out.DroppedEarlierAttempts = 0

@@ -95,11 +95,13 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		chatBody = normalizedBody
 	}
 	if account.Platform == PlatformOpenAI {
-		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
+		policyBody, changed, policyErr := applyOpenAIMessagesEffortPolicy(ctx, account, upstreamModel, body, chatBody)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			} else if _, invalid := policyErr.(*openAIReasoningEffortValidationError); invalid {
+				writeOpenAIProtocolValidationError(c, policyErr, true)
 			}
 			return nil, policyErr
 		}
@@ -157,6 +159,13 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	// 4. Handle error responses
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorMessages); partial != nil {
+			partial.Model, partial.BillingModel = originalModel, billingModel
+			partial.Stream, partial.Duration = clientStream, time.Since(startTime)
+			partial.UpstreamEndpoint, partial.ReasoningEffort = grokChatRawEndpoint, reasoningEffort
+			partial.ServiceTier = resolvedOpenAIUpstreamServiceTier(c, serviceTier)
+			return partial, err
+		}
 		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
 			return nil, foErr
 		}

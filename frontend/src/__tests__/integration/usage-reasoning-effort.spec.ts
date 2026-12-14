@@ -259,7 +259,15 @@ describe('usage reasoning effort page display', () => {
     expect(wrapper.text()).not.toContain('XHigh')
   })
 
-  it('admin usage page shows requested and mapped effort after the column is enabled', async () => {
+  it.each([
+    ['max', 'xhigh', 'Max', 'XHigh'],
+    ['none', 'low', 'None', 'Low'],
+  ])('admin usage page shows requested %s and applied %s effort', async (requested, applied, from, to) => {
+    adminList.mockResolvedValue({
+      items: [{ ...adminMappedLog, reasoning_effort: requested, upstream_reasoning_effort: applied }],
+      total: 1,
+      pages: 1,
+    })
     const wrapper = mount(AdminUsageView, {
       global: {
         stubs: {
@@ -283,8 +291,8 @@ describe('usage reasoning effort page display', () => {
     await flushPromises()
 
     const cell = reasoningCellText(wrapper)
-    expect(cell).toContain('Max')
-    expect(cell).toContain('XHigh')
+    expect(cell).toContain(from)
+    expect(cell).toContain(to)
     expect(cell).toContain('↳')
   })
 

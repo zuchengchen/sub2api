@@ -10,7 +10,6 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -681,6 +680,20 @@ func SanitizeOpenAICrossModeFailoverReasoning(body []byte) (sanitized []byte, ch
 	if err := decodeOpenAIJSONUseNumber(body, &decoded); err != nil {
 		return body, false, fmt.Errorf("decode cross-mode failover body: %w", err)
 	}
+	// Never move account-bound ciphertext or silently lose its visible
+	// content. A summary alone remains part of the legacy private envelope.
+	switch input := decoded["input"].(type) {
+	case []any:
+		for i, item := range input {
+			if hasOpenAIEncryptedReasoningContent(item) {
+				return nil, false, crossModeReasoningContentError(fmt.Sprintf("input[%d].content", i))
+			}
+		}
+	case map[string]any:
+		if hasOpenAIEncryptedReasoningContent(input) {
+			return nil, false, crossModeReasoningContentError("input.content")
+		}
+	}
 	if !dropOpenAIEncryptedReasoningInputItems(decoded) {
 		return body, false, nil
 	}
@@ -689,6 +702,27 @@ func SanitizeOpenAICrossModeFailoverReasoning(body []byte) (sanitized []byte, ch
 		return body, false, fmt.Errorf("serialize cross-mode failover body: %w", marshalErr)
 	}
 	return restoreOpenAIUpstreamJSONTopLevelOrder(body, out), true, nil
+}
+
+func hasOpenAIEncryptedReasoningContent(item any) bool {
+	if !isOpenAIEncryptedReasoningInputItem(item) {
+		return false
+	}
+	switch value := item.(map[string]any)["content"].(type) {
+	case nil:
+		return false
+	case []any:
+		return len(value) != 0
+	default:
+		// Unknown extensions cannot be discarded as empty history.
+		return true
+	}
+}
+
+func crossModeReasoningContentError(param string) error {
+	return &apicompat.RequestContractError{
+		Param: param, Message: param + " cannot be replayed across protocols without losing reasoning content. Retry on the original route.",
+	}
 }
 
 // dropOpenAIEncryptedReasoningInputItems removes reasoning input items that carry
@@ -883,85 +917,57 @@ func gjsonArrayHasElements(value gjson.Result) bool {
 	return nonEmpty
 }
 
-// normalizeOpenAIResponsesReasoningContentReplay removes non-portable
-// reasoning.content arrays before history is sent to a real OpenAI Responses
-// endpoint. Compatible providers may return visible reasoning blocks there,
-// while OpenAI accepts only an empty array when the item is replayed.
-//
-// Keep the reasoning item and its portable fields (summary, encrypted_content,
-// ids, and opaque extensions). Callers scope this normalization to OpenAI
-// destinations; compatible providers may still consume their own content.
-// The Codex backend supports native reasoning_text content. Proactive public
-// Responses compatibility must not remove it from the native OAuth route.
-func normalizeOpenAIResponsesReasoningContentReplayForAccount(body []byte, account *Account) ([]byte, bool, error) {
-	if isCodexOAuthAccount(account) {
-		return body, false, nil
+// Codex supports native reasoning_text parts, while public Responses accepts
+// only an empty reasoning.content array. Neither a summary nor an encrypted
+// blob proves the visible text is redundant. Never strip it or retry without it.
+// Compatible providers and unknown native extensions retain their own contract.
+func validateOpenAIReasoningReplay(body []byte, account *Account) error {
+	native := account.IsOpenAIOAuthLike()
+	if !native && !isOfficialOpenAICodexAccount(account) {
+		return nil
 	}
-	return normalizeOpenAIResponsesReasoningContentReplay(body)
-}
-
-func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, error) {
+	if !bytes.Contains(body, []byte("reasoning")) && !JSONMayEscapePlainASCII(body) {
+		return nil
+	}
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
-		return body, false, nil
+		return nil
 	}
-	return normalizeOpenAIResponsesReasoningContentReplayWithInput(body, input)
-}
-
-func normalizeOpenAIResponsesReasoningContentReplayWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
-	if !input.IsArray() {
-		return body, false, nil
-	}
-	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
-	if !bytes.Contains(inputBytes, []byte("reasoning")) && !JSONMayEscapePlainASCII(inputBytes) {
-		return body, false, nil
-	}
-
-	needsNormalization := false
+	var validationErr error
+	index := 0
 	input.ForEach(func(_, item gjson.Result) bool {
-		if strings.TrimSpace(item.Get("type").String()) != "reasoning" {
+		i := index
+		index++
+		if item.Get("type").Str != "reasoning" {
 			return true
 		}
 		content := item.Get("content")
-		if content.IsArray() && gjsonArrayHasElements(content) {
-			needsNormalization = true
+		if !content.IsArray() {
+			return true
+		}
+		content.ForEach(func(_, part gjson.Result) bool {
+			if native && part.IsObject() {
+				switch part.Get("type").Str {
+				case "reasoning_text":
+					if part.Get("text").Type == gjson.String {
+						return true
+					}
+				case "", "input_text", "output_text", "text", "input_image", "input_file", "refusal":
+				default:
+					return true
+				}
+			}
+			param := fmt.Sprintf("input[%d].content", i)
+			message := "public Responses does not support nonempty reasoning content arrays"
+			if native {
+				message = "Codex reasoning content requires reasoning_text parts with string text"
+			}
+			validationErr = &apicompat.RequestContractError{Param: param, Message: param + " is incompatible. " + message + ". Use compatible conversation history to preserve all input."}
 			return false
-		}
-		return true
+		})
+		return validationErr == nil
 	})
-	if !needsNormalization {
-		return body, false, nil
-	}
-
-	var reqBody map[string]any
-	if err := decodeOpenAIJSONUseNumber(body, &reqBody); err != nil {
-		return body, false, fmt.Errorf("normalize OpenAI reasoning content replay: %w", err)
-	}
-	items, ok := reqBody["input"].([]any)
-	if !ok {
-		return body, false, nil
-	}
-	changed := false
-	for _, rawItem := range items {
-		item, ok := rawItem.(map[string]any)
-		if !ok || strings.TrimSpace(firstNonEmptyString(item["type"])) != "reasoning" {
-			continue
-		}
-		content, ok := item["content"].([]any)
-		if !ok || len(content) == 0 {
-			continue
-		}
-		delete(item, "content")
-		changed = true
-	}
-	if !changed {
-		return body, false, nil
-	}
-	normalized, err := marshalOpenAIUpstreamJSON(reqBody)
-	if err != nil {
-		return body, false, fmt.Errorf("serialize normalized OpenAI reasoning content replay: %w", err)
-	}
-	return restoreOpenAIUpstreamJSONTopLevelOrder(body, normalized), true, nil
+	return validationErr
 }
 
 func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse bool) ([]byte, bool, error) {
@@ -995,7 +1001,10 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplay(body []byte, knownStoreFalse
 		typ := strings.TrimSpace(item.Get("type").String())
 		id := strings.TrimSpace(item.Get("id").String())
 		encrypted := item.Get("encrypted_content")
-		if (typ == "reasoning" && (encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "")) ||
+		// A compatible provider may replay visible parts without ciphertext.
+		// Only remove server-side history. Public Responses rejects visible
+		// arrays during preflight, before this store=false cleanup.
+		if (typ == "reasoning" && (encrypted.Type != gjson.String || strings.TrimSpace(encrypted.Str) == "") && !gjsonArrayHasElements(item.Get("content"))) ||
 			(typ == "item_reference" && strings.HasPrefix(id, "rs_")) {
 			changed = true
 			return true
@@ -1073,7 +1082,8 @@ func normalizeOpenAIAPIKeyStoreFalseReasoningReplayDecoded(body []byte, knownSto
 		switch typ {
 		case "reasoning":
 			encryptedContent, hasEncryptedContent := item["encrypted_content"].(string)
-			if !hasEncryptedContent || strings.TrimSpace(encryptedContent) == "" {
+			content, _ := item["content"].([]any)
+			if (!hasEncryptedContent || strings.TrimSpace(encryptedContent) == "") && len(content) == 0 {
 				changed = true
 				continue
 			}
@@ -1231,6 +1241,9 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 		return "", false
 	}
 
+	if effort := latestResponsesInputEffortFromMap(reqBody); effort != "" {
+		return normalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+	}
 	// Primary: reasoning.effort
 	if reasoning, ok := reqBody["reasoning"].(map[string]any); ok {
 		if effort, ok := reasoning["effort"].(string); ok {
@@ -2072,12 +2085,6 @@ func normalizeOpenAIResponsesCompatibilityBodyWithOptions(body []byte, account *
 			changed = true
 		}
 	}
-	if next, normalizedReasoningContent, err := normalizeOpenAIResponsesReasoningContentReplayForAccount(normalized, account); err != nil {
-		return body, false, err
-	} else if normalizedReasoningContent {
-		normalized = next
-		changed = true
-	}
 	if account.IsOpenAIApiKey() {
 		if next, normalizedParallel, err := normalizeOpenAIParallelToolCallsWithoutTools(normalized, responsesLite); err != nil {
 			return body, false, err
@@ -2326,7 +2333,7 @@ func isOpenAICodexModel(model string) bool {
 }
 
 func extractOpenAIReasoningEffortFromView(view openAIRequestView, modelCandidates ...string) *string {
-	reasoningEffort := view.ReasoningEffort
+	reasoningEffort := firstNonEmpty(latestResponsesInputEffort(view.body), view.ReasoningEffort)
 	if reasoningEffort == "" {
 		reasoningEffort = view.ReasoningEffortTop
 	}
@@ -2350,7 +2357,10 @@ func extractOpenAIReasoningEffortFromView(view openAIRequestView, modelCandidate
 // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	reasoningEffort := strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	reasoningEffort := latestResponsesInputEffort(body)
+	if reasoningEffort == "" {
+		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning.effort").String())
+	}
 	if reasoningEffort == "" {
 		reasoningEffort = strings.TrimSpace(gjson.GetBytes(body, "reasoning_effort").String())
 	}
@@ -3448,16 +3458,8 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 			raw = strings.TrimSpace(effort)
 		}
 	}
-	items, _ := reqBody["input"].([]any)
-	for i := len(items) - 1; i >= 0; i-- {
-		item, _ := items[i].(map[string]any)
-		if item["type"] == responsesConfigurationUpdate {
-			reasoning, _ := item["reasoning"].(map[string]any)
-			if effort, _ := reasoning["effort"].(string); strings.TrimSpace(effort) != "" {
-				raw = effort
-				break
-			}
-		}
+	if effort := latestResponsesInputEffortFromMap(reqBody); effort != "" {
+		raw = effort
 	}
 	if raw != "" {
 		return optionalTrimmedStringPtr(normalizeReasoningEffortMappingSource(raw))
@@ -3465,6 +3467,19 @@ func CanonicalRequestedReasoningEffortFromReqBody(reqBody map[string]any, modelC
 	return CanonicalRequestedReasoningEffort(nil, modelCandidates...)
 }
 
+func latestResponsesInputEffortFromMap(reqBody map[string]any) string {
+	items, _ := reqBody["input"].([]any)
+	for i := len(items) - 1; i >= 0; i-- {
+		item, _ := items[i].(map[string]any)
+		if item["type"] == responsesConfigurationUpdate {
+			reasoning, _ := item["reasoning"].(map[string]any)
+			if effort, _ := reasoning["effort"].(string); strings.TrimSpace(effort) != "" {
+				return strings.TrimSpace(effort)
+			}
+		}
+	}
+	return ""
+}
 func normalizeOpenAIReasoningEffortForModel(raw, model string) string {
 	effort := normalizeReasoningEffortMappingSource(raw)
 	if effort == "max" && usesLegacyOpenAIMaxEffort(model) {
@@ -3499,6 +3514,11 @@ func usesLegacyOpenAIMaxEffort(model string) bool {
 // synthesized from thinking.disabled. Never hide unsupported raw fields or
 // model suffixes, and keep GPT-6.1 Sol's strict check before conversion.
 func validateOpenAIMessagesEffortBeforePolicy(account *Account, body []byte, model string) error {
+	// Only the Messages output_config field survives conversion. Defer that
+	// explicit none until after group policy, while checking every raw alias.
+	if account.IsOpenAI() && explicitMessagesNone(body) {
+		return validateGPT61RawEffortFields(body, model, true)
+	}
 	if account.IsOpenAI() && (openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != "") {
 		return validateGPT61RawEffort(body, model)
 	}
@@ -3527,10 +3547,17 @@ func validateOpenAICompatEffort(model, effort string) error {
 }
 
 func validateGPT61RawEffort(body []byte, model string) error {
+	return validateGPT61RawEffortFields(body, model, false)
+}
+
+func validateGPT61RawEffortFields(body []byte, model string, deferMessagesNone bool) error {
 	if !openai.IsGPT61SolModelSpelling(model) && !openai.IsGPT61TerraModelSpelling(model) && openai.GPT62ModelID(model) == "" && openai.GPT63ModelID(model) == "" {
 		return nil
 	}
 	for _, path := range []string{"reasoning.effort", "reasoning_effort", "output_config.effort"} {
+		if deferMessagesNone && path == "output_config.effort" {
+			continue
+		}
 		if err := validateOpenAICompatEffort(model, gjson.GetBytes(body, path).String()); err != nil {
 			return err
 		}

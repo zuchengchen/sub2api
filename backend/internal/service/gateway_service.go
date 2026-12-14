@@ -899,7 +899,8 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // failures from being misattributed to the selected account. Legacy and
 // account-scoped inference failures retain their scheduling behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility || IsOpenAIModelUnavailableFailover(e) {
+	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility || IsOpenAIModelUnavailableFailover(e) ||
+		e.IsOpenAIWSHandshakeRejection() || e.IsOpenAICapacityShed() {
 		return false
 	}
 	return !e.IsCredentialFailure() || e.Scope == GatewayFailureScopeAccount
