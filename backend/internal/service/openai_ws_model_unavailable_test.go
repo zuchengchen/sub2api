@@ -140,7 +140,7 @@ func TestOpenAIWSModelUnavailableHTTPBridge(t *testing.T) {
 			// The bridge receives the already routed payload and the original ID separately.
 			payload := []byte(`{"type":"response.create","model":"gpt-6.3-astra","instructions":"test","input":"hi"}`)
 			var frames []string
-			_, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-6-astra", "", "", "", "", 1, func(b []byte) error {
+			_, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-6-astra", "", "", "", "", 1, nil, func(b []byte) error {
 				frames = append(frames, string(b))
 				return nil
 			})

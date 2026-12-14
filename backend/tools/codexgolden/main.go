@@ -111,7 +111,7 @@ func main() {
 		"codex_version": version,
 		"recorded_at":   time.Now().UTC().Format(time.RFC3339),
 		"recorder":      "backend/tools/codexgolden",
-		"tls_mode":      recorderTLSMode(), "model": "gpt-6-astra", "reasoning_effort": "xhigh",
+		"tls_mode":      recorderTLSMode(), "model": fixtureModel, "reasoning_effort": "xhigh",
 	}
 	if err := addCaptureContract(meta); err != nil {
 		fatal(err)
@@ -249,7 +249,7 @@ func newSandbox(baseURL string) (*sandbox, error) {
 			return nil, err
 		}
 	}
-	config := fmt.Sprintf(`model = "gpt-6-astra"
+	config := fmt.Sprintf(`model = "`+fixtureModel+`"
 model_reasoning_effort = "xhigh"
 openai_base_url = "%[1]s/backend-api/codex"
 chatgpt_base_url = "%[1]s/backend-api/"
@@ -294,7 +294,7 @@ func fakeJWT(claims map[string]any) string {
 }
 
 // runCodex runs `codex exec` in the sandbox until it exits or ctx is done.
-func runCodex(ctx context.Context, codexBin, tracer string, sb *sandbox, prompt string) (traceFile string, err error) {
+func runCodex(ctx context.Context, codexBin, tracer string, sb *sandbox, prompt string, claim *wsRefreshClaim) (traceFile string, err error) {
 	args := []string{"exec", "--skip-git-repo-check", "-C", sb.cwd, prompt}
 	name := codexBin
 	if tracer != "" {
@@ -306,9 +306,16 @@ func runCodex(ctx context.Context, codexBin, tracer string, sb *sandbox, prompt 
 	cmd.Dir = sb.cwd
 	cmd.Stdin = nil
 	cmd.Stdout = io.Discard
-	if logf, ferr := os.Create(filepath.Join(sb.root, "codex.stderr")); ferr == nil {
-		cmd.Stderr = logf
-		defer func() { _ = logf.Close() }()
+	logf, ferr := os.Create(filepath.Join(sb.root, "codex.stderr"))
+	if ferr != nil {
+		return traceFile, ferr
+	}
+	defer func() { _ = logf.Close() }()
+	cmd.Stderr = logf
+	filter := "RUST_LOG=codex_models_manager=info"
+	if claim != nil {
+		filter += "," + wsClaimLogFilter
+		cmd.Stderr = io.MultiWriter(logf, claim)
 	}
 	cmd.Env = append([]string{
 		"HOME=" + sb.home,
@@ -317,7 +324,7 @@ func runCodex(ctx context.Context, codexBin, tracer string, sb *sandbox, prompt 
 		"TERM=xterm-256color",
 		"SHELL=/bin/bash",
 		"LANG=C.UTF-8",
-		"RUST_LOG=codex_models_manager=info",
+		filter,
 		// No desktop keyring / Secret Service access.
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/codexgolden-dbus",
 	}, sb.extraEnv...)
@@ -328,6 +335,9 @@ func runCodex(ctx context.Context, codexBin, tracer string, sb *sandbox, prompt 
 	err = cmd.Run()
 	if ctx.Err() != nil {
 		err = nil // stopped on purpose
+	}
+	if claim != nil {
+		err = errors.Join(err, claim.save(sb.root))
 	}
 	return traceFile, err
 }
@@ -518,7 +528,7 @@ func recordScenario(codexBin, tracer string, sc scenario, timeout time.Duration)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	traceFile, runErr := runCodex(ctx, codexBin, tracer, sb, "Reply with ok.")
+	traceFile, runErr := runCodex(ctx, codexBin, tracer, sb, "Reply with ok.", up.refreshClaim)
 	if err := persistTrace(traceFile, sc.Name); err != nil {
 		return nil, nil, nil, err
 	}
@@ -547,6 +557,9 @@ func recordScenario(codexBin, tracer string, sc scenario, timeout time.Duration)
 	if runErr != nil || ctx.Err() != nil {
 		stderr, _ := os.ReadFile(filepath.Join(sb.root, "codex.stderr"))
 		return nil, nil, nil, fmt.Errorf("incomplete run (exec=%v context=%v): %s", runErr, ctx.Err(), tail(stderr, 2000))
+	}
+	if err := validateLiveFixtureModel(recs); err != nil {
+		return nil, nil, nil, err
 	}
 	if err := validateScenario(sc, recs); err != nil {
 		return nil, nil, nil, err
@@ -614,7 +627,15 @@ func validateScenario(sc scenario, recs []record) error {
 			return err
 		}
 	}
-	if turns == 0 || (!sc.RejectWebSocket && prewarm != 1) || (sc.ToolLoop && !tool) || (sc.UnauthorizedUntilRefresh && refresh != 1) || (sc.Compaction && (!trigger || !compact)) {
+	// A regular turn may claim the newly authenticated socket before
+	// speculative empty prewarm. Require the complete recovery either way.
+	wsRefresh := sc.NativeState && sc.Name == "ws_unauthorized_refresh" && sc.UnauthorizedUntilRefresh && !sc.RejectWebSocket
+	if wsRefresh {
+		if err := validateWSUnauthorizedRefresh(recs); err != nil {
+			return err
+		}
+	}
+	if turns == 0 || (!sc.RejectWebSocket && !wsRefresh && prewarm != 1) || (sc.ToolLoop && !tool) || (sc.UnauthorizedUntilRefresh && refresh != 1) || (sc.Compaction && (!trigger || !compact)) {
 		return fmt.Errorf("incomplete scenario: turns=%d prewarm=%d refresh=%d tool=%v compaction_trigger=%v compaction_result=%v", turns, prewarm, refresh, tool, trigger, compact)
 	}
 	return nil
@@ -687,7 +708,7 @@ func recordTLS(codexBin, tracer string, timeout time.Duration) ([]map[string]any
 	defer sb.cleanup()
 	// Bootstrap (accounts/check, models, plugins) goes to the plaintext fake;
 	// the Responses provider is routed to the TLS capture listener.
-	config := fmt.Sprintf(`model = "gpt-6-astra"
+	config := fmt.Sprintf(`model = "`+fixtureModel+`"
 model_reasoning_effort = "xhigh"
 openai_base_url = "%s/backend-api/codex"
 chatgpt_base_url = "http://127.0.0.1:%d/backend-api/"
@@ -697,7 +718,7 @@ cli_auth_credentials_store = "file"
 	if err := os.WriteFile(filepath.Join(sb.codexHome, "config.toml"), []byte(config), 0o600); err != nil {
 		return nil, nil, err
 	}
-	traceFile, runErr := runCodex(ctx, codexBin, tracer, sb, "Reply with ok.")
+	traceFile, runErr := runCodex(ctx, codexBin, tracer, sb, "Reply with ok.", nil)
 	if err := persistTrace(traceFile, "tls"); err != nil {
 		return nil, nil, err
 	}

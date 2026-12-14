@@ -243,7 +243,7 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 
 // Concurrent bootstrap endpoints may race. Preserve order within each endpoint
 // and every Responses frame, while comparing independent endpoint groups apart.
-func normalizedRecordGroups(records map[recordKey]record) map[string][]any {
+func normalizedRecordGroups(file string, records map[recordKey]record) map[string][]any {
 	groups := make(map[string][]record)
 	for _, rec := range records {
 		key := rec.Kind + " " + rec.Method + " " + rec.Target
@@ -300,6 +300,17 @@ func normalizedRecordGroups(records map[recordKey]record) map[string][]any {
 			}
 			value["connection"] = connections[rec.Conn]
 			value["connection_request_index"] = rec.ConnReq
+			// Keep each deterministic fixture response on its exact request.
+			// The refresh validator already checked the receipt's request and
+			// connection IDs locally. Only the observed clocks and absolute IDs
+			// may differ across captures. Never normalize the response events.
+			if file == wsRefreshRecording && key == "responses_lifecycle" && rec.NativeResponse != nil {
+				e := rec.NativeResponse
+				value["response_status"] = e.Status
+				value["response_complete"] = e.Complete
+				value["response_write_error"] = e.WriteError
+				value["response_events"] = e.Events
+			}
 			if rec.H2 != nil {
 				value["h2_stream_id"] = rec.H2.StreamID
 				value["h2_settings"] = rec.H2.Settings

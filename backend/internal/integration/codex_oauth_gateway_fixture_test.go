@@ -51,6 +51,7 @@ type codexIntegrationUpstream struct {
 	errors         []string
 	connections    map[net.Conn]struct{}
 	quotaFirst     int64
+	quotaWarmLabel string
 	failoverFirst  int64
 	soft429Seen    bool
 	cancelDone     chan struct{}
@@ -244,12 +245,21 @@ func (u *codexIntegrationUpstream) capture(r *http.Request, body []byte, ws bool
 			}
 		}
 	}
-	if marker == "" {
-		// A successful generate=false request may seed a delta-only business turn.
-		marker = strings.TrimPrefix(gjson.GetBytes(body, "previous_response_id").String(), "resp_warm_")
-	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	// Gateway startup prewarm carries no user input. Only the serialized
+	// quota-failover test arms this marker, and only for its first turn.
+	// Every sampling frame must carry the real user label.
+	if ws && gjson.GetBytes(body, "generate").Type == gjson.False {
+		input := gjson.GetBytes(body, "input")
+		if u.quotaWarmLabel == "" || !input.IsArray() || len(input.Array()) != 0 ||
+			gjson.GetBytes(body, "type").String() != "response.create" ||
+			gjson.GetBytes(body, "model").String() != "gpt-5.2" || gjson.GetBytes(body, "previous_response_id").Exists() {
+			u.errors = append(u.errors, "unexpected or malformed quota prewarm")
+			return codexIntegrationRequest{}, false
+		}
+		marker = u.quotaWarmLabel
+	}
 	id, ok := u.accounts[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 	if !ok || marker == "" {
 		u.errors = append(u.errors, "upstream request missing synthetic account or input marker")

@@ -222,7 +222,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		sessionHash = openAIWSLocalStateScope(c, getAPIKeyIDFromContext(c))
 	}
 	if !account.IsOpenAIOAuthLike() && turnState == "" && stateStore != nil && sessionHash != "" {
-		if savedTurnState, ok := stateStore.GetSessionTurnState(groupID, sessionHash); ok {
+		if savedTurnState, ok := stateStore.GetSessionTurnStateForAccount(groupID, sessionHash, account); ok {
 			turnState = savedTurnState
 		}
 	}
@@ -425,9 +425,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	defer acquireCancel()
 
 	acquireRequest := openAIWSAcquireRequest{
-		Account: account,
-		WSURL:   wsURL,
-		Headers: wsHeaders,
+		sessionGeneration: openAIWSSessionGeneration(ctx),
+		Account:           account,
+		WSURL:             wsURL,
+		Headers:           wsHeaders,
 		HeadersFactory: func(factoryCtx context.Context, headers http.Header) (http.Header, *Account, error) {
 			return s.refreshOpenAIWSAuthHeaders(factoryCtx, account, headers)
 		},
@@ -599,10 +600,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	)
 	if handshakeTurnState != "" {
 		if stateStore != nil && sessionHash != "" {
-			stateStore.BindSessionTurnState(groupID, sessionHash, handshakeTurnState, s.openAIWSSessionStickyTTL())
+			stateStore.BindSessionTurnStateForAccount(groupID, sessionHash, account, handshakeTurnState, s.openAIWSSessionStickyTTL())
 		}
-		if c != nil {
-			c.Header(http.CanonicalHeaderKey(openAIWSTurnStateHeader), handshakeTurnState)
+		if c != nil && c.Writer != nil && !c.Writer.Written() {
+			writer := c.Writer
+			writer.Header().Set(openAIWSTurnStateHeader, handshakeTurnState)
+			defer func() {
+				// A pre-output retry may re-use this Gin writer for another account.
+				if !writer.Written() {
+					writer.Header().Del(openAIWSTurnStateHeader)
+				}
+			}()
 		}
 	}
 
@@ -610,7 +618,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if preflightSize {
 		frame, frameErr := s.marshalOpenAIWSOutgoingFrame(bodyRaw, payload, account)
 		if frameErr == nil {
-			frameErr = s.checkOpenAIWSOutgoingFrameSize(frame)
+			frameErr = s.checkOpenAIWSOutgoingFrameSize(account, frame)
 		}
 		if frameErr != nil {
 			cleanExit = true // No request was written; keep the healthy leased socket.
@@ -709,8 +717,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return nil, err
 	}
 	// 官方行为（from_untraced_warmup）：预热响应成为最新的 last_response，
-	// 真实请求以它为 previous_response_id 锚点。预热 input 与真实请求 input
-	// 一致时，增量尾为空——即抓包里第二帧只有 previous_response_id 的形态。
+	// 空预热后真实请求以它为 previous_response_id 锚点，保留完整的 input。
 	if deltaRecorder != nil && prewarmResult != nil && prewarmResult.ResponseID != "" && prewarmResult.OutputValid {
 		baseline := openAIWSDeltaItemsHash(prewarmResult.SentItems)
 		baseline = append(baseline, prewarmResult.OutputHashes...)
@@ -767,7 +774,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				return nil, err
 			}
 		}
-		if err := s.checkOpenAIWSOutgoingFrameSize(frameBytes); err != nil {
+		if err := s.checkOpenAIWSOutgoingFrameSize(account, frameBytes); err != nil {
 			cleanExit = true
 			return nil, err
 		}
@@ -966,12 +973,16 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		if clientDisconnected {
 			return
 		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(message); ok {
+			message = stripped
+		}
 		frame := make([]byte, 0, len(message)+8)
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
 		_, wErr := c.Writer.Write(frame)
 		if wErr == nil {
+			s.noteOpenAICodexTurnStateEvent(c, account, message)
 			wroteDownstream = true
 			pendingFlushEvents++
 			flushStreamWriter(forceFlush)
@@ -1617,7 +1628,7 @@ readLoop:
 				return nil, failoverErr
 			}
 			if !replayUnsafe() && canFallback {
-				return nil, wrapOpenAIWSFallback(fallbackReason, errors.New(errMsg))
+				return nil, wrapOpenAIWSEventFallback(fallbackReason, errors.New(errMsg), message)
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 			capacityShed := isOpenAIUpstreamCapacityShedEvent(message)
@@ -1790,6 +1801,13 @@ readLoop:
 			responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
 
+		// A sparse response.failed may omit response.status. Retain the
+		// terminal event's meaning after extracting the bare response.
+		if upstreamTerminalEvent == "response.failed" {
+			finalResponse, _ = stripOpenAISafetyReviewDetailsForClientEvent(finalResponse, upstreamTerminalEvent)
+		} else {
+			finalResponse = stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse)
+		}
 		c.Data(http.StatusOK, "application/json", prepareOpenAIImageOutput(c, finalResponse))
 	} else {
 		flushStreamWriter(true)

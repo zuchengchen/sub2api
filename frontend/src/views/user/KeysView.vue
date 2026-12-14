@@ -213,23 +213,25 @@
               <div class="flex items-center gap-1.5">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('keys.today') }}:</span>
                 <span
-                  v-if="usageLoading && !usageStats[row.id]"
+                  v-if="usageLoading"
                   data-test="usage-pending"
                   class="inline-block h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600"
                 />
-                <span v-else class="font-medium text-gray-900 dark:text-white">
-                  ${{ (usageStats[row.id]?.today_actual_cost ?? 0).toFixed(4) }}
+                <span v-else-if="usageStats[row.id]" class="font-medium text-gray-900 dark:text-white">
+                  ${{ usageStats[row.id].today_actual_cost.toFixed(4) }}
                 </span>
+                <span v-else :title="t('usage.statsUnavailable')">—</span>
               </div>
               <div class="mt-0.5 flex items-center gap-1.5">
                 <span class="text-gray-500 dark:text-gray-400">{{ t('keys.total') }}:</span>
                 <span
-                  v-if="usageLoading && !usageStats[row.id]"
+                  v-if="usageLoading"
                   class="inline-block h-3 w-14 animate-pulse rounded bg-gray-200 dark:bg-dark-600"
                 />
-                <span v-else class="font-medium text-gray-900 dark:text-white">
-                  ${{ (usageStats[row.id]?.total_actual_cost ?? 0).toFixed(4) }}
+                <span v-else-if="usageStats[row.id]" class="font-medium text-gray-900 dark:text-white">
+                  ${{ usageStats[row.id].total_actual_cost.toFixed(4) }}
                 </span>
+                <span v-else :title="t('usage.statsUnavailable')">—</span>
               </div>
               <!-- Quota progress (if quota is set) -->
               <div v-if="row.quota > 0" class="mt-1.5">
@@ -1104,6 +1106,16 @@
           <option v-for="slug in ccSwitchCatalog?.models" :key="slug" :value="slug">{{ slug }}</option>
         </select>
       </label>
+      <label v-if="ccSwitchCatalog?.key.group?.platform === 'openai'" class="mt-3 block text-sm">
+        {{ t('keys.ccsClientSelect.transportTitle') }}
+        <select v-model="ccSwitchTransport" data-test="cc-switch-transport" class="input mt-2">
+          <option value="codex-websocket">{{ t('keys.ccsClientSelect.codexWebSocket') }}</option>
+          <option value="codex-http">{{ t('keys.ccsClientSelect.codexHttp') }}</option>
+        </select>
+        <span class="mt-1 block text-xs text-gray-500">
+          {{ t(ccSwitchTransport === 'codex-websocket' ? 'keys.ccsClientSelect.codexWebSocketDesc' : 'keys.ccsClientSelect.codexHttpDesc') }}
+        </span>
+      </label>
       <template #footer>
         <button class="btn btn-primary" type="button" :disabled="!ccSwitchCatalogChoice" @click="importCcSwitchCatalogChoice">
           {{ t('keys.importToCcSwitch') }}
@@ -1404,6 +1416,7 @@ const showUseKeyModal = ref(false)
 const ccSwitchCatalog = ref<{ key: ApiKey; baseUrl: string; models: string[] } | null>(null)
 const ccSwitchCatalogLoading = ref(false)
 const ccSwitchCatalogChoice = ref('')
+const ccSwitchTransport = ref<CcSwitchClientType>('codex-websocket')
 let ccSwitchCatalogController: AbortController | undefined
 const showColumnDropdown = ref(false)
 const selectedKey = ref<ApiKey | null>(null)
@@ -1601,6 +1614,7 @@ const loadApiKeys = async () => {
   abortController = controller
   const { signal } = controller
   loading.value = true
+  usageStats.value = {}
   usageLoading.value = false
   try {
     // Build filters
@@ -2048,10 +2062,11 @@ const importToCcswitch = async (row: ApiKey) => {
     const manifest = await fetchCodexModelsManifest(baseUrl, row.key, controller.signal)
     if (controller.signal.aborted) return
     const slugs = [...new Set(parseCodexCatalogModels(manifest.content).map(model => model.slug))]
-    if (slugs.includes(DEFAULT_CODEX_EXPORT_MODEL)) {
+    if (row.group?.platform !== 'openai' && slugs.includes(DEFAULT_CODEX_EXPORT_MODEL)) {
       executeCcsImport(row, 'claude', baseUrl, DEFAULT_CODEX_EXPORT_MODEL)
     } else if (slugs.length) {
-      ccSwitchCatalogChoice.value = ''
+      ccSwitchCatalogChoice.value = slugs.includes(DEFAULT_CODEX_EXPORT_MODEL) ? DEFAULT_CODEX_EXPORT_MODEL : ''
+      ccSwitchTransport.value = 'codex-websocket'
       ccSwitchCatalog.value = { key: row, baseUrl, models: slugs }
     } else {
       appStore.showError(t('keys.useKeyModal.codexModelCatalog.errorDescription'))
@@ -2067,7 +2082,8 @@ const importToCcswitch = async (row: ApiKey) => {
 const importCcSwitchCatalogChoice = () => {
   const catalog = ccSwitchCatalog.value
   if (!catalog || !catalog.models.includes(ccSwitchCatalogChoice.value)) return
-  executeCcsImport(catalog.key, 'claude', catalog.baseUrl, ccSwitchCatalogChoice.value)
+  const clientType = catalog.key.group?.platform === 'openai' ? ccSwitchTransport.value : 'claude'
+  executeCcsImport(catalog.key, clientType, catalog.baseUrl, ccSwitchCatalogChoice.value)
   ccSwitchCatalog.value = null
 }
 

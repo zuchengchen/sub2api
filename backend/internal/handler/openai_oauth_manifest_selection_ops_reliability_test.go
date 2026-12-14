@@ -15,12 +15,15 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/userfacing"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 const oauthManifestSelectionRepositorySentinel = "synthetic-private-manifest-selection-repository"
@@ -41,7 +44,14 @@ type oauthManifestSelectionRepo struct {
 
 // Configuration/catalog reads succeed without explicit mappings; only the
 // subsequent scheduler query fails. This exercises the final selection branch.
-func (r *oauthManifestSelectionRepo) ListSchedulableByGroupID(context.Context, int64) ([]service.Account, error) {
+func (r *oauthManifestSelectionRepo) ListSchedulableByGroupID(ctx context.Context, _ int64) ([]service.Account, error) {
+	r.state.mu.Lock()
+	cancelFallback := r.state.mode == "cancel_during_fallback" && r.state.upstreamCalls > 0
+	r.state.mu.Unlock()
+	if cancelFallback {
+		r.state.cancel()
+		return nil, ctx.Err()
+	}
 	return nil, nil
 }
 
@@ -74,7 +84,7 @@ func (r *oauthManifestSelectionRepo) ListSchedulableByGroupIDAndPlatform(ctx con
 	case "cancel_during_selection":
 		cancel()
 		return nil, fmt.Errorf("synthetic repository: %w", ctx.Err())
-	case "upstream_then_empty":
+	case "upstream_then_empty", "cancel_during_fallback":
 		if calls == 0 {
 			return append([]service.Account(nil), r.accounts...), nil
 		}
@@ -264,6 +274,10 @@ func TestOAuthReliabilityManifestSelectionPreservesPriorFailureOps(t *testing.T)
 					if tc.mode == "pinned_empty" {
 						group.CodexModelsManifestConfig.AccountIDs = []int64{2}
 					}
+				} else {
+					// Only a group with no publishable local catalog should
+					// still return the original upstream error after #5252.
+					group = codexModelsGroupWithoutLocalFallback(group.ID)
 				}
 				recorder, written := oauthManifestSelectionRequest(t, h, group, path, context.Background())
 				require.True(t, written)
@@ -295,6 +309,48 @@ func TestOAuthReliabilityManifestSelectionPreservesPriorFailureOps(t *testing.T)
 				// The worker decrements its gauge; this fixture reads the channel directly.
 				require.Empty(t, opsErrorLogQueue)
 				require.Equal(t, int64(1), OpsErrorLogEnqueuedTotal())
+			})
+		}
+	}
+}
+
+func TestOAuthReliabilityManifestSelectionLocalFallbackOps(t *testing.T) {
+	for _, path := range []string{"/v1/models", "/models", "/backend-api/codex/models"} {
+		for _, mode := range []string{"upstream_then_empty", "cancel_during_fallback"} {
+			t.Run(path+"/"+mode, func(t *testing.T) {
+				setupOpsErrorLogTestQueue(t, 2)
+				core, logs := observer.New(zap.WarnLevel)
+				ctx, cancel := context.WithCancel(logger.IntoContext(context.Background(), zap.New(core)))
+				defer cancel()
+				h, state := oauthManifestSelectionFixture(t, mode, cancel)
+				group := &service.Group{ID: 918, Platform: service.PlatformOpenAI}
+				recorder, written := oauthManifestSelectionRequest(t, h, group, path, ctx)
+				state.mu.Lock()
+				reads, calls, unscoped := state.selectionReads, state.upstreamCalls, state.unscopedReads
+				state.mu.Unlock()
+				require.GreaterOrEqual(t, reads, 2)
+				require.Equal(t, 1, calls)
+				require.Zero(t, unscoped)
+				require.Zero(t, OpsErrorLogQueueLength())
+				require.Zero(t, OpsErrorLogEnqueuedTotal())
+				require.Empty(t, logs.FilterMessage("codex.models_manifest.failed").All())
+				served := logs.FilterMessage("openai.codex_models_local_fallback_served").All()
+				if mode == "cancel_during_fallback" {
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+					require.False(t, written)
+					require.Empty(t, recorder.Body.String())
+					require.Empty(t, served)
+					return
+				}
+				require.True(t, written)
+				require.Equal(t, http.StatusOK, recorder.Code)
+				require.NotEmpty(t, recorder.Header().Get("ETag"))
+				slugs := codexHandlerManifestSlugs(t, recorder)
+				require.Contains(t, slugs, "gpt-5.6-sol")
+				require.NotContains(t, slugs, "gpt-image-2")
+				require.Len(t, served, 1)
+				require.Equal(t, "upstream_status", served[0].ContextMap()["upstream_failure_class"])
+				require.NotContains(t, served[0].ContextMap(), "upstream_error")
 			})
 		}
 	}

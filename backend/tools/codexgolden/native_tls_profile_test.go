@@ -12,9 +12,9 @@ import (
 func TestNativeTLSProfileBoundToCandidateConfigFingerprint(t *testing.T) {
 	cfg := gatewayScenarioConfig()
 	t.Setenv(codexwire.NativeTLSProfileEnvironment, "openssl36")
-	old := gatewayConfigFingerprint(cfg)
+	old := gatewayConfigFingerprint(cfg, nil)
 	t.Setenv(codexwire.NativeTLSProfileEnvironment, "openssl35-gnu")
-	require.NotEqual(t, old, gatewayConfigFingerprint(cfg))
+	require.NotEqual(t, old, gatewayConfigFingerprint(cfg, nil))
 	t.Setenv(codexwire.NativeTLSProfileEnvironment, "")
-	require.Equal(t, old, gatewayConfigFingerprint(cfg))
+	require.Equal(t, old, gatewayConfigFingerprint(cfg, nil))
 }

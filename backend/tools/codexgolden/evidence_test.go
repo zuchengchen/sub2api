@@ -62,7 +62,7 @@ func comparatorFixture(t *testing.T, dir string) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, path)), 0700))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, path), trace, 0600))
 	}
-	meta := captureMetadata{Contract: recordingContract, Version: "codex-cli 0.164.0", Commit: "6aaac694803004a63c6f393d153c96d22521a6b9", BinaryHash: strings.Repeat("a", 64), ModelsHash: strings.Repeat("b", 64), ConfigHash: strings.Repeat("c", 64), CAHash: strings.Repeat("d", 64), TLSMode: "system_roots_namespace", Model: "gpt-6-astra", Reasoning: "xhigh", RecordedAt: "2026-11-03T00:00:00Z", Recorder: "backend/tools/codexgolden", Scenarios: fullScenarioNames, Strace: true}
+	meta := captureMetadata{Contract: recordingContract, Version: "codex-cli 0.164.0", Commit: "6aaac694803004a63c6f393d153c96d22521a6b9", BinaryHash: strings.Repeat("a", 64), ModelsHash: strings.Repeat("b", 64), ConfigHash: strings.Repeat("c", 64), CAHash: strings.Repeat("d", 64), TLSMode: "system_roots_namespace", Model: fixtureModel, Reasoning: "xhigh", RecordedAt: "2026-11-03T00:00:00Z", Recorder: "backend/tools/codexgolden", Scenarios: fullScenarioNames, Strace: true}
 	writeJSON(filepath.Join(dir, "meta.json"), meta)
 	require.NoError(t, finalizeCaptureTraces(dir))
 }
@@ -162,4 +162,20 @@ func TestTraceReassemblesActualSplitSockaddrAndRejectsMissingHalves(t *testing.T
 			require.Equal(t, tc.valid, len(checkTrace(p)) == 0)
 		})
 	}
+}
+
+func TestLiveFixtureModelRejectsAliasAndEffortDrift(t *testing.T) {
+	good := json.RawMessage(`{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"}}`)
+	rows := []record{
+		{Kind: "http_request", Method: "GET", Target: "/backend-api/codex/models"},
+		{Kind: "ws_message", BodyJSON: good},
+		{Kind: "http_request", Method: "POST", Target: "/backend-api/codex/responses", BodyJSON: good},
+	}
+	require.Error(t, validateLiveFixtureModel(rows[:1]))
+	require.NoError(t, validateLiveFixtureModel(rows))
+	rows[2].BodyJSON = json.RawMessage(`{"model":"gpt-6-astra","reasoning":{"effort":"xhigh"}}`)
+	require.Error(t, validateLiveFixtureModel(rows))
+	rows[2].BodyJSON = good
+	rows[1].BodyJSON = json.RawMessage(`{"model":"gpt-6.3-astra","reasoning":{"effort":"medium"}}`)
+	require.Error(t, validateLiveFixtureModel(rows))
 }

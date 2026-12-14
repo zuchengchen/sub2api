@@ -3,8 +3,7 @@ package service
 import (
 	"context"
 	"strings"
-
-	"github.com/Wei-Shaw/sub2api/internal/config"
+	"time"
 )
 
 // DiagnoseModelAvailabilityForPlatform reports whether the requested model
@@ -42,50 +41,92 @@ func (s *OpenAIGatewayService) diagnoseOpenAIModelAvailability(ctx context.Conte
 		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
 	}
 
-	platform = NormalizeOpenAICompatiblePlatform(platform)
+	poolActive := openAICompositePoolActive(ctx)
+	var platforms []string
+	cachePlatform := NormalizeOpenAICompatiblePlatform(platform)
+	if poolActive {
+		platforms = activeCompositePoolPlatformsForDiagnosis(ctx)
+		if len(platforms) == 0 {
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+		}
+		cachePlatform = "pool:" + strings.Join(platforms, ",")
+	} else {
+		platforms = []string{cachePlatform}
+	}
+
 	queryGroupID := groupID
 	includeGrouped := false
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if s.cfg.UsesSharedSimpleModePool() {
 		queryGroupID = nil
 		includeGrouped = true
 	}
-	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
-		ctx,
-		queryGroupID,
-		[]string{platform},
-		includeGrouped,
-	)
-	if err != nil {
-		// Conservative fallback so the caller keeps returning 503; we do not
-		// want a transient lookup failure to flip into 404 model_not_found.
-		return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}
+	key := modelAvailabilityDiagnosisCacheKey{
+		platform:   cachePlatform,
+		model:      requestedModel,
+		noGroup:    queryGroupID == nil,
+		grouped:    includeGrouped,
+		contextKey: modelAvailabilityDiagnosisContextKey(ctx),
 	}
+	if queryGroupID != nil {
+		key.groupID = *queryGroupID
+	}
+	return s.modelAvailabilityDiagCache.getOrLoad(key, func() (ModelAvailabilityDiagnosis, bool) {
+		accounts, err := s.accountRepo.ListModelAvailabilityCandidates(
+			ctx,
+			queryGroupID,
+			platforms,
+			includeGrouped,
+		)
+		if err != nil {
+			// Conservative fallback so the caller keeps returning 503; we do
+			// not want a transient lookup failure to flip into 404
+			// model_not_found. Do not cache the failure: the next request
+			// retries.
+			return ModelAvailabilityDiagnosis{HasAccountsInPool: true, HasModelSupport: true}, false
+		}
 
-	diag := ModelAvailabilityDiagnosis{}
-	for i := range accounts {
-		diag.HasAccountsInPool = true
-		// Keep compatible providers' existing capacity diagnostics unchanged.
-		// Only GPT image names use the Codex-specific model support fence.
-		if OpenAIImagesEndpointFromContext(ctx) && platform == PlatformOpenAI && isOpenAIImageGenerationModel(requestedModel) &&
-			!accountSupportsOpenAICapabilities(ctx, &accounts[i], "", OpenAIImagesCapabilityBasic, requestedModel) {
-			continue
+		diag := ModelAvailabilityDiagnosis{}
+		var earliestRecovery time.Duration
+		hasUncooledCandidate := false
+		for i := range accounts {
+			diag.HasAccountsInPool = true
+			// Keep compatible providers' existing capacity diagnostics unchanged.
+			// Only GPT image names use the Codex-specific model support fence.
+			if OpenAIImagesEndpointFromContext(ctx) && platform == PlatformOpenAI && isOpenAIImageGenerationModel(requestedModel) &&
+				!accountSupportsOpenAICapabilities(ctx, &accounts[i], "", OpenAIImagesCapabilityBasic, requestedModel) {
+				continue
+			}
+			target := resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, requireCompact)
+			if accounts[i].RejectsOpenAICodexModel(target) {
+				diag.UnsupportedCodexModel = target
+				continue
+			}
+			if isRetiredOpenAISubscriptionModel(&accounts[i], target) {
+				diag.HasRetiredSubscriptionModel = true
+			}
+			// Mirrors the per-candidate filter used during account selection
+			// (openai_account_scheduler.isAccountRequestCompatible): empty
+			// model_mapping accepts everything; otherwise the explicit / wildcard
+			// mapping must match.
+			supported := supportsOpenAIRequestModel(&accounts[i], requestedModel, requireCompact)
+			if poolActive {
+				supported = openAISchedulingModelSupported(ctx, &accounts[i], requestedModel, requireCompact)
+			}
+			if supported {
+				diag.HasModelSupport = true
+				if remaining := accountCooldownRemaining(ctx, &accounts[i], requestedModel); remaining > 0 {
+					if earliestRecovery == 0 || remaining < earliestRecovery {
+						earliestRecovery = remaining
+					}
+				} else {
+					hasUncooledCandidate = true
+				}
+			}
 		}
-		target := resolveOpenAIAccountUpstreamModelForRequest(&accounts[i], requestedModel, requireCompact)
-		if accounts[i].RejectsOpenAICodexModel(target) {
-			diag.UnsupportedCodexModel = target
-			continue
+		if hasUncooledCandidate {
+			earliestRecovery = 0
 		}
-		if isRetiredOpenAISubscriptionModel(&accounts[i], target) {
-			diag.HasRetiredSubscriptionModel = true
-		}
-		// Mirrors the per-candidate filter used during account selection
-		// (openai_account_scheduler.isAccountRequestCompatible): empty
-		// model_mapping accepts everything; otherwise the explicit / wildcard
-		// mapping must match.
-		if supportsOpenAIRequestModel(&accounts[i], requestedModel, requireCompact) {
-			diag.HasModelSupport = true
-			return diag
-		}
-	}
-	return diag
+		diag.RetryAfterSeconds = ceilRetryAfterSeconds(earliestRecovery, DownstreamRetryAfterMaxSeconds(s.cfg))
+		return diag, true
+	})
 }

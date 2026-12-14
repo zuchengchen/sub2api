@@ -116,6 +116,7 @@ export default {
         deepseek: 'DeepSeek',
         minimax: 'MiniMax',
         opencode_go: 'OpenCode',
+        ollama_cloud: 'Ollama Cloud',
       },
       cnProviders: {
         accountMode: {
@@ -154,6 +155,7 @@ export default {
             example: 'Example: …/organization/org-0610bE2D…/projects/proj_0798F20…/api_keys → org-0610bE2D… goes into "Organization ID", proj_0798F20… into "Project ID"',
           },
         },
+        schedulingThresholdCreateHint: 'Optional: override the platform auto-pause threshold for this account (upstream usage-window percent). Leave unchecked to follow the system setting.',
         balance: 'Balance --',
         window5h: '5h',
         windowWeekly: '7d',
@@ -282,6 +284,16 @@ export default {
       usageWindowsHint: '"5h / 7d" are the upstream account\'s official rolling usage windows (e.g. OpenAI ChatGPT, Claude). They are imposed by the upstream provider on the account itself — not configured by sub2api, and unrelated to the models you map. Usage resets automatically once each window rolls over, and the limit cannot be lifted from within sub2api.',
       ollamaCloud: {
         title: 'Ollama Cloud usage',
+        accountMode: {
+          title: 'Account mode',
+          legacy: 'Legacy (rolling window)',
+          legacyDesc: 'Metered and monitored via the official 5h / 7d rolling windows',
+          credits: 'Credits (monthly pool)',
+          creditsDesc: 'Metered and monitored via a monthly USD credit pool',
+          monthlyCreditUsd: 'Monthly credit (USD)',
+          monthlyCreditUsdPlaceholder: 'e.g. 60',
+          monthlyCreditUsdInvalid: 'Monthly credit must be a positive number'
+        },
         sessionSecurityHint: 'The browser session is encrypted at rest and sent only to the fixed official settings URL.',
         configured: 'Configured',
         notConfigured: 'Not configured',
@@ -301,6 +313,7 @@ export default {
         sevenDay: '7 day',
         sevenDayShort: '7d',
         balance: 'Balance',
+        monthlyPoolShort: 'Pool',
         models: 'Models',
         status: 'Status',
         updatedAt: 'Updated',
@@ -308,6 +321,11 @@ export default {
         unauthorized: 'Session expired',
         failed: 'Refresh failed',
         windowWithReset: '{percent} used, resets {reset}',
+        eligibleReason: {
+          platform_not_eligible: 'Platform is not in the Ollama Cloud usage allowlist',
+          wrong_account_type: 'Only API key accounts support usage queries',
+          unsupported_base_url: 'base_url is not the official ollama.com host; usage is unavailable'
+        },
         loadFailed: 'Failed to load Ollama Cloud usage settings',
         sessionSaved: 'Ollama browser session saved',
         sessionSaveFailed: 'Failed to save Ollama browser session',
@@ -647,6 +665,11 @@ export default {
         longContextBilling: 'API long-context pricing',
         longContextBillingDesc:
           'Enabled by default. Prompts over 272K input tokens (including cache) use OpenAI API long-context rates: 2x input/cache and 1.5x output.',
+        ignoreDefaultServiceTierDowngrade: 'Ignore upstream default service tier downgrade',
+        ignoreDefaultServiceTierDowngradeDesc:
+          'Off by default. Only applies to custom URLs. For Codex relays that always return service_tier=default, retain outbound Fast / Ultrafast billing. Explicit flex downgrades and no-promotion rules still apply. Direct OpenAI API requests always honor actual downgrades.',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          'Custom Base URL detected: if this upstream is backed by a self-hosted or third-party Codex pool, enable this option to prevent Fast / Ultrafast requests from being billed as Standard.',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
@@ -734,6 +757,9 @@ export default {
         creditsEnableConfirmMessage:
           'When enabled, requests keep going upstream after this account exhausts its plan allowance, and OpenAI automatically deducts purchased credits (Fast mode at 2x, Ultrafast at 6x). This takes effect immediately and lifts the current rate limit caused by exhausted allowance. Enable?',
         creditsEnableConfirm: 'Enable',
+        codexRequestCompression: 'Compress Codex requests (zstd)',
+        codexRequestCompressionDesc:
+          'Compresses HTTP request bodies sent to the ChatGPT Codex Responses endpoint with zstd, as the official Codex client does when signed in with ChatGPT. Greatly reduces upload traffic for long conversations. WebSocket traffic and /compact are not affected.',
         codexFingerprintMode: 'Codex fingerprint convergence',
         codexFingerprintModeDesc: 'When multiple users share the same OAuth account, converge device/session identifiers to account-level stable values to reduce upstream-visible device and session count. Full convergence is the default (installation, session, and thread). Choose Off to pass client identifiers through as-is. Some accounts reported quota shrinkage after enabling convergence, so choose based on your own measurements.',
         codexFingerprintOff: 'Off (passthrough)',
@@ -1015,7 +1041,25 @@ export default {
         blockedName: 'This header cannot be overridden (auth and connection-control headers are managed by the system)',
         duplicateName: 'Duplicate header name (matching is case-insensitive)',
         invalidValue: 'Invalid header value (control characters are not allowed; max length 8192)',
-        tooManyEntries: 'Too many header override entries (max 64)'
+        tooManyEntries: 'Too many header override entries (max 64)',
+        invalidVariable: 'Invalid variable: pick one from "Identity variables" below; other variable names are not supported',
+        variableNotAllowed: 'OAuth accounts do not support identity variables. Remove this row or use a fixed value',
+        removeRow: 'Remove this header',
+        previewLabel: 'Sent as',
+        variablesTitle: 'Identity variables',
+        variablesHint: 'Report the gateway user behind each request to the upstream, so a request can be traced back layer by layer. Click a variable while editing a value to insert it at the cursor; otherwise a new row is added.',
+        variablesUnavailable: 'OAuth accounts do not support identity variables: subscription upstreams never receive gateway user identity. Only fixed values can be used here.',
+        variables: {
+          user_id: { label: 'User ID', desc: 'The gateway user who sent the request' },
+          api_key_id: { label: 'API Key ID', desc: 'The key used for this request; tells apart multiple keys of one user' },
+          group_id: { label: 'Group ID', desc: 'The group bound to the key; the header is not sent when no group is bound' },
+          request_id: { label: 'Request ID', desc: 'Same as the "Request ID" in error records, for direct cross-checking; characters other than letters, digits and . _ - become underscores' }
+        },
+        variableNotes: {
+          unresolved: 'When a value is unavailable (connection tests, model sync and other background requests without a user), the whole header is not sent, and a same-named header from the client is not passed through either.',
+          apiKeyOnly: 'Only applies to API key accounts. OAuth accounts never report identity.',
+          websocket: 'In OpenAI WebSocket mode handshake headers are per connection: headers containing the request ID are not sent, and requests with different reported identities never share an upstream connection.'
+        }
       },
       grokModelDiagnostics: {
         title: 'Model catalog diagnostics',
@@ -1125,13 +1169,17 @@ export default {
 	  autoResetCredit: {
 	    title: 'Automatically use reset credits',
 	    enableConfirmTitle: 'Enable automatic reset credits?',
+	    enableConfirmSingleWindow: 'Only the {window} window will trigger automatic use of the earliest-expiring reset credit at {threshold}% usage. A credit may be used immediately. Adjust windows and thresholds in account settings.',
 	    enableConfirmMessage: 'When enabled, the earliest-expiring available reset credit is used automatically when 5h usage reaches {threshold5h}% or 7d usage reaches {threshold7d}%. A credit may be used immediately if a threshold is already reached. Adjust thresholds in account settings.',
 	    enableConfirm: 'Enable',
 	    saving: 'Updating automatic reset settings. Wait before resetting manually.',
 	    hint: 'Uses the earliest-expiring available credit only when actual usage reaches a threshold. Off by default; the account remains paused if no credit is available or reset fails.',
+	    condition5h: 'Trigger on 5h',
+	    condition7d: 'Trigger on 7d',
+	    conditionRequired: 'Select at least one automatic reset condition.',
 	    threshold5h: '5h auto-reset threshold (%)',
 	    threshold7d: '7d auto-reset threshold (%)',
-	    thresholdHint: 'Each window is evaluated independently. Enter 0.1–100; both default to 100.',
+	    thresholdHint: 'Selected windows are evaluated independently. Enter 0.1–100; both default to 100.',
 	    thresholdInvalid: 'Automatic reset-credit thresholds must be between 0.1% and 100%.'
 	  },
 	  claudeResetCredits: {
@@ -1585,6 +1633,8 @@ export default {
         todayRequests: 'Today Requests',
         todayTokens: 'Today Tokens',
         todayCost: 'Today Cost',
+        upstreamErrors: 'Upstream Errors',
+        totalUpstreamErrors: '30-Day Upstream Errors',
         usageTrend: '30-Day Cost & Request Trend',
         noData: 'No usage data available for this account'
       },
@@ -1699,6 +1749,8 @@ export default {
       copyLink: 'Copy Link',
       linkCopied: 'Link Copied',
       needsReauth: 'Re-auth Required',
+      accessTokenExpired: 'Access Token Expired',
+      usageAuthenticationFailed: 'Quota Authentication Failed',
       rateLimited: 'Rate Limited',
       usageError: 'Fetch Error'
     },

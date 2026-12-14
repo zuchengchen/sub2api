@@ -160,9 +160,9 @@ function mountUsageView() {
         Select: true,
         DateRangePicker: true,
         Icon: true,
-        UsageStatsCards: chartStub,
+        UsageStatsCards: { name: 'UsageStatsCards', props: ['stats'], template: '<div />' },
         UsageTable: { ...chartStub, props: ['columns'] },
-        UserErrorRequestsTable: { ...chartStub, props: ['rows', 'loading', 'total', 'page', 'pageSize'] },
+        UserErrorRequestsTable: { ...chartStub, name: 'UserErrorRequestsTable', props: ['rows', 'loading', 'total', 'page', 'pageSize'] },
         ModelDistributionChart: chartStub,
         GroupDistributionChart: chartStub,
         EndpointDistributionChart: chartStub,
@@ -300,6 +300,59 @@ describe('user UsageView', () => {
     expect(listMyErrorRequests).toHaveBeenCalledTimes(2)
     expect(listMyErrorRequests.mock.calls[1][0].start_date).toBe('2026-10-30')
     expect(wrapper.findComponent(UserErrorRequestsTable).props('rows')).toEqual([{ id: 2 }])
+    wrapper.unmount()
+  })
+
+  it('invalidates the summary when the key changes and recovers on refresh', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+    const cards = () => wrapper.findComponent({ name: 'UsageStatsCards' })
+    expect(cards().props('stats').total_actual_cost).toBe(0.08)
+
+    let rejectStats!: (error: Error) => void
+    getStats.mockReturnValueOnce(new Promise((_, reject) => { rejectStats = reject }))
+    const select = wrapper.findAllComponents(Select).find((item) =>
+      item.props('options').some((option: SelectOption) => option.label === 'All API Keys')
+    )!
+    select.vm.$emit('update:modelValue', 1)
+    select.vm.$emit('change', 1)
+    await flushPromises()
+    expect(cards().exists()).toBe(false)
+
+    rejectStats(new Error('timeout'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('usage.statsUnavailable')
+    getStats.mockResolvedValueOnce({ total_actual_cost: 0 })
+    await wrapper.findAll('button').find((button) => button.text() === 'Refresh')!.trigger('click')
+    await flushPromises()
+    expect(cards().props('stats').total_actual_cost).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('only accepts the current error page response and loading state', async () => {
+    const wrapper = mountUsageView()
+    await flushPromises()
+    let resolveFirst!: (result: unknown) => void
+    let rejectSecond!: (error: Error) => void
+    let resolveLatest!: (result: unknown) => void
+    listMyErrorRequests
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFirst = resolve }))
+      .mockReturnValueOnce(new Promise((_, reject) => { rejectSecond = reject }))
+      .mockReturnValueOnce(new Promise((resolve) => { resolveLatest = resolve }))
+    await wrapper.findAll('button').find((button) => button.text() === 'Error records')!.trigger('click')
+    const table = wrapper.getComponent({ name: 'UserErrorRequestsTable' })
+    table.vm.$emit('update:page', 2)
+    table.vm.$emit('update:page', 3)
+    rejectSecond(new Error('obsolete request'))
+    await flushPromises()
+    expect(table.props('loading')).toBe(true)
+    expect(showError).not.toHaveBeenCalled()
+
+    resolveLatest({ items: [{ id: 3 }], total: 55 })
+    await flushPromises()
+    resolveFirst({ items: [{ id: 1 }], total: 10 })
+    await flushPromises()
+    expect(table.props()).toMatchObject({ rows: [{ id: 3 }], total: 55, loading: false })
     wrapper.unmount()
   })
 

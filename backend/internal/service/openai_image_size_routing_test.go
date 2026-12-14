@@ -393,7 +393,7 @@ func TestSelectAccountWithSchedulerForImages_UnspecifiedSizePrefersHealthyProxyO
 				quarantineTTL:    10 * time.Minute,
 				maxEntries:       16,
 			})
-			svc.openaiProxyStreamCircuit.recordFailure(quarantinedProxy, time.Now())
+			svc.openaiProxyStreamCircuit.recordFailure(circuitTestKey(unrestricted.ID, quarantinedProxy), time.Now())
 
 			selection, err := selectOpenAIImageSizeTestAccount(t, svc, 93010, "", "")
 			require.NoError(t, err)
@@ -599,4 +599,28 @@ func TestOpenAIImageSizeTierUnsupported(t *testing.T) {
 	require.True(t, unsupported, "an unrestricted account without the Responses capability cannot serve the request")
 	_, unsupported = svc.OpenAIImageSizeTierUnsupported(context.Background(), &groupID, "gpt-5.4", "3840x2160", OpenAIEndpointCapabilityChatCompletions, "")
 	require.False(t, unsupported)
+}
+
+func TestOpenAIImageSizeSpilloverDoesNotMovePinnedWait(t *testing.T) {
+	for _, decision := range []OpenAIAccountScheduleDecision{
+		{Layer: openAIAccountScheduleLayerPreviousResponse, StickyPreviousHit: true},
+		{Layer: openAIAccountScheduleLayerGuardianParent, StickySessionHit: true},
+	} {
+		t.Run(decision.Layer, func(t *testing.T) {
+			other := newOpenAIImageSizeTestAccount(42, 1, "4K")
+			owner := &AccountSelectionResult{Account: &Account{ID: 41}, WaitPlan: &AccountWaitPlan{AccountID: 41}}
+			calls := 0
+			got, _, err := selectOpenAIAccountByImageSizePasses(WithOpenAIImageSizeRouting(t.Context(), "auto"),
+				func(ctx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
+					calls++
+					if vetoed, _ := openAIImageSizeVetoReason(ctx, &other); !vetoed {
+						return &AccountSelectionResult{Account: &other, Acquired: true}, OpenAIAccountScheduleDecision{}, nil
+					}
+					return owner, decision, nil
+				})
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+			require.Same(t, owner, got)
+		})
+	}
 }

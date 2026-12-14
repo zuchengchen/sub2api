@@ -6,20 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
-
-func responsesAffinityTestContext(keyID, userID int64, platform string) *gin.Context {
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	c.Set("api_key", &APIKey{ID: keyID, UserID: userID, Group: &Group{Platform: platform}})
-	return c
-}
 
 func TestNativeResponsesCacheAffinityScope(t *testing.T) {
 	svc := &OpenAIGatewayService{}

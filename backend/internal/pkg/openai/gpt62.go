@@ -1,20 +1,9 @@
 package openai
 
 import (
-	_ "embed"
 	"fmt"
 	"strings"
 )
-
-// GPT-6.2 descriptors are pinned independently so adding a new family does not
-// change existing models' prompts or wire capabilities. Source: openai/codex
-// 6c0cee502d215e5df2dd9a303cf2e252229c9e12, codex-rs/models-manager/models.json.
-//
-//go:embed codex_gpt62_astra.json
-var codexGPT62AstraMetadata []byte
-
-//go:embed codex_gpt62_sol.json
-var codexGPT62SolMetadata []byte
 
 func isGPT62ModelSpelling(model, base string) bool {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
@@ -62,9 +51,9 @@ func GPT62ModelID(model string) string {
 func CodexGPT62Metadata(model string) []byte {
 	switch {
 	case IsGPT62AstraModelSpelling(model):
-		return codexGPT62AstraMetadata
+		return CodexGPT62AstraMetadata
 	case IsGPT62SolModelSpelling(model):
-		return codexGPT62SolMetadata
+		return CodexGPT62SolMetadata
 	default:
 		return nil
 	}

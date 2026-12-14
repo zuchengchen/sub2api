@@ -166,3 +166,20 @@ func TestOpenAIModelCooldownPreviousResponseRechecksStaleSnapshot(t *testing.T) 
 	require.Zero(t, svc.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, &groupID, "resp_stale", "gpt-5.4", nil, "", false))
 	require.Equal(t, stale.ID, svc.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, &groupID, "resp_stale", "gpt-5.3", nil, "", false))
 }
+
+func TestOpenAIVerifiedCooldownDoesNotLeakFromCanonicalAliasToChannel(t *testing.T) {
+	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
+	const requested = "openai/gpt-5.4"
+	const canonical = "gpt-5.4"
+	require.NotEqual(t, canonical, account.GetMappedModel(requested))
+	require.Equal(t, canonical, canonicalOpenAIAccountSchedulingModel(account, requested))
+	channelCtx := WithOpenAIForwardModel(t.Context(), "gpt-5.3", false)
+	require.NotEqual(t, canonical, openAIModelCooldownTarget(channelCtx, account, requested))
+	now := time.Now()
+	setAccountModelRateLimitSnapshot(account, canonical, now.Add(time.Hour), string(OpenAIModelUnavailableReason), now)
+	require.False(t, account.IsSchedulableForModelWithContext(t.Context(), requested))
+	require.Equal(t, []string{requested, canonical}, account.modelRateLimitKeysForRequest(t.Context(), requested))
+	require.True(t, account.IsSchedulableForModelWithContext(channelCtx, requested))
+	setAccountModelRateLimitSnapshot(account, canonical, now.Add(time.Hour), "custom_rule", now)
+	require.False(t, account.IsSchedulableForModelWithContext(channelCtx, requested), "legacy normalized cooldown remains effective")
+}

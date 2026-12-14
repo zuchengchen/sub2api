@@ -51,7 +51,7 @@ func TestOAuthReliabilityCodexModelsWarm304KeepsCurrentGroupFiltering(t *testing
 	raw := []byte(`{"models":[{"slug":"allowed"},{"slug":"hidden"}]}`)
 	seed := &OpenAIModelsResponse{Body: raw, ETag: `"raw"`, upstreamETag: `"source"`}
 	svc.openAIModelsCache.set(key, seed, time.Now().Add(-openAIModelsCacheTTL-time.Second))
-	result := <-svc.refreshCachedOpenAIModels(key, request, func(_ context.Context, etag string) (*OpenAIModelsResponse, error) {
+	result := <-svc.refreshCachedOpenAIModels(key, key, func(_ context.Context, etag string) (*OpenAIModelsResponse, error) {
 		require.Equal(t, `"source"`, etag)
 		return &OpenAIModelsResponse{NotModified: true, ETag: `"source"`}, nil
 	})

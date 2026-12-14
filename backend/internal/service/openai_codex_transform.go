@@ -119,7 +119,8 @@ type codexOAuthTransformOptions struct {
 	ExecNotificationIDs     map[string]bool
 	// Enabled by the actual Codex OAuth destination, not by generic legacy
 	// helper callers or SetupToken paths sharing parts of this transform.
-	NativeItemIDs bool
+	NativeItemIDs           bool
+	PreserveSourceToolUUIDs bool
 	// Typed native history already owns its item/call identity. Legacy input
 	// filtering is only for compatibility requests.
 	PreserveNativeInput                 bool
@@ -358,10 +359,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 			result.Modified = true
 		}
 		input = filterCodexInputWithOptions(input, codexInputFilterOptions{
-			PreserveReferences:  needsToolContinuation,
-			PreserveCallIDs:     opts.PreserveToolCallIDs,
-			ExecNotificationIDs: opts.ExecNotificationIDs,
-			NativeItemIDs:       opts.NativeItemIDs,
+			PreserveReferences:      needsToolContinuation,
+			PreserveCallIDs:         opts.PreserveToolCallIDs,
+			ExecNotificationIDs:     opts.ExecNotificationIDs,
+			NativeItemIDs:           opts.NativeItemIDs,
+			PreserveSourceToolUUIDs: opts.PreserveSourceToolUUIDs,
 		})
 		if reordered, moved := ensureCodexBaseInstructionsFirst(input); moved {
 			input = reordered
@@ -371,7 +373,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	} else if ok && opts.NativeItemIDs {
 		// Native history bypasses the compatibility filter. Compact an inline
 		// declaration and its references without filtering unrelated items.
-		if normalized := normalizeCodexNativeAdditionalToolsIDs(input); normalized != nil {
+		if normalized := normalizeCodexNativeAdditionalToolsIDs(input, opts.PreserveSourceToolUUIDs); normalized != nil {
 			reqBody["input"] = normalized
 			result.Modified = true
 		}
@@ -1332,6 +1334,9 @@ func normalizeOpenAIModelForUpstream(account *Account, model string) string {
 		return "gpt-6.1-sol"
 	}
 	if account == nil || account.UsesOpenAICodexProtocol() {
+		if openai.GPT63ModelID(model) != "" {
+			return NormalizeOpenAICompatRequestedModel(model)
+		}
 		return normalizeCodexModel(model)
 	}
 	model = strings.TrimSpace(model)
@@ -1697,7 +1702,8 @@ type codexInputFilterOptions struct {
 	ExecNotificationIDs map[string]bool
 	// Only the Codex backend transform opts into its prefix_suffix identity
 	// contract; direct compatibility helper callers retain their legacy policy.
-	NativeItemIDs bool
+	NativeItemIDs           bool
+	PreserveSourceToolUUIDs bool
 }
 
 // filterCodexInput 按需过滤 item_reference 与 id。
@@ -1818,7 +1824,7 @@ func codexInputCallIDs(input []any) map[string]struct{} {
 }
 
 // Only compact UUID-shaped declaration IDs; other provider IDs are opaque.
-func normalizeCodexAdditionalToolsID(id string) string {
+func normalizeCodexAdditionalToolsID(id string, preserveSourceUUIDs bool) string {
 	if len(id) != 39 || !strings.HasPrefix(id, "at_") ||
 		id[11] != '-' || id[16] != '-' || id[21] != '-' || id[26] != '-' {
 		return id
@@ -1827,13 +1833,20 @@ func normalizeCodexAdditionalToolsID(id string) string {
 	if len(compactUUID) != 32 {
 		return id
 	}
-	if _, err := hex.DecodeString(compactUUID); err != nil {
+	decoded, err := hex.DecodeString(compactUUID)
+	if err != nil {
+		return id
+	}
+	// The source CLI sends canonical lowercase UUIDv7 declaration IDs.
+	// Only these IDs keep their hyphens. The shared mapping also keeps
+	// item_reference values bound to the same declaration.
+	if preserveSourceUUIDs && decoded[6]>>4 == 7 && decoded[8]&0xc0 == 0x80 && strings.ToLower(compactUUID) == compactUUID {
 		return id
 	}
 	return "at_" + compactUUID
 }
 
-func codexAdditionalToolsIDMappings(input []any) map[string]string {
+func codexAdditionalToolsIDMappings(input []any, preserveSourceUUIDs bool) map[string]string {
 	var mappings map[string]string
 	for _, rawItem := range input {
 		item, ok := rawItem.(map[string]any)
@@ -1841,7 +1854,7 @@ func codexAdditionalToolsIDMappings(input []any) map[string]string {
 			continue
 		}
 		if id, ok := item["id"].(string); ok {
-			if normalizedID := normalizeCodexAdditionalToolsID(id); normalizedID != id {
+			if normalizedID := normalizeCodexAdditionalToolsID(id, preserveSourceUUIDs); normalizedID != id {
 				if mappings == nil {
 					mappings = make(map[string]string)
 				}
@@ -1852,8 +1865,8 @@ func codexAdditionalToolsIDMappings(input []any) map[string]string {
 	return mappings
 }
 
-func normalizeCodexNativeAdditionalToolsIDs(input []any) []any {
-	mappings := codexAdditionalToolsIDMappings(input)
+func normalizeCodexNativeAdditionalToolsIDs(input []any, preserveSourceUUIDs bool) []any {
+	mappings := codexAdditionalToolsIDMappings(input, preserveSourceUUIDs)
 	if len(mappings) == 0 {
 		return nil
 	}
@@ -1877,7 +1890,7 @@ func normalizeCodexNativeAdditionalToolsIDs(input []any) []any {
 
 // The passthrough/WebSocket compatibility path must not decode and re-encode
 // whole requests. Patch only declaration IDs and references to those declarations.
-func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
+func normalizeCodexAdditionalToolsIDsBody(body []byte, preserveSourceUUIDs bool) ([]byte, bool, error) {
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
 		return body, false, nil
@@ -1885,7 +1898,7 @@ func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
 	mappings := make(map[string]string)
 	input.ForEach(func(_, item gjson.Result) bool {
 		if id := item.Get("id"); item.Get("type").String() == "additional_tools" && id.Type == gjson.String {
-			if normalizedID := normalizeCodexAdditionalToolsID(id.Str); normalizedID != id.Str {
+			if normalizedID := normalizeCodexAdditionalToolsID(id.Str, preserveSourceUUIDs); normalizedID != id.Str {
 				mappings[id.Str] = normalizedID
 			}
 		}
@@ -1920,7 +1933,7 @@ func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
 	referenceIDMappings := codexItemReferenceIDMappings(input, opts)
-	additionalToolsIDMappings := codexAdditionalToolsIDMappings(input)
+	additionalToolsIDMappings := codexAdditionalToolsIDMappings(input, opts.PreserveSourceToolUUIDs)
 	inputItemIDs := codexInputItemIDs(input)
 	inputCallIDs := codexInputCallIDs(input)
 	for _, item := range input {
@@ -2020,20 +2033,22 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		}
 
 		if isCodexToolCallItemType(typ) {
-			callID, ok := m["call_id"].(string)
-			if !ok || strings.TrimSpace(callID) == "" {
-				if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
-					callID = id
-					ensureCopy()
-					newItem["call_id"] = callID
+			if !isCodexExternalMessageOutputMap(m, typ) {
+				callID, ok := m["call_id"].(string)
+				if !ok || strings.TrimSpace(callID) == "" {
+					if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
+						callID = id
+						ensureCopy()
+						newItem["call_id"] = callID
+					}
 				}
-			}
 
-			if callID != "" {
-				fixedCallID := fixCallIDPrefix(callID)
-				if fixedCallID != callID {
-					ensureCopy()
-					newItem["call_id"] = fixedCallID
+				if callID != "" {
+					fixedCallID := fixCallIDPrefix(callID)
+					if fixedCallID != callID {
+						ensureCopy()
+						newItem["call_id"] = fixedCallID
+					}
 				}
 			}
 		}
@@ -2100,6 +2115,24 @@ func isCodexKnownNonToolCallItemType(typ string) bool {
 	default:
 		return false
 	}
+}
+
+// isCodexExternalMessageOutputMap 识别 Codex ExternalMessage 形态的 standalone
+// function_call_output（无 call_id 或空白 call_id，且带有非空字符串 name）。
+// 这类项不是工具调用回执，不能把其 id 提升为 call_id，否则 OAuth 路径的孤儿清理会把它静默丢弃，
+// WSv2 路径也会因伪造出无对应 function_call 的 call_id 触发上游 400。
+func isCodexExternalMessageOutputMap(item map[string]any, typ string) bool {
+	if !strings.EqualFold(strings.TrimSpace(typ), "function_call_output") {
+		return false
+	}
+	if callIDVal, exists := item["call_id"]; exists {
+		callID, ok := callIDVal.(string)
+		if !ok || strings.TrimSpace(callID) != "" {
+			return false
+		}
+	}
+	name, ok := item["name"].(string)
+	return ok && strings.TrimSpace(name) != ""
 }
 
 func isCodexToolCallItemType(typ string) bool {

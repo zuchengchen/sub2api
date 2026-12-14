@@ -220,3 +220,23 @@ func TestSetOpenAIAutoResetCreditEnabledReadAndWriteErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestSetOpenAIAutoResetCreditEnabledChecksStoredWindows(t *testing.T) {
+	for _, tc := range []struct {
+		fiveHour any
+		reason   string
+	}{
+		{true, "OPENAI_AUTO_RESET_CREDIT_CONDITION_REQUIRED"},
+		{"true", "OPENAI_AUTO_RESET_CREDIT_CONDITION_INVALID"},
+	} {
+		repo := &autoResetToggleRepo{account: &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+			Extra: map[string]any{OpenAIAutoResetCredit5hDisabledExtraKey: tc.fiveHour, OpenAIAutoResetCredit7dDisabledExtraKey: true}}}
+		svc := &adminServiceImpl{accountRepo: repo}
+		_, err := svc.SetOpenAIAutoResetCreditEnabled(context.Background(), 42, true)
+		require.Equal(t, tc.reason, infraerrors.Reason(err))
+		require.Nil(t, repo.updates)
+		updated, err := svc.SetOpenAIAutoResetCreditEnabled(context.Background(), 42, false)
+		require.NoError(t, err)
+		require.False(t, ResolveOpenAIAutoResetCreditConfig(updated).Enabled)
+	}
+}

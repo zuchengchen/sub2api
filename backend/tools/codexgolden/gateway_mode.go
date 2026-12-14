@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -34,6 +35,9 @@ func configureGatewayIngressMode(cfg *config.Config, account *service.Account, m
 		account.Extra = map[string]any{}
 	}
 	account.Extra["openai_oauth_responses_websockets_v2_mode"] = mode
+	// The pinned CLI compresses Responses POSTs after WS fallback. Exercise
+	// the real account opt-in while keeping the system-wide default.
+	account.Extra["codex_request_compression"] = true
 	return verifyGatewayModeResolution(cfg, account, mode)
 }
 func verifyGatewayModeResolution(cfg *config.Config, account *service.Account, mode string) error {
@@ -54,14 +58,19 @@ func verifyGatewayModeResolution(cfg *config.Config, account *service.Account, m
 
 // Candidate-only hash: unlike recordingConfigHash, this binds the product
 // mode/config and is never compared against or copied into official reference.
-func gatewayConfigFingerprint(cfg *config.Config) string {
+func gatewayConfigFingerprint(cfg *config.Config, account *service.Account) string {
 	return fmt.Sprintf("%x", sha256.Sum256(mustJSON(map[string]any{
-		"gateway":            cfg.Gateway,
-		"native_tls_profile": codexwire.NativeTLSProfileName(),
+		"gateway":                   cfg.Gateway,
+		"source_preconnect_enabled": cfg.Gateway.OpenAIWS.SourcePreconnectEnabled,
+		"native_tls_profile":        codexwire.NativeTLSProfileName(),
+		"codex_request_compression": account.IsCodexRequestCompressionEnabled(),
 	})))
 }
 
 type gatewayIngressObservation struct {
+	PreconnectModel  string `json:"preconnect_model"`
+	Preconnected     bool   `json:"preconnected"`
+	DownstreamStatus int    `json:"downstream_status"`
 	Sequence         int    `json:"sequence"`
 	ActualMode       string `json:"actual_ingress_mode"`
 	FallbackReason   string `json:"fallback_reason,omitempty"`
@@ -162,7 +171,56 @@ func readGatewayModeEvidence(dir, scenario string, meta captureMetadata) error {
 	for _, row := range rows {
 		records = append(records, row)
 	}
+	if meta.SourceBuildReceiptHash != "" {
+		if err := validateGatewaySourcePreconnect(scenario, provenance.Observations, provenance.Routes, records); err != nil {
+			return err
+		}
+	}
 	return validateGatewayModeWireEvidence(provenance.gatewayModeEvidence, records)
+}
+
+// A source CLI opens one downstream socket. OAuth recovery can span multiple
+// upstream attempts, but the recorded downstream result must match the final
+// verified handshake. A rejected Upgrade must reach the CLI before its HTTP POST.
+func validateGatewaySourcePreconnect(scenario string, observations []gatewayIngressObservation, routes map[string]int, records []record) error {
+	if len(observations) != 1 || routes["WS /backend-api/codex/responses"] != 1 || observations[0].PreconnectModel != fixtureModel {
+		return errors.New("missing source CLI preconnect observation")
+	}
+	o := observations[0]
+	var outcome, firstPOST int
+	for _, row := range records {
+		if row.Hop != "gateway_upstream" || row.Target != "/backend-api/codex/responses" {
+			continue
+		}
+		if row.Kind == "http_request" && row.Method == http.MethodPost && (firstPOST == 0 || row.Seq < firstPOST) {
+			firstPOST = row.Seq
+		}
+		if row.Kind != "ws_handshake" {
+			continue
+		}
+		if err := validateWSHandshakeOutcome(row); err != nil {
+			return err
+		}
+		if row.NativeResponse.Status == http.StatusUnauthorized {
+			continue // The WS refresh verifier checks every 401 and its exact position.
+		}
+		if outcome != 0 || row.NativeResponse.Status != o.DownstreamStatus {
+			return errors.New("source CLI upgrade disagrees with upstream handshake")
+		}
+		outcome = row.Seq
+	}
+	if outcome <= 0 {
+		return errors.New("missing source CLI upgrade outcome")
+	}
+	httpRoutes := routes["POST /backend-api/codex/responses"]
+	if scenario == "http_fallback_tool_loop" || scenario == "http_unauthorized_refresh" {
+		if o.DownstreamStatus != http.StatusUpgradeRequired || o.Preconnected || o.Upgrade426After-o.Upgrade426Before != 1 || httpRoutes <= 0 || firstPOST <= outcome {
+			return errors.New("source CLI fallback lacks a prior 426 or actual HTTP entry")
+		}
+	} else if o.DownstreamStatus != http.StatusSwitchingProtocols || !o.Preconnected || httpRoutes != 0 || firstPOST != 0 {
+		return errors.New("source CLI upgrade did not retain the upstream WebSocket")
+	}
+	return nil
 }
 
 func validateGatewayModeWireEvidence(evidence gatewayModeEvidence, records []record) error {

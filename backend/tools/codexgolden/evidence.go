@@ -16,6 +16,35 @@ import (
 )
 
 const recordingContract = 2
+const fixtureModel = "gpt-6.3-astra"
+
+// Validate the actual product requests from both live recorders. Historical
+// comparator fixtures intentionally cover different versions and settings.
+func validateLiveFixtureModel(recs []record) error {
+	requests := 0
+	for _, rec := range recs {
+		if rec.Kind != "ws_message" && (rec.Method != "POST" || !strings.HasSuffix(rec.Target, "/codex/responses")) {
+			continue
+		}
+		var body struct {
+			Model     string `json:"model"`
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		if err := json.Unmarshal(rec.BodyJSON, &body); err != nil {
+			return fmt.Errorf("Responses request %d: %w", rec.Seq, err)
+		}
+		if body.Model != fixtureModel || body.Reasoning.Effort != "xhigh" {
+			return fmt.Errorf("Responses request %d: unexpected model or reasoning effort (%q, %q)", rec.Seq, body.Model, body.Reasoning.Effort)
+		}
+		requests++
+	}
+	if requests == 0 {
+		return fmt.Errorf("no Responses requests to verify model configuration")
+	}
+	return nil
+}
 
 var fullScenarioNames = []string{"ws_initial", "ws_tool_loop", "http_fallback_tool_loop", "http_unauthorized_refresh", "ws_unauthorized_refresh", "ws_compaction"}
 var traceOutputDir string
@@ -47,7 +76,10 @@ type captureMetadata struct {
 func recordingConfigHash() string {
 	// Endpoints and filesystem roots are isolated per invocation. These are the
 	// behavior-affecting configuration values shared by reference and candidate.
-	config := map[string]any{"tls_mode": recorderTLSMode(), "model": "gpt-6-astra", "reasoning_effort": "xhigh", "sandbox": "read-only", "auth_store": "file", "updates": false, "compaction_limit": 1, "models_barrier": true, "scripted_native_output": 1, "native_response_evidence": 2, "ws_frame_evidence": 1, "ws_handshake_outcome_evidence": 1, "gateway_seeded_full_evidence": 1}
+	config := map[string]any{"tls_mode": recorderTLSMode(), "model": fixtureModel, "reasoning_effort": "xhigh", "sandbox": "read-only", "auth_store": "file", "updates": false, "compaction_limit": 1, "models_barrier": true, "scripted_native_output": 1, "native_response_evidence": 2, "ws_frame_evidence": 1, "ws_handshake_outcome_evidence": 1, "gateway_seeded_full_evidence": 1}
+	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" {
+		config["ws_refresh_claim"] = wsClaimLogFilter
+	}
 	return fmt.Sprintf("%x", sha256.Sum256(mustJSON(config)))
 }
 
@@ -156,7 +188,7 @@ func readCaptureMetadata(dir string) (captureMetadata, error) {
 	if meta.TLSMode != "system_roots_namespace" && meta.TLSMode != "custom_ca_rustls_h2" {
 		return invalid("unknown TLS mode")
 	}
-	if meta.Model != "gpt-6-astra" || meta.Reasoning != "xhigh" {
+	if meta.Model != fixtureModel || meta.Reasoning != "xhigh" {
 		return invalid("unexpected model configuration")
 	}
 	if _, err := time.Parse(time.RFC3339, meta.RecordedAt); err != nil {

@@ -144,9 +144,9 @@ func TestOpenAINewAcquiredSelectionResult_ReleasesSlotWhenHydrationFails(t *test
 	}
 	releaseCalls := 0
 
-	selection, err := svc.newAcquiredSelectionResult(context.Background(), &Account{ID: 1001}, func() {
+	selection, err := svc.newSelectionResult(context.Background(), nil, openAISelectionRead{account: &Account{ID: 1001}}, func() {
 		releaseCalls++
-	})
+	}, nil)
 
 	if err == nil {
 		t.Fatalf("expected hydration error")

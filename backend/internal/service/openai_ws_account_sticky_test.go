@@ -14,6 +14,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Hit(t *testing.T
 	groupID := int64(23)
 	account := Account{
 		ID:          2,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -53,6 +54,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_QuotaAutoPausedM
 	groupID := int64(23)
 	account := Account{
 		ID:          77,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -94,6 +96,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_RateLimitedMiss(
 	rateLimitedUntil := time.Now().Add(30 * time.Minute)
 	account := Account{
 		ID:               12,
+		GroupIDs:         []int64{groupID},
 		Platform:         PlatformOpenAI,
 		Type:             AccountTypeAPIKey,
 		Status:           StatusActive,
@@ -131,6 +134,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_DBRuntimeRecheck
 	rateLimitedUntil := time.Now().Add(30 * time.Minute)
 	staleAccount := &Account{
 		ID:          13,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -142,6 +146,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_DBRuntimeRecheck
 	}
 	dbAccount := Account{
 		ID:               13,
+		GroupIDs:         []int64{groupID},
 		Platform:         PlatformOpenAI,
 		Type:             AccountTypeAPIKey,
 		Status:           StatusActive,
@@ -182,6 +187,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_Excluded(t *test
 	groupID := int64(23)
 	account := Account{
 		ID:          8,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -214,6 +220,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_APIKeyForceHTTPH
 	groupID := int64(23)
 	account := Account{
 		ID:          11,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -252,6 +259,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_OAuthForceHTTPIg
 	groupID := int64(23)
 	account := Account{
 		ID:          12,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeOAuth,
 		Status:      StatusActive,
@@ -285,6 +293,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 	accounts := []Account{
 		{
 			ID:          21,
+			GroupIDs:    []int64{groupID},
 			Platform:    PlatformOpenAI,
 			Type:        AccountTypeAPIKey,
 			Status:      StatusActive,
@@ -297,6 +306,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_BusyKeepsSticky(
 		},
 		{
 			ID:          22,
+			GroupIDs:    []int64{groupID},
 			Platform:    PlatformOpenAI,
 			Type:        AccountTypeAPIKey,
 			Status:      StatusActive,
@@ -350,6 +360,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CapabilityMismat
 	groupID := int64(25)
 	account := Account{
 		ID:          31,
+		GroupIDs:    []int64{groupID},
 		Platform:    PlatformOpenAI,
 		Type:        AccountTypeAPIKey,
 		Status:      StatusActive,
@@ -399,4 +410,86 @@ func newOpenAIWSV2TestConfig() *config.Config {
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 	cfg.Gateway.OpenAIWS.StickyResponseIDTTLSeconds = 3600
 	return cfg
+}
+
+type previousMembershipRepo struct {
+	AccountRepository
+	account Account
+	reads   int
+}
+
+func (r *previousMembershipRepo) GetByID(_ context.Context, id int64) (*Account, error) {
+	r.reads++
+	if id != r.account.ID {
+		return nil, ErrAccountNotFound
+	}
+	return &r.account, nil
+}
+
+// The repo-only path has no second snapshot hydration step. A historical
+// response ID must not authorize access after an account leaves the group.
+func TestOpenAIAccountSchedulerPreviousResponseMembership(t *testing.T) {
+	ctx := context.Background()
+	group := int64(82)
+	for _, tc := range []struct {
+		name                   string
+		group                  *int64
+		ids                    []int64
+		bindings               []AccountGroup
+		simple, isolated, want bool
+	}{
+		{name: "detached", group: &group},
+		{name: "another_group", group: &group, ids: []int64{group + 1}},
+		{name: "member", group: &group, ids: []int64{group}, want: true},
+		{name: "projected_member", group: &group, bindings: []AccountGroup{{GroupID: group}}, want: true},
+		{name: "ungrouped", want: true},
+		{name: "unbound_key_cannot_use_grouped", ids: []int64{group}},
+		{name: "simple_shared", group: &group, simple: true, want: true},
+		{name: "simple_isolated", group: &group, simple: true, isolated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &previousMembershipRepo{account: Account{
+				ID: 823, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Status: StatusActive, Schedulable: true, Concurrency: 1,
+				GroupIDs: tc.ids, AccountGroups: tc.bindings,
+			}}
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.RunMode = config.RunModeStandard
+			if tc.simple {
+				cfg.RunMode = config.RunModeSimple
+			}
+			cfg.SimpleMode.GroupIsolation = tc.isolated
+			store := NewOpenAIWSStateStore(nil)
+			svc := &OpenAIGatewayService{accountRepo: repo, cfg: cfg, openaiWSStateStore: store}
+			const responseID = "resp_group_membership"
+			require.NoError(t, store.BindResponseAccount(ctx, derefGroupID(tc.group), responseID, repo.account.ID, time.Hour))
+			scheduler := &defaultOpenAIAccountScheduler{service: svc, stats: newOpenAIAccountRuntimeStats()}
+			decision := OpenAIAccountScheduleDecision{}
+			selection, attempted, err := scheduler.attemptPreviousResponseLayer(ctx, OpenAIAccountScheduleRequest{
+				GroupID: tc.group, PreviousResponseID: responseID, RequestedModel: "gpt-5.1", Platform: PlatformOpenAI,
+				RequiredTransport: OpenAIUpstreamTransportAny,
+			}, &decision)
+			require.NoError(t, err)
+			require.True(t, attempted)
+			require.Equal(t, 1, repo.reads, "membership check must reuse the fetched account")
+			require.Equal(t, tc.want, decision.StickyPreviousHit)
+			if tc.want {
+				require.NotNil(t, selection)
+				require.Equal(t, repo.account.ID, selection.Account.ID)
+				require.True(t, selection.Acquired)
+				selection.ReleaseFunc()
+			} else {
+				require.Nil(t, selection)
+			}
+			// Independently exercise the ID-only lookup used for weighted affinity.
+			require.NoError(t, store.BindResponseAccount(ctx, derefGroupID(tc.group), responseID, repo.account.ID, time.Hour))
+			id := svc.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, tc.group, responseID, "gpt-5.1", nil, "", false)
+			require.Equal(t, 2, repo.reads)
+			if tc.want {
+				require.Equal(t, repo.account.ID, id)
+			} else {
+				require.Zero(t, id)
+			}
+		})
+	}
 }

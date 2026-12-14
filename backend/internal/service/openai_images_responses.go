@@ -368,12 +368,16 @@ func isOpenAIImagesSelfBuiltRequest(ctx context.Context) bool {
 	return selfBuilt
 }
 
+func openAIImagesHasNativeAuthorOptions(parsed *OpenAIImagesRequest) bool {
+	return parsed.MarkupImageURL != "" || parsed.MarkupUpload != nil || parsed.SVG != nil
+}
+
 func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel string) ([]byte, error) {
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
 	toolModel = resolveOpenAIImageModelAlias(toolModel)
-	if parsed.MarkupImageURL != "" || parsed.MarkupUpload != nil || parsed.SVG != nil {
+	if openAIImagesHasNativeAuthorOptions(parsed) {
 		return nil, fmt.Errorf("markup and SVG author options require the native Images endpoint")
 	}
 	prompt := strings.TrimSpace(parsed.Prompt)
@@ -412,7 +416,7 @@ func buildOpenAIImagesResponsesRequest(parsed *OpenAIImagesRequest, toolModel st
 	req, _ = sjson.SetRawBytes(req, "input", input)
 
 	action := "generate"
-	if parsed.IsEdits() {
+	if parsed.IsEdits() || len(inputImages) > 0 {
 		action = "edit"
 	}
 	tool := []byte(`{"type":"image_generation","action":"","model":""}`)
@@ -1919,7 +1923,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 	var responsesBody []byte
 	var targetURL string
 	if direct {
-		responsesBody, targetURL, err = buildOpenAIImagesOAuthPayload(parsed, upstreamModel)
+		responsesBody, targetURL, err = buildOpenAIImagesOAuthPayloadForContext(ctx, parsed, upstreamModel)
 	} else {
 		responsesBody, err = buildOpenAIImagesResponsesRequest(parsed, upstreamModel)
 		targetURL = chatgptCodexURL
@@ -1985,8 +1989,19 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
-		if direct && !requiresCodexDirectImages(upstreamModel) && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
-			return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
+		endpointUnavailable := resp.StatusCode == http.StatusMethodNotAllowed ||
+			(resp.StatusCode == http.StatusNotFound && !isOpenAICompatibleModelNotFoundBody(respBody))
+		if direct && endpointUnavailable {
+			// Preserve the one-retry Responses bridge for existing image models.
+			// A 2.6 request or native author options cannot use that bridge;
+			// retry an unavailable edits endpoint via unified generations only.
+			nativeOnly := requiresCodexDirectImages(upstreamModel) || openAIImagesHasNativeAuthorOptions(parsed)
+			if nativeOnly && parsed.IsEdits() && !isOpenAIImagesForceUnifiedGenerations(ctx) {
+				return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceUnifiedGenerations(ctx), c, account, parsed, channelMappedModel)
+			}
+			if !nativeOnly {
+				return s.forwardOpenAIImagesOAuth(withOpenAIImagesForceResponses(ctx), c, account, parsed, channelMappedModel)
+			}
 		}
 		if !agentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")

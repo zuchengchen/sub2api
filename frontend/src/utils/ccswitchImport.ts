@@ -6,7 +6,7 @@ import { DEFAULT_CODEX_EXPORT_MODEL } from '@/utils/codexCatalogConfig'
 export const OPENAI_CC_SWITCH_CODEX_MODEL = DEFAULT_CODEX_EXPORT_MODEL
 export const GROK_CC_SWITCH_MODEL = 'grok-4.5'
 
-export type CcSwitchClientType = 'claude'
+export type CcSwitchClientType = 'claude' | 'codex-http' | 'codex-websocket'
 
 export interface CcSwitchImportConfig {
   app: string
@@ -109,7 +109,9 @@ export function buildCcSwitchImportDeeplink(input: CcSwitchImportDeeplinkInput):
   if (config.app === 'codex') {
     // CC Switch's embedded-config import preserves provider auth and headers.
     // It deliberately leaves global [features] settings to the user.
-    const websocketConfig = input.platform === 'openai' ? 'supports_websockets = true\n' : ''
+    const transport = input.clientType === 'codex-http' || input.clientType === 'codex-websocket'
+      ? `supports_websockets = ${input.clientType === 'codex-websocket'}\n`
+      : input.platform === 'openai' ? 'supports_websockets = true\n' : ''
     const codexConfig = `model_provider = "sub2api"
 model = ${JSON.stringify(model)}
 web_search = "live"
@@ -118,7 +120,7 @@ web_search = "live"
 name = "Sub2API"
 base_url = ${JSON.stringify(config.endpoint)}
 wire_api = "responses"
-${websocketConfig}${buildCodexApiKeyAuthConfig(input.apiKey)}
+${transport}${buildCodexApiKeyAuthConfig(input.apiKey)}
 `
     const payload = JSON.stringify({ config: codexConfig })
     const bytes = new TextEncoder().encode(payload)

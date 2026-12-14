@@ -38,6 +38,8 @@ type openAIWSConnBinding struct {
 }
 
 type openAIWSTurnStateBinding struct {
+	accountID int64
+	owner     string
 	turnState string
 	expiresAt time.Time
 }
@@ -84,6 +86,8 @@ type OpenAIWSStateStore interface {
 
 	BindSessionTurnState(groupID int64, sessionHash, turnState string, ttl time.Duration)
 	GetSessionTurnState(groupID int64, sessionHash string) (string, bool)
+	BindSessionTurnStateForAccount(groupID int64, sessionHash string, account *Account, turnState string, ttl time.Duration)
+	GetSessionTurnStateForAccount(groupID int64, sessionHash string, account *Account) (string, bool)
 	DeleteSessionTurnState(groupID int64, sessionHash string)
 
 	BindSessionConn(groupID int64, sessionHash, connID string, ttl time.Duration)
@@ -352,6 +356,12 @@ func (s *defaultOpenAIWSStateStore) DeleteResponseConn(responseID string) {
 }
 
 func (s *defaultOpenAIWSStateStore) BindSessionTurnState(groupID int64, sessionHash, turnState string, ttl time.Duration) {
+	s.BindSessionTurnStateForAccount(groupID, sessionHash, nil, turnState, ttl)
+}
+
+// Session affinity survives scheduling retries. Keep the issuing credential
+// in the same atomic binding so a retry cannot load another account's state.
+func (s *defaultOpenAIWSStateStore) BindSessionTurnStateForAccount(groupID int64, sessionHash string, account *Account, turnState string, ttl time.Duration) {
 	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
 	state := strings.TrimSpace(turnState)
 	if key == "" || state == "" {
@@ -360,16 +370,22 @@ func (s *defaultOpenAIWSStateStore) BindSessionTurnState(groupID int64, sessionH
 	ttl = normalizeOpenAIWSTTL(ttl)
 	s.maybeCleanup()
 
+	binding := openAIWSTurnStateBinding{turnState: state, expiresAt: time.Now().Add(ttl)}
+	if account != nil {
+		binding.accountID = account.ID
+		binding.owner = openAIResponseAuthOwnerFingerprint(account)
+	}
 	s.sessionToTurnStateMu.Lock()
 	ensureBindingCapacity(s.sessionToTurnState, key, openAIWSStateStoreMaxEntriesPerMap)
-	s.sessionToTurnState[key] = openAIWSTurnStateBinding{
-		turnState: state,
-		expiresAt: time.Now().Add(ttl),
-	}
+	s.sessionToTurnState[key] = binding
 	s.sessionToTurnStateMu.Unlock()
 }
 
 func (s *defaultOpenAIWSStateStore) GetSessionTurnState(groupID int64, sessionHash string) (string, bool) {
+	return s.GetSessionTurnStateForAccount(groupID, sessionHash, nil)
+}
+
+func (s *defaultOpenAIWSStateStore) GetSessionTurnStateForAccount(groupID int64, sessionHash string, account *Account) (string, bool) {
 	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
 	if key == "" {
 		return "", false
@@ -381,6 +397,9 @@ func (s *defaultOpenAIWSStateStore) GetSessionTurnState(groupID int64, sessionHa
 	binding, ok := s.sessionToTurnState[key]
 	s.sessionToTurnStateMu.RUnlock()
 	if !ok || now.After(binding.expiresAt) || strings.TrimSpace(binding.turnState) == "" {
+		return "", false
+	}
+	if account != nil && (account.ID <= 0 || binding.accountID != account.ID || binding.owner != openAIResponseAuthOwnerFingerprint(account)) {
 		return "", false
 	}
 	return binding.turnState, true

@@ -108,9 +108,10 @@ const (
 )
 
 type ContentModerationConfig struct {
-	Enabled         bool   `json:"enabled"`
-	Mode            string `json:"mode"`
-	DeepSeekEnabled bool   `json:"deepseek_enabled"`
+	ExcludedAccountIDs []int64 `json:"excluded_account_ids,omitempty"`
+	Enabled            bool    `json:"enabled"`
+	Mode               string  `json:"mode"`
+	DeepSeekEnabled    bool    `json:"deepseek_enabled"`
 	// RemoteReviewersEnabled is the provider-neutral alias for the legacy
 	// DeepSeek toggle. The legacy field remains persisted for compatibility.
 	RemoteReviewersEnabled   bool                               `json:"remote_reviewers_enabled,omitempty"`
@@ -161,6 +162,8 @@ type ContentModerationConfig struct {
 }
 
 type ContentModerationConfigView struct {
+	ExcludedAccountIDs             []int64                                `json:"excluded_account_ids"`
+	ExcludedAccounts               []ContentModerationExcludedAccount     `json:"excluded_accounts"`
 	Enabled                        bool                                   `json:"enabled"`
 	Mode                           string                                 `json:"mode"`
 	DeepSeekEnabled                bool                                   `json:"deepseek_enabled"`
@@ -248,6 +251,7 @@ type ContentModerationEndpointView struct {
 }
 
 type UpdateContentModerationConfigInput struct {
+	ExcludedAccountIDs             *[]int64                                 `json:"excluded_account_ids"`
 	Enabled                        *bool                                    `json:"enabled"`
 	Mode                           *string                                  `json:"mode"`
 	DeepSeekEnabled                *bool                                    `json:"deepseek_enabled"`
@@ -305,6 +309,7 @@ type ContentModerationModelFilter struct {
 type ContentModerationCheckInput struct {
 	riskControlLogOnly bool // Captured at admission and retained by asynchronous tasks.
 	RequestID          string
+	AccountID          int64
 	UserID             int64
 	UserEmail          string
 	APIKeyID           int64
@@ -347,15 +352,7 @@ func (in ContentModerationInput) ExcerptText() string {
 }
 
 func (in ContentModerationInput) Hash() string {
-	h := sha256.New()
-	_, _ = h.Write([]byte("text:"))
-	_, _ = h.Write([]byte(in.Text))
-	for _, image := range in.Images {
-		imageHash := sha256.Sum256([]byte(image))
-		_, _ = h.Write([]byte("\nimage:"))
-		_, _ = h.Write([]byte(hex.EncodeToString(imageHash[:])))
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return zeroCopyModerationInputHash(in)
 }
 
 type ContentModerationDecision struct {
@@ -874,6 +871,9 @@ type ContentModerationService struct {
 	secondLayerShadowSubmitted    atomic.Int64
 	secondLayerShadowCompleted    atomic.Int64
 	secondLayerShadowInFlight     atomic.Int64
+	stopCh                        chan struct{}
+	asyncMu                       sync.Mutex
+	stopping                      bool
 	backgroundStartOnce           sync.Once
 	backgroundStopOnce            sync.Once
 	backgroundCancel              context.CancelFunc
@@ -908,6 +908,7 @@ type contentModerationFragmentDecisionLock struct {
 }
 
 type contentModerationRuntimeSnapshot struct {
+	compiled                    *moderationCompiledScope
 	allowlistedUsers            map[int64]struct{}
 	riskControlEnabled          bool
 	config                      *ContentModerationConfig
@@ -948,7 +949,12 @@ func NewContentModerationService(
 	}
 	svc.conversationTerminator = DefaultGatewayKillSwitchRegistry()
 	if settingRepo != nil && repo != nil {
-		go svc.cleanupWorker()
+		svc.stopCh = make(chan struct{})
+		svc.backgroundDone.Add(1)
+		go func() {
+			defer svc.backgroundDone.Done()
+			svc.cleanupWorker()
+		}()
 	}
 	return svc
 }
@@ -983,16 +989,40 @@ func (s *ContentModerationService) Start() {
 	})
 }
 
-func (s *ContentModerationService) stopBackgroundHealthWorkers() {
+// beginAsyncWork registers detached work before launch. Stop closes admission
+// under the same mutex so a new job cannot race the final Wait.
+func (s *ContentModerationService) beginAsyncWork() bool {
+	s.asyncMu.Lock()
+	defer s.asyncMu.Unlock()
+	if s.stopping {
+		return false
+	}
+	s.backgroundDone.Add(1)
+	return true
+}
+
+// Stop drains pending moderation work and waits for any snapshot refresh.
+// It is safe on an idle service and may be called concurrently.
+func (s *ContentModerationService) Stop() {
 	if s == nil {
 		return
 	}
 	s.backgroundStopOnce.Do(func() {
+		// Synchronize with Start, including the case where Stop ran first.
+		s.backgroundStartOnce.Do(func() {})
+		s.asyncMu.Lock()
+		s.stopping = true
+		s.asyncMu.Unlock()
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
 		if s.backgroundCancel != nil {
 			s.backgroundCancel()
 		}
 		s.backgroundDone.Wait()
 	})
+	s.runtimeRefreshMu.Lock()
+	s.runtimeRefreshMu.Unlock()
 }
 
 func (s *ContentModerationService) GetConfig(ctx context.Context) (*ContentModerationConfigView, error) {
@@ -1000,7 +1030,7 @@ func (s *ContentModerationService) GetConfig(ctx context.Context) (*ContentModer
 	if err != nil {
 		return nil, err
 	}
-	return s.configView(cfg), nil
+	return s.configViewWithAccounts(ctx, cfg)
 }
 
 func (s *ContentModerationService) UpdateConfig(ctx context.Context, input UpdateContentModerationConfigInput) (*ContentModerationConfigView, error) {
@@ -1185,6 +1215,9 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	if input.GroupIDs != nil {
 		cfg.GroupIDs = normalizeInt64IDs(*input.GroupIDs)
 	}
+	if input.ExcludedAccountIDs != nil {
+		cfg.ExcludedAccountIDs = normalizeExcludedAccountIDs(*input.ExcludedAccountIDs)
+	}
 	if input.RecordNonHits != nil {
 		cfg.RecordNonHits = *input.RecordNonHits
 	}
@@ -1228,8 +1261,9 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 	s.replaceRuntimeConfig(cfg, raw)
 	if fragmentCache, ok := s.hashCache.(ContentModerationFragmentCache); ok {
 		newCacheNamespace := cfg.fragmentCacheNamespace()
-		if oldCacheNamespace != "" && oldCacheNamespace != newCacheNamespace {
+		if oldCacheNamespace != "" && oldCacheNamespace != newCacheNamespace && s.beginAsyncWork() {
 			go func(namespace string) {
+				defer s.backgroundDone.Done()
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
 				if _, err := fragmentCache.ClearFragmentResults(cleanupCtx, namespace); err != nil {
@@ -1238,7 +1272,7 @@ func (s *ContentModerationService) UpdateConfig(ctx context.Context, input Updat
 			}(oldCacheNamespace)
 		}
 	}
-	return s.configView(cfg), nil
+	return s.configViewWithAccounts(ctx, cfg)
 }
 
 func (s *ContentModerationService) Check(ctx context.Context, input ContentModerationCheckInput) (decision *ContentModerationDecision, err error) {
@@ -1254,6 +1288,9 @@ func (s *ContentModerationService) Check(ctx context.Context, input ContentModer
 			"endpoint", input.Endpoint,
 			"protocol", input.Protocol,
 			"error", err)
+		return allow, nil
+	}
+	if runtimeSnapshot.isAccountExcluded(input.AccountID) {
 		return allow, nil
 	}
 	_, input.riskControlLogOnly = runtimeSnapshot.allowlistedUsers[input.UserID]
@@ -1281,7 +1318,7 @@ func (s *ContentModerationService) IsContentModerationRequestInScope(ctx context
 	}
 	cfg := runtimeSnapshot.config
 	return cfg.Enabled && cfg.Mode != ContentModerationModeOff &&
-		cfg.includesGroup(scope.GroupID) && cfg.includesModel(model)
+		runtimeSnapshot.includesGroup(scope.GroupID) && runtimeSnapshot.includesModel(model)
 }
 
 func (s *ContentModerationService) recordPreBlockSyncMetric(latencyMS int, action string) {
@@ -1782,7 +1819,11 @@ func (s *ContentModerationService) cleanupWorker() {
 	timer := time.NewTimer(contentModerationCleanupDelay)
 	defer timer.Stop()
 	for {
-		<-timer.C
+		select {
+		case <-s.stopCh:
+			return
+		case <-timer.C:
+		}
 		s.runCleanupOnce()
 		timer.Reset(contentModerationCleanupInterval)
 	}
@@ -2019,6 +2060,7 @@ func (s *ContentModerationService) refreshRuntimeSnapshot(ctx context.Context) (
 			allowlistedUsers:            allowlistedUsers,
 			riskControlEnabled:          values[SettingKeyRiskControlEnabled] == "true",
 			config:                      current.config,
+			compiled:                    current.compiled,
 			keywordMatcher:              current.keywordMatcher,
 			unconditionalKeywordMatcher: current.unconditionalKeywordMatcher,
 			contextualKeywordMatcher:    current.contextualKeywordMatcher,
@@ -2053,8 +2095,10 @@ func (s *ContentModerationService) refreshRuntimeSnapshot(ctx context.Context) (
 		slog.Error("content_moderation.candidate_system_unavailable_at_startup", "error", err)
 		keywordMatcher, unconditionalKeywordMatcher, contextualKeywordMatcher := newContentModerationRuntimeKeywordMatchers(effectiveKeywords)
 		snapshot := &contentModerationRuntimeSnapshot{
+			allowlistedUsers:            allowlistedUsers,
 			riskControlEnabled:          values[SettingKeyRiskControlEnabled] == "true",
 			config:                      cfg,
+			compiled:                    buildModerationCompiledScope(cfg),
 			keywordMatcher:              keywordMatcher,
 			unconditionalKeywordMatcher: unconditionalKeywordMatcher,
 			contextualKeywordMatcher:    contextualKeywordMatcher,
@@ -2071,6 +2115,7 @@ func (s *ContentModerationService) refreshRuntimeSnapshot(ctx context.Context) (
 		allowlistedUsers:            allowlistedUsers,
 		riskControlEnabled:          values[SettingKeyRiskControlEnabled] == "true",
 		config:                      cfg,
+		compiled:                    buildModerationCompiledScope(cfg),
 		keywordMatcher:              keywordMatcher,
 		unconditionalKeywordMatcher: unconditionalKeywordMatcher,
 		contextualKeywordMatcher:    contextualKeywordMatcher,
@@ -2120,6 +2165,7 @@ func (s *ContentModerationService) replaceRuntimeConfig(cfg *ContentModerationCo
 		allowlistedUsers:            current.allowlistedUsers,
 		riskControlEnabled:          current.riskControlEnabled,
 		config:                      config,
+		compiled:                    buildModerationCompiledScope(config),
 		keywordMatcher:              keywordMatcher,
 		unconditionalKeywordMatcher: unconditionalKeywordMatcher,
 		contextualKeywordMatcher:    contextualKeywordMatcher,
@@ -2636,6 +2682,7 @@ func cloneContentModerationConfig(cfg *ContentModerationConfig) *ContentModerati
 	clone := *cfg
 	clone.DeepSeekChannels = cloneContentModerationDeepSeekChannels(cfg.DeepSeekChannels)
 	clone.GroupIDs = append([]int64(nil), cfg.GroupIDs...)
+	clone.ExcludedAccountIDs = append([]int64(nil), cfg.ExcludedAccountIDs...)
 	clone.BlockedKeywords = append([]string(nil), cfg.BlockedKeywords...)
 	clone.HardBlockPatterns = append([]string(nil), cfg.HardBlockPatterns...)
 	clone.CandidateKeywords = append([]string(nil), cfg.CandidateKeywords...)
@@ -2724,6 +2771,7 @@ func (cfg *ContentModerationConfig) normalize() {
 		cfg.NonHitRetentionDays = maxContentModerationNonHitRetentionDays
 	}
 	cfg.GroupIDs = normalizeInt64IDs(cfg.GroupIDs)
+	cfg.ExcludedAccountIDs = normalizeExcludedAccountIDs(cfg.ExcludedAccountIDs)
 	cfg.BlockedKeywords = normalizeBlockedKeywords(cfg.BlockedKeywords)
 	cfg.KeywordBlockingMode = normalizeKeywordBlockingMode(cfg.KeywordBlockingMode)
 	cfg.ModelFilter = normalizeContentModerationModelFilter(cfg.ModelFilter)
@@ -2862,6 +2910,8 @@ func (s *ContentModerationService) configView(cfg *ContentModerationConfig) *Con
 		RemoteReviewers:                s.contentModerationDeepSeekChannelViews(cfg.DeepSeekChannels),
 		AllGroups:                      cfg.AllGroups,
 		GroupIDs:                       append([]int64(nil), cfg.GroupIDs...),
+		ExcludedAccountIDs:             append([]int64{}, cfg.ExcludedAccountIDs...),
+		ExcludedAccounts:               []ContentModerationExcludedAccount{},
 		RecordNonHits:                  cfg.RecordNonHits,
 		BlockStatus:                    cfg.BlockStatus,
 		BlockMessage:                   cfg.BlockMessage,

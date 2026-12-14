@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -78,7 +79,8 @@ func TestAutoResetConcurrentExtraUpdatesReachSchedulerCache(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := testEntClient(t)
-	cache := NewSchedulerCache(testRedis(t))
+	rdb := testRedis(t)
+	cache := NewSchedulerCache(rdb)
 	repo := newAccountRepositoryWithSQL(client, integrationDB, cache)
 	account := mustCreateAccount(t, client, &service.Account{
 		Name: t.Name(), Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
@@ -117,9 +119,14 @@ func TestAutoResetConcurrentExtraUpdatesReachSchedulerCache(t *testing.T) {
 	cached, err := cache.GetAccount(ctx, account.ID)
 	require.NoError(t, err)
 	require.NotNil(t, cached)
-	for _, actual := range []*service.Account{stored, cached} {
-		require.Equal(t, state, actual.Extra[service.OpenAIAutoResetCreditStateExtraKey])
-		require.Equal(t, 98.0, actual.Extra["codex_5h_used_percent"])
-		require.True(t, service.ResolveOpenAIAutoResetCreditConfig(actual).Enabled)
+	raw, err := rdb.Get(ctx, schedulerAccountMetaKey(strconv.FormatInt(account.ID, 10))).Result()
+	require.NoError(t, err)
+	meta, err := decodeCachedAccount(raw)
+	require.NoError(t, err)
+	for source, actual := range map[string]*service.Account{"database": stored, "full": cached, "metadata": meta} {
+		require.NotNil(t, actual, source)
+		require.Equal(t, state, actual.Extra[service.OpenAIAutoResetCreditStateExtraKey], source)
+		require.Equal(t, 98.0, actual.Extra["codex_5h_used_percent"], source)
+		require.True(t, service.ResolveOpenAIAutoResetCreditConfig(actual).Enabled, source)
 	}
 }

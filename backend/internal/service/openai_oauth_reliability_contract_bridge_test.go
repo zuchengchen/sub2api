@@ -33,7 +33,7 @@ func TestOAuthReliabilityContractWSHTTPBridgeSSEIDRepair(t *testing.T) {
 			svc.httpUpstream = upstream
 			c, _ := oauthReliabilityContractContext("/v1/responses", body)
 			var writes []string
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, func(message []byte) error {
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, nil, func(message []byte) error {
 				writes = append(writes, string(message))
 				return nil
 			})
@@ -95,7 +95,7 @@ func TestOAuthReliabilityContractWSHTTPBridgeForbiddenReplay(t *testing.T) {
 				svc.httpUpstream = upstream
 				c, _ := oauthReliabilityContractContext("/v1/responses", body)
 				var writes []string
-				result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, func(message []byte) error {
+				result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, nil, func(message []byte) error {
 					writes = append(writes, string(message))
 					return nil
 				})

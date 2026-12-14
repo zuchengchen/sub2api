@@ -67,7 +67,8 @@ var (
 	// ARGV[1] = maxConcurrency
 	// ARGV[2] = TTL（秒）
 	// ARGV[3] = requestID
-	// 返回 {是否成功, Redis 当前秒}，Go 侧复用同一时间源写活跃索引，省去额外 TIME 往返。
+	// 用户、账号可传 KEYS[3] 活跃索引和 ARGV[4] 十进制 ID，API Key 不传。
+	// 返回 {是否成功, Redis 当前秒}。仅索引写失败时附带错误文本，已授予的槽位仍然有效。
 	acquireScript = redis.NewScript(`
 		-- Redis 3.2-4.x compat: opt into effects replication so redis.call('TIME')
 		-- replicates correctly. No-op on Redis 5.0+ (effects replication is default).
@@ -89,21 +90,23 @@ var (
 
 		-- 检查是否已存在（支持重试场景刷新时间戳）
 		local exists = redis.call('ZSCORE', key, requestID)
-		if exists ~= false then
-			redis.call('ZADD', key, now, requestID)
-			redis.call('EXPIRE', key, ttl)
-			return {1, now}
+		if exists == false then
+			local count = redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
+			if count >= maxConcurrency then
+				return {0, now}
+			end
 		end
 
-		-- 检查是否达到并发上限
-		local count = redis.call('ZCARD', key) + redis.call('ZCARD', liveKey)
-		if count < maxConcurrency then
-			redis.call('ZADD', key, now, requestID)
-			redis.call('EXPIRE', key, ttl)
-			return {1, now}
+		redis.call('ZADD', key, now, requestID)
+		redis.call('EXPIRE', key, ttl)
+		if KEYS[3] and now + ttl > 0 then
+			-- 索引仅用于后台清理。索引异常不能把成功占槽误报为失败。
+			local mark = redis.pcall('ZADD', KEYS[3], now + ttl, ARGV[4])
+			if type(mark) == 'table' and mark.err then
+				return {1, now, mark.err}
+			end
 		end
-
-		return {0, now}
+		return {1, now}
 	`)
 
 	// getCountScript 统计有序集合中的槽位数量并清理过期条目
@@ -626,20 +629,40 @@ func runScriptInt64Pair(ctx context.Context, rdb *redis.Client, script *redis.Sc
 	return first, second, nil
 }
 
-// Account slot operations
+// acquireIndexedSlot keeps the index key explicit for Redis ACLs, key routing
+// and namespace hooks. Retry the original two-key operation only for server
+// rejections before execution. A transport error may follow a completed grant.
+func (c *concurrencyCache) acquireIndexedSlot(ctx context.Context, id int64, key, liveKey, indexKey string, maxConcurrency int, requestID string) (bool, error) {
+	if id > 0 {
+		raw, err := acquireScript.Run(ctx, c.rdb, []string{key, liveKey, indexKey},
+			maxConcurrency, c.slotTTLSeconds, requestID, strconv.FormatInt(id, 10)).Result()
+		if err == nil {
+			granted, parseErr := redisScriptInt64At(raw, 0)
+			if reply, ok := raw.([]any); ok && len(reply) > 2 {
+				logger.LegacyPrintf("repository.concurrency", "Warning: touch active index %s for %d failed: %v", indexKey, id, reply[2])
+			}
+			return granted == 1, parseErr
+		}
+		if !redis.HasErrorPrefix(err, "CROSSSLOT") && !redis.HasErrorPrefix(err, "NOPERM") &&
+			!redis.HasErrorPrefix(err, "TRYAGAIN Multiple keys request during rehashing") {
+			return false, err
+		}
+	}
 
-func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-	key := accountSlotKey(accountID)
-	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveAccountSlotKey(accountID)}, maxConcurrency, c.slotTTLSeconds, requestID)
+	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveKey}, maxConcurrency, c.slotTTLSeconds, requestID)
 	if err != nil {
 		return false, err
 	}
 	if result == 1 {
-		// 成功占槽后标记活跃账号，后台清理即可从索引定位候选账号。
-		c.touchActiveIndexAt(ctx, accountActiveIndexKey, accountID, now+int64(c.slotTTLSeconds))
+		c.touchActiveIndexAt(ctx, indexKey, id, now+int64(c.slotTTLSeconds))
 	}
 	return result == 1, nil
+}
+
+// Account slot operations
+
+func (c *concurrencyCache) AcquireAccountSlot(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+	return c.acquireIndexedSlot(ctx, accountID, accountSlotKey(accountID), liveAccountSlotKey(accountID), accountActiveIndexKey, maxConcurrency, requestID)
 }
 
 func (c *concurrencyCache) ReleaseAccountSlot(ctx context.Context, accountID int64, requestID string) error {
@@ -706,17 +729,7 @@ func (c *concurrencyCache) GetAccountConcurrencyBatch(ctx context.Context, accou
 // User slot operations
 
 func (c *concurrencyCache) AcquireUserSlot(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
-	key := userSlotKey(userID)
-	// 时间戳在 Lua 脚本内使用 Redis TIME 命令获取，确保多实例时钟一致
-	result, now, err := runScriptInt64Pair(ctx, c.rdb, acquireScript, []string{key, liveUserSlotKey(userID)}, maxConcurrency, c.slotTTLSeconds, requestID)
-	if err != nil {
-		return false, err
-	}
-	if result == 1 {
-		// 成功占槽后标记活跃用户，避免启动清理依赖全量 SCAN。
-		c.touchActiveIndexAt(ctx, userActiveIndexKey, userID, now+int64(c.slotTTLSeconds))
-	}
-	return result == 1, nil
+	return c.acquireIndexedSlot(ctx, userID, userSlotKey(userID), liveUserSlotKey(userID), userActiveIndexKey, maxConcurrency, requestID)
 }
 
 func (c *concurrencyCache) ReleaseUserSlot(ctx context.Context, userID int64, requestID string) error {

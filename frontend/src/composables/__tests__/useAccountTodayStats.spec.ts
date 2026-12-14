@@ -142,7 +142,7 @@ describe('usage cell today-stat consumers', () => {
     ['grok', 'oauth', false], ['kimi', 'apikey', false],
     ['zhipu', 'apikey', false], ['deepseek', 'apikey', false],
     ['anthropic', 'apikey', true], ['anthropic', 'bedrock', true],
-    ['gemini', 'apikey', true], ['grok', 'apikey', true]
+    ['gemini', 'apikey', true], ['grok', 'apikey', true], ['ollama_cloud', 'apikey', true]
   ])('%s %s consumes today stats: %s', (platform, type, expected) => {
     expect(accountUsageShowsTodayStats({ platform, type } as Pick<Account, 'platform' | 'type'>)).toBe(expected)
   })

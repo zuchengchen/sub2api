@@ -14,6 +14,7 @@ vi.mock('@/api/admin/accounts', () => api)
 vi.mock('vue-i18n', async () => ({
   ...await vi.importActual<typeof import('vue-i18n')>('vue-i18n'),
   useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) =>
+    key === 'admin.accounts.autoResetCredit.enableConfirmSingleWindow' ? key + ': ' + params?.window + ' ' + params?.threshold + '%' :
     key === 'admin.accounts.autoResetCredit.enableConfirmMessage'
       ? `${key}: ${params?.threshold5h}% / ${params?.threshold7d}%` : key
   })
@@ -187,6 +188,27 @@ describe('OpenAIQuotaResetCell automatic reset-credit switch', () => {
     await toggle(wrapper).trigger('click')
     expect(enableDialog(wrapper).props('message')).toBe(`admin.accounts.autoResetCredit.enableConfirmMessage: ${expected}`)
     expect(api.setOpenAIAutoResetCreditEnabled).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { disabled: 'auto_reset_credit_7d_disabled', expected: '5h 92%' },
+    { disabled: 'auto_reset_credit_5h_disabled', expected: '7d 84%' }
+  ])('confirms only the active window and invalidates stale confirmation for $disabled', async ({ disabled, expected }) => {
+    const account = accountWithSettings()
+    const wrapper = mountCell({ ...account, extra: { ...account.extra, [disabled]: true } })
+    await toggle(wrapper).trigger('click')
+    expect(enableDialog(wrapper).props('message')).toBe('admin.accounts.autoResetCredit.enableConfirmSingleWindow: ' + expected)
+    await wrapper.setProps({ account })
+    expect(enableDialog(wrapper).props('show')).toBe(false)
+    expect(api.setOpenAIAutoResetCreditEnabled).not.toHaveBeenCalled()
+  })
+
+  it('prevents quick enabling when both windows were deselected in account settings', () => {
+    const wrapper = mountCell(makeAccount({ extra: {
+      auto_reset_credit_5h_disabled: true, auto_reset_credit_7d_disabled: true
+    } }))
+    expect(toggle(wrapper).attributes('disabled')).toBeDefined()
+    expect(toggle(wrapper).attributes('title')).toContain('admin.accounts.autoResetCredit.conditionRequired')
   })
 
   it('disables directly without confirmation and makes manual reset available after success', async () => {

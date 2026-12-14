@@ -522,7 +522,6 @@ func (s *ConcurrencyCacheSuite) TestGetUserConcurrency_Missing() {
 }
 
 func (s *ConcurrencyCacheSuite) TestGetAccountsLoadBatch() {
-	s.T().Skip("TODO: Fix this test - CurrentConcurrency returns 0 instead of expected value in CI")
 	// Setup: Create accounts with different load states
 	account1 := int64(100)
 	account2 := int64(101)
@@ -580,6 +579,23 @@ func (s *ConcurrencyCacheSuite) TestGetAccountsLoadBatch() {
 	require.Equal(s.T(), 0, load3.CurrentConcurrency)
 	require.Equal(s.T(), 0, load3.WaitingCount)
 	require.Equal(s.T(), 0, load3.LoadRate)
+
+	// Live and regular leases share the same scheduling capacity.
+	live := s.cache.(service.LiveConcurrencyCache)
+	ok, err = live.AcquireLiveLease(s.ctx, account2, 2, 103, 1, 104, "live-batch", false)
+	require.NoError(s.T(), err)
+	require.True(s.T(), ok)
+	loadMap, err = s.cache.GetAccountsLoadBatch(s.ctx, accounts)
+	require.NoError(s.T(), err)
+	require.Equal(s.T(), 2, loadMap[account2].CurrentConcurrency)
+	require.Equal(s.T(), 100, loadMap[account2].LoadRate)
+
+	require.NoError(s.T(), live.ReleaseLiveLease(s.ctx, account2, 103, 104, "live-batch"))
+	require.NoError(s.T(), s.cache.ReleaseAccountSlot(s.ctx, account2, "req3"))
+	loadMap, err = s.cache.GetAccountsLoadBatch(s.ctx, accounts)
+	require.NoError(s.T(), err)
+	require.Zero(s.T(), loadMap[account2].CurrentConcurrency)
+	require.Zero(s.T(), loadMap[account2].LoadRate)
 }
 
 func (s *ConcurrencyCacheSuite) TestGetAccountsLoadBatch_Empty() {

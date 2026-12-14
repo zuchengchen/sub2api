@@ -225,6 +225,16 @@ func buildOpenAIProtocolValidationWSEvent(err error) []byte {
 	return data
 }
 
+// Unsupported effort is a request error, even when discovered while
+// enforcing the persistent-mode ceiling. A policy denial keeps its close.
+func (s *OpenAIGatewayService) handleOpenAIWSEffortError(ctx context.Context, c *gin.Context, conn *coderws.Conn, hooks *OpenAIWSIngressHooks, err error) error {
+	var invalid *openAIReasoningEffortValidationError
+	if errors.As(err, &invalid) {
+		return s.writeOpenAIProtocolValidationWS(ctx, c, conn, hooks, err)
+	}
+	return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
+}
+
 func (s *OpenAIGatewayService) writeOpenAIProtocolValidationWS(ctx context.Context, c *gin.Context, conn *coderws.Conn, hooks *OpenAIWSIngressHooks, err error) error {
 	if !OpenAIRequestModelRejected(c) {
 		setOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")

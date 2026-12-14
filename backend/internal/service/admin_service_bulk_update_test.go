@@ -30,6 +30,7 @@ type accountRepoStubForBulkUpdate struct {
 	updateErr           error
 	getByIDsAccounts    []*Account
 	getByIDsErr         error
+	postUpdateReadErr   error
 	getByIDsCalled      bool
 	getByIDsIDs         []int64
 	getByIDAccounts     map[int64]*Account
@@ -98,6 +99,9 @@ func (s *accountRepoStubForBulkUpdate) BindGroups(_ context.Context, accountID i
 func (s *accountRepoStubForBulkUpdate) GetByIDs(_ context.Context, ids []int64) ([]*Account, error) {
 	s.getByIDsCalled = true
 	s.getByIDsIDs = append([]int64{}, ids...)
+	if s.bulkUpdateCalls > 0 && s.postUpdateReadErr != nil {
+		return nil, s.postUpdateReadErr
+	}
 	if s.getByIDsErr != nil {
 		return nil, s.getByIDsErr
 	}
@@ -242,9 +246,36 @@ func TestAdminService_BulkUpdateAccounts_ReportsBlockedOpenAIActivation(t *testi
 	}
 }
 
-func TestAdminService_BulkUpdateAccounts_PreservesGroupEditsWhenSchedulingReadFails(t *testing.T) {
-	readErr := errors.New("account read failed")
+func TestAdminService_BulkUpdateAccounts_SchedulingPreflightReadFailurePreventsAllWrites(t *testing.T) {
+	readErr := errors.New("account preflight failed")
 	repo := &accountRepoStubForBulkUpdate{getByIDsErr: readErr}
+	svc := &adminServiceImpl{
+		accountRepo: repo,
+		groupRepo:   &groupRepoStubForAdmin{getByID: &Group{ID: 10}},
+	}
+	schedulable := true
+	groupIDs := []int64{10}
+	result, err := svc.BulkUpdateAccounts(context.Background(), &BulkUpdateAccountsInput{
+		AccountIDs: []int64{1, 2}, GroupIDs: &groupIDs, Schedulable: &schedulable, SkipMixedChannelCheck: true,
+	})
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, result)
+	require.Equal(t, []int64{1, 2}, repo.getByIDsIDs)
+	require.Zero(t, repo.bulkUpdateCalls)
+	require.Empty(t, repo.bindGroupsCalls)
+}
+
+func TestAdminService_BulkUpdateAccounts_PreservesGroupEditsWhenSchedulingReadFails(t *testing.T) {
+	// The pricing gate reads the targets before the write. Fail only the
+	// subsequent scheduling verification so this covers a committed change.
+	readErr := errors.New("account read failed")
+	repo := &accountRepoStubForBulkUpdate{
+		getByIDsAccounts: []*Account{
+			{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth},
+			{ID: 2, Platform: PlatformAnthropic, Type: AccountTypeOAuth},
+		},
+		postUpdateReadErr: readErr,
+	}
 	svc := &adminServiceImpl{
 		accountRepo: repo,
 		groupRepo:   &groupRepoStubForAdmin{getByID: &Group{ID: 10}},

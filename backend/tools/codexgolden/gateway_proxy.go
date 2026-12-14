@@ -141,10 +141,22 @@ func routeGatewayRequest(ingress string, transport *http.Transport, recordError 
 			return true, true
 		}
 		defer response.Body.Close()
-		if err := response.Write(c); err != nil {
+		if err := writeGatewayLoopbackResponse(c, response); err != nil {
 			recordError(err)
 			return true, true
 		}
 		return true, false
 	}
+}
+
+// Match net/http's buffered HTTP/1 framing on the local TLS hop. Writing
+// chunk sizes, data, CRLF and trailers to separate TLS records lets the CLI
+// exit on response.completed before the final chunk has been written. This
+// shim handles finite fixture replies only, never the upstream capture or WS.
+func writeGatewayLoopbackResponse(dst io.Writer, response *http.Response) error {
+	w := bufio.NewWriter(dst)
+	if err := response.Write(w); err != nil {
+		return err
+	}
+	return w.Flush()
 }

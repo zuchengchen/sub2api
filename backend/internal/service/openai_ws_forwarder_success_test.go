@@ -1544,7 +1544,14 @@ func TestOpenAIGatewayService_Forward_WSv2_GeneratePrewarm(t *testing.T) {
 	secondWrite := requestToJSONString(captureConn.writes[1])
 	require.True(t, gjson.Get(firstWrite, "generate").Exists())
 	require.False(t, gjson.Get(firstWrite, "generate").Bool())
+	require.Equal(t, "[]", gjson.Get(firstWrite, "input").Raw)
 	require.False(t, gjson.Get(secondWrite, "generate").Exists())
+	// This legacy request has no native base instructions. The gateway
+	// prepends them once and retains the original item on the sampling turn.
+	require.True(t, codexInputCarriesBaseInstructions([]byte(secondWrite)))
+	require.Len(t, gjson.Get(secondWrite, "input").Array(), 2)
+	require.Equal(t, "developer", gjson.Get(secondWrite, "input.0.role").String())
+	require.JSONEq(t, gjson.GetBytes(body, "input.0").Raw, gjson.Get(secondWrite, "input.1").Raw)
 }
 
 func TestOpenAIGatewayService_PrewarmReadHonorsParentContext(t *testing.T) {

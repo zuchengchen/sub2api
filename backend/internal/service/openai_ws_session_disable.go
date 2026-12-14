@@ -8,21 +8,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 官方 Codex CLI 的传输回退语义（codex-rs core/src/client.rs）：
-// provider.supports_websockets 默认开启、每请求优先 WS；两类触发会置位
-// 会话级 disable_websockets，会话余生全部走 HTTP——
-//   1. WS 握手收到 426 Upgrade Required（能力信号）
-//   2. 流式重试预算耗尽（stream_max_retries=5）
-//
-// 网关按凭据归属、账号、分组和隔离后的客户端执行会话保存标记。
-// 活跃会话不会因故障 TTL 到期重新探测；24h 空闲或容量淘汰结束本地会话。
-// 匿名请求仅共享本次请求的状态。
-//
-// 分类原则与官方一致：能力信号与「重试预算耗尽的可重试错误」禁用本会话
-// 的 WS 传输；本地连接池争用（acquire/queue）只让本请求透明回退；请求内容级与凭据级
-// 错误（policy/auth/dead-anchor/invalid-encrypted）在 HTTP 上会以同形失败，
-// 不触发回退也不标记。
-
+// A 426 is a session capability signal. Transient failures cool down only
+// until the later of five minutes and the upstream Retry-After deadline.
+// The scope includes the credential owner, account, group and execution session.
+// Anonymous sessions expire with their request or connection.
 type openAIWSSessionScope struct {
 	AccountID           int64
 	CredentialOwnerID   int64
@@ -63,10 +52,12 @@ func resolveOpenAIWSSessionScope(c *gin.Context, account *Account, body []byte) 
 	return scope
 }
 
-// openAIWSSessionDisableState lasts for the logical session, not a retry TTL.
+// Session retention is independent of a temporary fallback deadline.
 type openAIWSSessionDisableState struct {
 	reason         string
 	since          time.Time
+	retryAt        time.Time
+	generation     uint64
 	prewarmStarted bool
 	lastUsed       time.Time
 }
@@ -152,8 +143,8 @@ func openAIWSSessionFallbackActionFor(reason string) openAIWSSessionFallbackActi
 	case "upgrade_required", "ws_unsupported":
 		return openAIWSSessionFallbackAction{fallbackHTTP: true, markDisable: true, capability: true, reason: reason}
 	case "message_too_big", "payload_too_large":
-		// WS 帧上限问题；HTTP 无帧上限可重试，但非账号健康问题。
-		return openAIWSSessionFallbackAction{fallbackHTTP: true, reason: reason}
+		// An oversized request changes the session transport, not account health.
+		return openAIWSSessionFallbackAction{fallbackHTTP: true, markDisable: true, reason: reason}
 	case "acquire_timeout", "acquire_conn", "conn_queue_full", "preferred_conn_unavailable":
 		// 本地连接池争用：本请求可回退，不标记账号。
 		return openAIWSSessionFallbackAction{fallbackHTTP: true, reason: reason}
@@ -210,19 +201,6 @@ func (s *OpenAIGatewayService) openAIWSSessionDisabledReason(scope openAIWSSessi
 		s.storeOpenAIWSSessionStateLocked(scope, state)
 	}
 	return state.reason
-}
-
-func (s *OpenAIGatewayService) markOpenAIWSSessionDisabled(scope openAIWSSessionScope, reason string) {
-	if s == nil || scope.AccountID <= 0 || scope.Session == "" || !s.openAIWSSessionDisableEnabled() {
-		return
-	}
-	openAIWSSessionRegistryMu.Lock()
-	defer openAIWSSessionRegistryMu.Unlock()
-	state := s.openAIWSSessionStateLocked(scope)
-	if state.reason == "" {
-		state.reason, state.since = reason, time.Now()
-	}
-	s.storeOpenAIWSSessionStateLocked(scope, state)
 }
 
 // Anonymous sessions end with the request/connection that created their scope.

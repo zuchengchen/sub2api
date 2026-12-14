@@ -166,7 +166,7 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 }
 
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
-	if account == nil || account.IsGrok() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
+	if account == nil || account.IsGrok() || account.IsMultiProtocolAPIKey() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -287,13 +287,17 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	// count_tokens 为 "Anthropic only"，Kimi/智谱亦无任何文档承诺。转发上游
 	// 只会常态 404，且错误还会流入账号处置逻辑误伤整账号调度；Claude Code
 	// 高频调用此端点，本地 tiktoken 估算是与 Grok 一致的既有方案。
-	if account.IsMultiProtocolAPIKey() {
+	// Ollama Cloud 同因：其 Anthropic 兼容层同样未提供该端点（上游只有
+	// /v1/responses/input_tokens），转发同样只会得到 404。
+	// Grok 无 input_tokens 端点且 GetOpenAIBaseURL 为空：composite 兼容族账号池
+	// 可选中 grok 账号，若放行会把 xAI 凭据发往 api.openai.com。
+	if account.IsMultiProtocolAPIKey() || account.IsGrok() {
 		estimated, err := estimateAnthropicCountTokensLocally(body)
 		if err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", userfacing.FailedToParseBody)
 			return fmt.Errorf("count_tokens: estimate cn provider input tokens: %w", err)
 		}
-		logger.L().Debug("openai count_tokens: cn provider local estimate",
+		logger.L().Debug("openai count_tokens: local estimate",
 			zap.Int64("account_id", account.ID),
 			zap.Int("estimated_input_tokens", estimated),
 		)
@@ -303,8 +307,17 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 		return nil
 	}
 
-	prepared, err := prepareOpenAIInputTokensCountRequest(body, account, defaultMappedModel)
+	prepared, err := prepareOpenAIInputTokensCountRequest(ctx, body, account, defaultMappedModel)
 	if err != nil {
+		if IsReasoningEffortPolicyDenied(err) {
+			MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			writeAnthropicCountTokensError(c, http.StatusForbidden, "forbidden_error", err.Error())
+			return err
+		}
+		if _, invalidEffort := err.(*openAIReasoningEffortValidationError); invalidEffort {
+			writeOpenAIProtocolValidationError(c, err, true)
+			return err
+		}
 		writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", userfacing.FailedToParseBody)
 		return err
 	}
@@ -405,6 +418,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 }
 
 func prepareOpenAIInputTokensCountRequest(
+	ctx context.Context,
 	body []byte,
 	account *Account,
 	defaultMappedModel string,
@@ -420,9 +434,35 @@ func prepareOpenAIInputTokensCountRequest(
 	billingModel := resolveOpenAIForwardModel(account, normalizedModel, strings.TrimSpace(defaultMappedModel))
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
 
-	responsesReq, err := apicompat.AnthropicToResponses(&anthropicReq)
+	// Match /messages admission against the effective model. The count endpoint
+	// must never send the reasoning preference or duplicate the input to do so.
+	if err := validateOpenAIMessagesEffortBeforePolicy(account, body, upstreamModel); err != nil {
+		return nil, err
+	}
+	anthropicReq.Model = upstreamModel
+	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, apicompat.AnthropicToResponsesOptions{
+		MinOutputTokens:                apicompat.DefaultMinMaxOutputTokens,
+		DeferReasoningEffortValidation: true,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic request to responses: %w", err)
+	}
+	if account.IsOpenAI() && responsesReq.Reasoning != nil {
+		effort := openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, responsesReq.Reasoning.Effort)
+		fields, err := json.Marshal(struct {
+			Model  string `json:"model"`
+			Effort string `json:"reasoning_effort"`
+		}{Model: upstreamModel, Effort: effort})
+		if err != nil {
+			return nil, err
+		}
+		fields, _, err = ApplyOpenAIReasoningEffortPolicyFromContext(withOpenAIAstraPolicySource(ctx, originalModel), fields)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateGPT61CompatRequest(fields, upstreamModel); err != nil {
+			return nil, err
+		}
 	}
 
 	return &openAIInputTokensCountPrepared{
@@ -488,7 +528,7 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	return req, nil
 }

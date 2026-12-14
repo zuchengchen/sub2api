@@ -90,6 +90,12 @@ func TestOAuthReliabilityContractNativeWSRecoveryRequiresUnstartedTurn(t *testin
 					require.NotNil(t, result)
 					require.Equal(t, 11, result.Usage.InputTokens)
 					require.Equal(t, 3, result.Usage.OutputTokens)
+					require.False(t, result.wsReplayInputExists)
+					if code == "previous_response_not_found" {
+						var missing *OpenAIContinuationContextError
+						require.ErrorAs(t, turnErr, &missing)
+						require.Equal(t, "previous_response_id", missing.Param)
+					}
 				} else if code == "previous_response_not_found" {
 					require.NoError(t, turnErr)
 					require.Equal(t, 2, dials, "existing unused-anchor recovery remains available")
@@ -103,6 +109,22 @@ func TestOAuthReliabilityContractNativeWSRecoveryRequiresUnstartedTurn(t *testin
 			})
 		}
 	}
+}
+
+func TestOAuthReliabilityContractNativeWSStartedTurnRejectsMissingParent(t *testing.T) {
+	first := &openAIWSCaptureConn{events: [][]byte{
+		[]byte(`{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_contract","call_id":"call_contract","name":"lookup"}}`),
+		[]byte(`{"type":"error","error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"synthetic rejection"}}`),
+	}}
+	result, turnErr, dials := oauthReliabilityNativeBoundaryTurn(t, []openAIWSClientConn{first}, true, nil)
+	var missing *OpenAIContinuationContextError
+	require.ErrorAs(t, turnErr, &missing)
+	require.Equal(t, "previous_response_id", missing.Param)
+	require.Nil(t, result, "unmetered progress must not produce estimated usage")
+	require.Equal(t, 1, dials)
+	first.mu.Lock()
+	defer first.mu.Unlock()
+	require.Len(t, first.writes, 2, "only the anchor and the started turn may run")
 }
 
 // The gin request can be canceled independently while the WS lifecycle remains
@@ -124,6 +146,7 @@ func TestOAuthReliabilityContractNativeWSCanceledTurnDoesNotRecover(t *testing.T
 			first.mu.Unlock()
 			wantWrites := 1
 			if code == "previous_response_not_found" {
+				require.ErrorIs(t, turnErr, context.Canceled)
 				wantWrites++ // the successful turn establishing connection affinity
 			}
 			require.Equal(t, wantWrites, writes)
@@ -208,7 +231,10 @@ func oauthReliabilityNativeBoundaryTurnWithAccount(t *testing.T, conns []openAIW
 		} else {
 			c.Request = r.WithContext(requestCtx)
 		}
-		serverDone <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, account.GetOpenAIAccessToken(), body, &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, turnErr error) { outcomes <- outcome{result, turnErr} }})
+		serverDone <- svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, account.GetOpenAIAccessToken(), body, &OpenAIWSIngressHooks{
+			ClientLifecycleContext: ctx,
+			AfterTurn:              func(_ int, result *OpenAIForwardResult, turnErr error) { outcomes <- outcome{result, turnErr} },
+		})
 	}))
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

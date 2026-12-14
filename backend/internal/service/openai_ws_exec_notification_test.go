@@ -240,7 +240,7 @@ func TestWSHTTPBridgeExecNotificationToolConversion(t *testing.T) {
 				})
 			}
 			var events [][]byte
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", body, len(body), "gpt-6-astra", "", "", "", "", 1, func(event []byte) error {
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture", body, len(body), "gpt-6-astra", "", "", "", "", 1, nil, func(event []byte) error {
 				events = append(events, event)
 				return nil
 			})

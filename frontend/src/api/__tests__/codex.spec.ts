@@ -33,6 +33,15 @@ describe('Codex models API', () => {
     )
   })
 
+  it('preserves explicit client negotiation without requiring it for downloads', () => {
+    expect(buildCodexModelsManifestUrl('https://example.com/v1', '0.200.1')).toBe(
+      'https://example.com/v1/models?client_version=0.200.1'
+    )
+    expect(buildCodexModelsManifestUrl('https://example.com/v1', '')).toBe(
+      'https://example.com/v1/models?format=codex'
+    )
+  })
+
   it.each([
     ['https://example.com', 'https://example.com/v1/models'],
     ['https://example.com/api/v1/', 'https://example.com/api/v1/models'],
@@ -102,6 +111,15 @@ describe('Codex models API', () => {
 
     await expect(fetchCodexModelsManifest('https://example.com/v1', 'sk-user-test'))
       .rejects.toThrow('valid manifest')
+  })
+
+  it('rejects an upstream error instead of downloading a synthetic catalog', async () => {
+    const text = vi.fn()
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 502, text }))
+
+    await expect(fetchCodexModelsManifest('https://example.com/api/v1', 'sk-test'))
+      .rejects.toThrow('status 502')
+    expect(text).not.toHaveBeenCalled()
   })
 
   it('measures UTF-8 response bytes before formatting the downloadable catalog', async () => {

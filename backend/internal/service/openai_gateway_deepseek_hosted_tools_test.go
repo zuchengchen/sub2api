@@ -21,7 +21,8 @@ func TestNormalizeDeepSeekResponsesRequestBodyStripsHostedTools(t *testing.T) {
 		"native": deepSeekNativeResponsesImageAccount(),
 		"mapped": openaiMappedDeepSeekResponsesImageAccount(),
 	} {
-		out := normalizeDeepSeekResponsesRequestBody(account, body)
+		out, err := normalizeDeepSeekResponsesRequestBody(account, body)
+		require.NoError(t, err)
 		types := gjson.GetBytes(out, "tools.#.type").Array()
 		require.Len(t, types, 2, name)
 		require.Equal(t, "function", types[0].String(), name)
@@ -34,7 +35,8 @@ func TestNormalizeDeepSeekResponsesRequestBodyDropsToolsAndChoiceWhenOnlyHosted(
 	t.Parallel()
 
 	body := []byte(`{"model":"deepseek-v4.1-flash","input":"hi","tools":[{"type":"web_search"}],"tool_choice":"required"}`)
-	out := normalizeDeepSeekResponsesRequestBody(deepSeekNativeResponsesImageAccount(), body)
+	out, err := normalizeDeepSeekResponsesRequestBody(deepSeekNativeResponsesImageAccount(), body)
+	require.NoError(t, err)
 	require.False(t, gjson.GetBytes(out, "tools").Exists())
 	require.False(t, gjson.GetBytes(out, "tool_choice").Exists())
 }
@@ -43,7 +45,8 @@ func TestNormalizeDeepSeekResponsesRequestBodyDropsHostedToolChoice(t *testing.T
 	t.Parallel()
 
 	body := []byte(`{"model":"deepseek-v4.1-flash","input":"hi","tools":[{"type":"function","name":"f"},{"type":"web_search"}],"tool_choice":{"type":"web_search"}}`)
-	out := normalizeDeepSeekResponsesRequestBody(deepSeekNativeResponsesImageAccount(), body)
+	out, err := normalizeDeepSeekResponsesRequestBody(deepSeekNativeResponsesImageAccount(), body)
+	require.NoError(t, err)
 	require.Equal(t, int64(1), gjson.GetBytes(out, "tools.#").Int())
 	require.False(t, gjson.GetBytes(out, "tool_choice").Exists())
 }
@@ -53,5 +56,7 @@ func TestNormalizeDeepSeekResponsesRequestBodyKeepsHostedToolsForOpenAI(t *testi
 
 	body := []byte(`{"model":"gpt-5","input":"hi","tools":[{"type":"web_search"}]}`)
 	openai := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
-	require.Equal(t, string(body), string(normalizeDeepSeekResponsesRequestBody(openai, body)))
+	out, err := normalizeDeepSeekResponsesRequestBody(openai, body)
+	require.NoError(t, err)
+	require.Equal(t, string(body), string(out))
 }
