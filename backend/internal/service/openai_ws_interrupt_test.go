@@ -658,7 +658,7 @@ func TestBillingNativeWSRejectInvalidInterruptKeepsMeteredProgress(t *testing.T)
 func TestBillingNativeWSOverloadNeutralTurn(t *testing.T) {
 	h := newNativeInterruptHarness(t)
 	h.begin(t)
-	h.upstream.events <- []byte(overloadBillingFailed(`{"input_tokens":31,"output_tokens":0}`))
+	h.upstream.events <- []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."},"usage":{"input_tokens":31,"output_tokens":0}}}`)
 	require.Equal(t, "response.failed", gjson.GetBytes(h.read(t), "type").String())
 	out := h.outcome(t)
 	require.NotNil(t, out.result)
