@@ -194,6 +194,12 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeAnthropicError)
+	if failure, ok := err.(*ccOverloadFailure); ok {
+		return s.finishCCOverload(c, resp, account, failure, openAIModelErrorMessages, &OpenAIForwardResult{
+			Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			ReasoningEffort: reasoningEffort, ServiceTier: serviceTier, Duration: time.Since(startTime),
+		}, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +271,13 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	scan := s.scanCCStream(c, resp, account, upstreamModel, "openai messages chat fallback", requestID, startTime, emitChunk)
 	usage := scan.Usage
 
+	if failure, ok := scan.Err.(*ccOverloadFailure); ok {
+		return s.finishCCOverload(c, resp, account, failure, openAIModelErrorMessages, &OpenAIForwardResult{
+			Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			ReasoningEffort: reasoningEffort, ServiceTier: serviceTier, Duration: time.Since(startTime),
+			Stream: true, FirstTokenMs: scan.FirstTokenMs, ClientDisconnect: clientDisconnected,
+		}, nil)
+	}
 	if scan.Err != nil {
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete

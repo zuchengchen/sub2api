@@ -221,20 +221,15 @@ func newTestGatewayHandlerWithSchedulerCache(t *testing.T, group *service.Group,
 	return h, cleanup
 }
 
-func TestGatewayHandlerMessages_InterceptWarmup_MixedSchedulingV1(t *testing.T) {
-	gin.SetMode(gin.TestMode)
+const warmupClaudeRequest = `{
+		"model": "claude-sonnet-4-5",
+		"max_tokens": 256,
+		"messages": [{"role":"user","content":[{"type":"text","text":"Warmup"}]}]
+	}`
 
-	groupID := int64(2001)
-	accountID := int64(1001)
-
-	group := &service.Group{
-		ID:       groupID,
-		Hydrated: true,
-		Platform: service.PlatformAnthropic, // /v1/messages（Claude兼容）入口
-		Status:   service.StatusActive,
-	}
-
-	account := &service.Account{
+// 显式声明模型，不依赖其他测试加载全局 Grok 跨客户端映射的顺序。
+func newWarmupGrokAccount(accountID, groupID int64) *service.Account {
+	return &service.Account{
 		ID:       accountID,
 		Name:     "ag-1",
 		Platform: service.PlatformGrok,
@@ -242,9 +237,7 @@ func TestGatewayHandlerMessages_InterceptWarmup_MixedSchedulingV1(t *testing.T) 
 		Credentials: map[string]any{
 			"access_token":              "tok_xxx",
 			"intercept_warmup_requests": true,
-		},
-		Extra: map[string]any{
-			"mixed_scheduling": true, // 关键：允许被 anthropic 分组混合调度选中
+			"model_mapping":             map[string]any{"claude-sonnet-4-5": "grok-4.6"},
 		},
 		Concurrency:   1,
 		Priority:      1,
@@ -252,18 +245,54 @@ func TestGatewayHandlerMessages_InterceptWarmup_MixedSchedulingV1(t *testing.T) 
 		Schedulable:   true,
 		AccountGroups: []service.AccountGroup{{AccountID: accountID, GroupID: groupID}},
 	}
+}
 
+func TestGatewayHandlerMessages_InterceptWarmup_MixedSchedulingV1(t *testing.T) {
+	// 跨平台预热走显式授权的 composite 候选池。快照按平台分桶，
+	// 只有 Grok 账号声明了这个模型。
+	accountID := int64(1001)
+	account := newWarmupGrokAccount(accountID, 41011)
+	h := newCompositePoolMessagesHarness(t, []*service.Account{account})
+	c, rec := h.newRequest(t, "/v1/messages", warmupClaudeRequest, service.PlatformAnthropic, service.PlatformGrok)
+	h.handler.Messages(c)
+	require.Empty(t, h.openAIUpstream.snapshot())
+	require.Empty(t, h.gwUpstream.snapshot())
+	require.Empty(t, h.usageRepo.snapshot())
+	require.Equal(t, 200, rec.Code)
+
+	// 从 Handler 的调度结果确认选中了池内的 Grok 账号。
+	selected, ok := c.Get(opsAccountIDKey)
+	require.True(t, ok)
+	require.Equal(t, accountID, selected)
+
+	var resp map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.True(t, strings.HasPrefix(resp["id"].(string), "msg_01"))
+	require.Equal(t, "claude-sonnet-4-5", resp["model"])
+
+	content, ok := resp["content"].([]any)
+	require.True(t, ok)
+	require.Len(t, content, 1)
+	first, ok := content[0].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "New Conversation", first["text"])
+}
+
+func TestGatewayHandlerMessages_SchedulingRejectsRetiredWarmupFlag(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	groupID := int64(2001)
+	group := &service.Group{ID: groupID, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	// 模拟陈旧快照把 Grok 账号放进 Anthropic 桶。即便账号显式支持模型，
+	// 历史 mixed_scheduling 标志也不授予跨平台权限。
+	account := newWarmupGrokAccount(1001, groupID)
+	account.Extra = map[string]any{"mixed_scheduling": true}
 	h, cleanup := newTestGatewayHandler(t, group, []*service.Account{account})
 	defer cleanup()
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 
-	body := []byte(`{
-		"model": "claude-sonnet-4-5",
-		"max_tokens": 256,
-		"messages": [{"role":"user","content":[{"type":"text","text":"Warmup"}]}]
-	}`)
+	body := []byte(warmupClaudeRequest)
 	req := httptest.NewRequest("POST", "/v1/messages", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(context.WithValue(req.Context(), ctxkey.Group, group))
@@ -287,24 +316,10 @@ func TestGatewayHandlerMessages_InterceptWarmup_MixedSchedulingV1(t *testing.T) 
 
 	h.Messages(c)
 
-	require.Equal(t, 200, rec.Code)
-
-	// 断言：确实选中了混合调度的 grok 账号（不是纯函数测试，而是从 Handler 里验证调度结果）
-	selected, ok := c.Get(opsAccountIDKey)
-	require.True(t, ok)
-	require.Equal(t, accountID, selected)
-
-	var resp map[string]any
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.True(t, strings.HasPrefix(resp["id"].(string), "msg_01"))
-	require.Equal(t, "claude-sonnet-4-5", resp["model"])
-
-	content, ok := resp["content"].([]any)
-	require.True(t, ok)
-	require.Len(t, content, 1)
-	first, ok := content[0].(map[string]any)
-	require.True(t, ok)
-	require.Equal(t, "New Conversation", first["text"])
+	require.Equal(t, 503, rec.Code)
+	_, selected := c.Get(opsAccountIDKey)
+	require.False(t, selected)
+	require.NotContains(t, rec.Body.String(), "New Conversation")
 }
 
 func TestGatewayHandlerMessages_InterceptWarmup_ForcePlatform(t *testing.T) {
@@ -328,6 +343,7 @@ func TestGatewayHandlerMessages_InterceptWarmup_ForcePlatform(t *testing.T) {
 		Credentials: map[string]any{
 			"access_token":              "tok_xxx",
 			"intercept_warmup_requests": true,
+			"model_mapping":             map[string]any{"claude-sonnet-4-5": "grok-4.6"},
 		},
 		Concurrency:   1,
 		Priority:      1,

@@ -366,9 +366,8 @@ type ccStreamScanState struct {
 	FirstTokenMs *int
 	// SawDone 表示上游发出了 [DONE] 哨兵。
 	SawDone bool
-	// Err 为 scanner 读错误（客户端 context 取消不属于此类，会原样带出）。
-	// 非 nil 时调用方必须跳过 finalize 并返回 usage-incomplete 错误，避免
-	// 把上游截断伪装成正常收尾。
+	// Err 为流内过载或 scanner 读错误。调用方必须跳过成功终态，
+	// 分别处理过载结算和普通上游截断。
 	Err error
 }
 
@@ -389,7 +388,8 @@ func (s *OpenAIGatewayService) scanCCStream(
 ) ccStreamScanState {
 	var st ccStreamScanState
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	billing := ccOverloadFailure{openAIOverloadBilling: newOpenAIOverloadBilling(account)}
+	scanner := s.newUpstreamSSEScanner(resp.Body, billing.scannerHeaders(resp.Header))
 	for scanner.Scan() {
 		line := scanner.Text()
 		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
@@ -414,6 +414,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 			observer.ObserveOpenAI([]byte(payload), "")
 		}
 
+		if billing.observeChunk(payload) {
+			billing.drainUsage(scanner, resp.Body)
+			st.Err = &billing
+			return st
+		}
 		if u := extractCCStreamUsage(payload); u != nil {
 			st.Usage = *u
 		}
@@ -426,7 +431,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 			continue
 		}
-		if st.FirstTokenMs == nil && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk) {
+		if st.FirstTokenMs == nil && (billing.effectiveOutput || (!billing.enabled && !isOpenAIChatUsageOnlyStreamChunk(payload) && chatChunkStartsResponsesOutput(&chunk))) {
 			ms := int(time.Since(startTime).Milliseconds())
 			st.FirstTokenMs = &ms
 		}
@@ -471,6 +476,12 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		return nil, OpenAIUsage{}, fmt.Errorf("read upstream body: %w", err)
 	}
 
+	if failure := ccJSONOverload(account, respBody); failure != nil {
+		if observer := upstreamResponseModelObserverFromContext(c); observer != nil {
+			observer.ObserveOpenAI(respBody, "")
+		}
+		return nil, OpenAIUsage{}, failure
+	}
 	// Ollama Cloud DeepSeek 出站：在解析成结构体之前把 message/delta 里的
 	// reasoning/thinking 归一化成 reasoning_content，让协议转换器看到与官方
 	// DeepSeek 完全一致的形态。
@@ -504,4 +515,152 @@ func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, 
 			"message": message,
 		},
 	})
+}
+
+// ccOverloadFailure carries only the settlement evidence, never the provider's
+// raw error message. The typed Chat decoders have no error field, so both
+// converted routes must intercept a 200 rejection before decoding choices.
+type ccOverloadFailure struct {
+	openAIOverloadBilling
+	responseID string
+}
+
+func (*ccOverloadFailure) Error() string { return "upstream chat response overloaded" }
+
+func (b *ccOverloadFailure) scannerHeaders(headers http.Header) http.Header {
+	// Opt into JSON-on-stream error detection only for eligible accounts.
+	if !b.enabled {
+		return nil
+	}
+	return headers
+}
+
+func ccJSONOverload(account *Account, body []byte) *ccOverloadFailure {
+	billing := openAIHTTPOverloadEvidence(account, body)
+	if billing == nil {
+		return nil
+	}
+	return &ccOverloadFailure{openAIOverloadBilling: *billing, responseID: firstNonEmpty(gjson.GetBytes(body, "response.id").Str, gjson.GetBytes(body, "id").Str)}
+}
+
+// Keep progressive usage independent of the successful Chat decoder. Even an
+// invalid usage counter can prevent that decoder from accepting an error frame.
+func (b *ccOverloadFailure) observeChunk(payload string) bool {
+	if !b.enabled {
+		return false
+	}
+	escaped := strings.Contains(payload, `\u`)
+	if escaped || strings.Contains(payload, `"error"`) || strings.Contains(payload, `"code"`) || strings.Contains(payload, `"message"`) {
+		b.observe([]byte(payload), "error")
+		if b.overloaded {
+			b.responseID = firstNonEmpty(gjson.Get(payload, "response.id").Str, gjson.Get(payload, "id").Str, b.responseID)
+			return true
+		}
+	} else if strings.Contains(payload, `"usage"`) {
+		// Chat reports usage at the top level. Ignore echoed data.usage.
+		b.observeUsage([]byte(payload), "error")
+	}
+	if !b.effectiveOutput {
+		b.effectiveOutput = openAIRawChatEffectiveOutput(payload)
+	}
+	return false
+}
+
+// Some providers send the final usage-only chunk after the error. Drain until
+// [DONE] or a short deadline, without exposing further bytes to the client or
+// allowing the conversion state machines to synthesize successful terminals.
+func (b *ccOverloadFailure) drainUsage(scanner *bufio.Scanner, body io.ReadCloser) {
+	closed := make(chan struct{})
+	timer := time.AfterFunc(openAIWSErrorSettlementTimeout, func() {
+		defer close(closed)
+		_ = body.Close()
+	})
+	defer func() {
+		if !timer.Stop() {
+			<-closed
+		}
+	}()
+	for scanner.Scan() {
+		payload, ok := extractOpenAISSEDataLine(scanner.Text())
+		if !ok {
+			continue
+		}
+		payload = strings.TrimSpace(payload)
+		if payload == "[DONE]" {
+			break
+		}
+		if strings.Contains(payload, `"usage"`) || strings.Contains(payload, `\u`) {
+			b.observeUsage([]byte(payload), "error")
+		}
+	}
+}
+
+func (s *OpenAIGatewayService) finishCCOverload(
+	c *gin.Context,
+	resp *http.Response,
+	account *Account,
+	failure *ccOverloadFailure,
+	protocol string,
+	partial *OpenAIForwardResult,
+	state *apicompat.ChatCompletionsToResponsesStreamState,
+) (*OpenAIForwardResult, error) {
+	const message = "Upstream is overloaded"
+	const status = http.StatusServiceUnavailable
+	requestID := resp.Header.Get("x-request-id")
+	// Log only known fields even when verbose upstream diagnostics are enabled.
+	s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", []byte(`{"error":{"code":"server_is_overloaded"}}`), message, failure.diagnostic(false))
+	MarkResponseCommitted(c)
+	if partial.Stream {
+		MarkOpsStreamFailure(c, "upstream_error", "server_is_overloaded", message, status)
+		if !partial.ClientDisconnect {
+			StopOpenAICompactSSEKeepaliveCommitted(c)
+			if !c.Writer.Written() {
+				s.newStreamHeaderWriter(c, resp.Header)()
+			}
+			var frame string
+			switch protocol {
+			case openAIModelErrorMessages:
+				frame = buildAnthropicStreamErrorSSE("overloaded_error", message)
+			case openAIModelErrorResponses:
+				// Continue the response ID and sequence already seen by the client.
+				frame, _ = apicompat.ResponsesEventToSSE(apicompat.ResponsesStreamEvent{
+					Type: "response.failed", SequenceNumber: state.SequenceNumber,
+					Response: &apicompat.ResponsesResponse{
+						ID: state.ResponseID, Object: "response", CreatedAt: state.Created, Model: state.Model,
+						Status: "failed", Output: []apicompat.ResponsesOutput{},
+						Error: &apicompat.ResponsesError{Code: openAICapacityShedRetryableClientCode, Message: message},
+					},
+				})
+			default:
+				data, _ := json.Marshal(gin.H{"error": gin.H{"code": openAICapacityShedRetryableClientCode, "type": "upstream_error", "message": message}})
+				frame = "data: " + string(data) + "\n\n"
+			}
+			if _, err := c.Writer.WriteString(frame); err != nil {
+				partial.ClientDisconnect = true
+			} else {
+				c.Writer.Flush()
+			}
+		}
+	} else {
+		switch protocol {
+		case openAIModelErrorMessages:
+			writeAnthropicCompatError(c, status, "overloaded_error", message)
+		case openAIModelErrorResponses:
+			writeOpenAIResponsesErrorJSON(c, status, gin.H{"error": gin.H{"type": "upstream_error", "message": message}})
+		default:
+			writeChatCompletionsCompatError(c, status, "upstream_error", message)
+		}
+	}
+	if failure.skipEstimate() {
+		return nil, failure
+	}
+	partial.RequestID, partial.ResponseID = firstNonEmpty(requestID, failure.responseID), failure.responseID
+	partial.UpstreamResponseModel = observedUpstreamResponseModel(c)
+	partial.UpstreamResponseModelConflict = observedUpstreamResponseModelConflict(c)
+	partial.UpstreamResponseServiceTier = observedUpstreamResponseServiceTier(c)
+	partial.ServiceTier = resolvedOpenAIUpstreamServiceTier(c, partial.ServiceTier)
+	partial.UpstreamEndpoint, partial.UpstreamTerminalEvent = grokChatRawEndpoint, "response.failed"
+	partial.ResponseHeaders, partial.UpstreamHeaders = cloneHeader(resp.Header), cloneHeader(resp.Header)
+	partial.Usage = failure.metered
+	return partial, failure
 }

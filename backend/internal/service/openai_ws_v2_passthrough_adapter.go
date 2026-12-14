@@ -1308,6 +1308,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if account.Platform == PlatformOpenAI {
 		upstreamFrames = missingContext
 	}
+	turnBilling := newOpenAIOverloadBilling(account)
 	relayInput := openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1373,6 +1374,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,
 				}
+				turnResult.ProviderOverloaded = turnBilling.overloaded && !turnResult.SucceededForScheduling()
+				if turnResult.ProviderOverloaded {
+					turnBilling.recordWS(c, account, handshakeHeaders.Get("x-request-id"), &turnResult.Usage)
+				}
+				turnBilling = newOpenAIOverloadBilling(account)
 				// A successful terminal supersedes a held error. Keep the real
 				// usage even if that terminal itself omitted the counters.
 				if missingContext.pending.seen && openAIUsageHasTokens(&missingContext.heldUsage) && !openAIUsageHasTokens(&turnResult.Usage) {
@@ -1498,6 +1504,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				turnBilling.observe(payload, eventType)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}

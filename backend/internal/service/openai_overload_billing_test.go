@@ -492,3 +492,187 @@ func TestOverloadBillingBareErrorBoundedWithoutEOF(t *testing.T) {
 	require.GreaterOrEqual(t, time.Since(start), openAIWSErrorSettlementTimeout)
 	require.Less(t, time.Since(start), 4*time.Second)
 }
+
+// Exercise the public forwards. All three clients can target the same raw
+// Chat endpoint. A 200 error must be classified before the typed Chat decoder
+// drops its error field or coerces a malformed usage value.
+func TestOverloadBillingRawChatHTTP200(t *testing.T) {
+	const (
+		failure    = `{"error":{"code":"server_is_overloaded","message":"synthetic-private"}`
+		role       = `{"id":"chatcmpl-synthetic","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}`
+		text       = `{"id":"chatcmpl-synthetic","choices":[{"index":0,"delta":{"content":"partial answer"}}]}`
+		usage      = `{"prompt_tokens":39,"completion_tokens":0}`
+		usageFrame = `{"choices":[],"usage":` + usage + `}`
+		invalid    = `,"usage":{"prompt_tokens":"81","completion_tokens":9}}`
+	)
+	for _, path := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+		for _, tc := range []struct {
+			name             string
+			stream           bool
+			body             string
+			frames           []string
+			source, decision string
+			visible          bool
+		}{
+			{"json_metered", false, failure + `,"usage":` + usage + `}`, nil, "upstream", "metered", false},
+			{"json_absent", false, failure + "}", nil, "absent", "skip_estimate", false},
+			{"json_zero", false, failure + `,"usage":{"prompt_tokens":0}}`, nil, "upstream_zero", "skip_estimate", false},
+			{"json_invalid", false, failure + invalid, nil, "invalid", "skip_estimate", false},
+			{"stream_multiline_json", true, failure + ",\n\"usage\":" + usage + "}", nil, "upstream", "metered", false},
+			{"sse_embedded", true, "", []string{role, failure + `,"usage":` + usage + `}`, "[DONE]"}, "upstream", "metered", false},
+			{"sse_after_error", true, "", []string{failure + "}", usageFrame, "[DONE]"}, "upstream", "metered", false},
+			{"sse_prior_usage", true, "", []string{usageFrame, failure + invalid, "[DONE]"}, "upstream", "metered", false},
+			{"sse_invalid", true, "", []string{role, failure + invalid, "[DONE]"}, "invalid", "skip_estimate", false},
+			{"sse_echo", true, "", []string{role, failure + `,"data":{"usage":` + usage + `}}`, "[DONE]"}, "absent", "skip_estimate", false},
+			{"sse_absent", true, "", []string{role, failure + "}", "[DONE]"}, "absent", "skip_estimate", false},
+			{"sse_partial", true, "", []string{text, failure + "}", "[DONE]"}, "absent", "preserve_partial", true},
+			{"sse_partial_metered", true, "", []string{text, failure + "}", usageFrame, "[DONE]"}, "upstream", "metered", true},
+			{"json_success", false, `{"id":"chatcmpl-synthetic","object":"chat.completion","model":"gpt-5.5","choices":[{"index":0,"message":{"role":"assistant","content":"server_is_overloaded"},"finish_reason":"stop"}],"usage":` + usage + `}`, nil, "", "", true},
+			{"sse_success", true, "", []string{role, `{"id":"chatcmpl-synthetic","choices":[{"index":0,"delta":{"content":"server_is_overloaded"},"finish_reason":"stop"}]}`, usageFrame, "[DONE]"}, "", "", true},
+		} {
+			t.Run(strings.TrimPrefix(path, "/v1/")+"/"+tc.name, func(t *testing.T) {
+				resp := overloadBillingResponse(tc.frames...)
+				if tc.body != "" {
+					resp.Header.Set("Content-Type", "application/json; charset=utf-8")
+					resp.Body = io.NopCloser(strings.NewReader(tc.body))
+				}
+				resp.Header.Set("x-request-id", "synthetic-200")
+				upstream := &httpUpstreamRecorder{resp: resp}
+				svc := newOpenAIImageGenerationControlTestService(upstream)
+				svc.cfg.Gateway.LogUpstreamErrorBody = true
+				c, rec := newOpenAIImageGenerationControlTestContext(true, "synthetic-audit")
+				c.Request.URL.Path = path
+				account := newOpenAIImageGenerationControlTestAccount()
+				account.Extra = map[string]any{"openai_responses_supported": false}
+				stream := "false"
+				if tc.stream {
+					stream = "true"
+				}
+				chat := []byte(`{"model":"gpt-5.5","max_tokens":32,"messages":[{"role":"user","content":"synthetic request"}],"stream":` + stream + `}`)
+				var result *OpenAIForwardResult
+				var err error
+				switch path {
+				case "/v1/messages":
+					result, err = svc.ForwardAsAnthropic(c.Request.Context(), c, account, chat, "", "")
+				case "/v1/responses":
+					result, err = svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.5","input":"synthetic request","stream":`+stream+`}`))
+				default:
+					result, err = svc.ForwardAsChatCompletions(c.Request.Context(), c, account, chat, "", "")
+				}
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "/v1/chat/completions", upstream.requests[0].URL.Path)
+				wire := rec.Body.String()
+				if tc.decision == "" {
+					require.NoError(t, err)
+					require.NotNil(t, result)
+					require.Equal(t, 39, result.Usage.InputTokens)
+					require.Contains(t, wire, "server_is_overloaded")
+					require.NotContains(t, wire, "response.failed")
+					require.NotContains(t, wire, "event: error")
+					if tc.stream {
+						require.NotNil(t, result.FirstTokenMs)
+						require.Contains(t, wire, map[string]string{"/v1/responses": "response.completed", "/v1/messages": "message_stop", "/v1/chat/completions": "[DONE]"}[path])
+					}
+					return
+				}
+				require.Error(t, err)
+				var replay *UpstreamFailoverError
+				require.False(t, errors.As(err, &replay))
+				require.True(t, IsResponseCommitted(c))
+				require.NotContains(t, err.Error(), "synthetic-private")
+				require.NotContains(t, wire, "synthetic-private")
+				require.NotContains(t, wire, "response.completed")
+				require.NotContains(t, wire, "message_stop")
+				require.NotContains(t, wire, "[DONE]")
+				require.Contains(t, wire, "Upstream is overloaded")
+				require.Equal(t, tc.visible, strings.Contains(wire, "partial answer"))
+				if tc.stream {
+					require.Equal(t, http.StatusOK, rec.Code)
+					require.Contains(t, rec.Header().Get("Content-Type"), "text/event-stream")
+					terminal := map[string]string{"/v1/responses": "event: response.failed", "/v1/messages": "event: error", "/v1/chat/completions": `"type":"upstream_error"`}[path]
+					require.Equal(t, 1, strings.Count(wire, terminal))
+				} else {
+					require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+					if path == "/v1/messages" {
+						require.JSONEq(t, `{"type":"error","error":{"type":"overloaded_error","message":"Upstream is overloaded"}}`, wire)
+					} else {
+						require.JSONEq(t, `{"error":{"type":"upstream_error","message":"Upstream is overloaded"}}`, wire)
+					}
+				}
+				events := oauthReplayOpsEvents(t, c)
+				require.Len(t, events, 1)
+				require.NotContains(t, events[0].Message+events[0].Detail, "synthetic-private")
+				require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: tc.source, Decision: tc.decision, EffectiveOutput: tc.visible}, events[0].Billing)
+				if tc.decision == "skip_estimate" {
+					require.Nil(t, result)
+					return
+				}
+				require.NotNil(t, result)
+				require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
+				require.Equal(t, "synthetic-200", result.RequestID)
+				require.Equal(t, "/v1/chat/completions", result.UpstreamEndpoint)
+				require.Equal(t, tc.stream, result.Stream)
+				require.Equal(t, tc.visible, result.FirstTokenMs != nil)
+				if tc.source == "upstream" {
+					require.Equal(t, 39, result.Usage.InputTokens)
+				} else {
+					require.Zero(t, result.Usage.InputTokens)
+				}
+				require.Zero(t, result.Usage.OutputTokens)
+			})
+		}
+	}
+}
+
+func TestOverloadBillingRawChatBoundedWithoutEOF(t *testing.T) {
+	c, rec := newOpenAIImageGenerationControlTestContext(true, "synthetic-audit")
+	svc := &OpenAIGatewayService{cfg: &config.Config{}}
+	r, w := io.Pipe()
+	defer r.Close()
+	defer w.Close()
+	resp := overloadBillingResponse()
+	resp.Body = r
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(w, "data: "+`{"error":{"code":"server_is_overloaded"}}`+"\n\ndata: "+`{"choices":[],"usage":{"prompt_tokens":17}}`+"\n\n")
+		done <- err
+	}()
+	guard := time.AfterFunc(5*time.Second, func() { _ = w.CloseWithError(io.ErrUnexpectedEOF) })
+	defer guard.Stop()
+	start := time.Now()
+	result, err := svc.streamRawChatCompletions(c, resp, newOpenAIImageGenerationControlTestAccount(), "gpt-5.5", "gpt-5.5", "gpt-5.5", nil, nil, start, len(overloadBillingPrompt))
+	require.NoError(t, <-done)
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 17, result.Usage.InputTokens)
+	require.Nil(t, result.FirstTokenMs)
+	require.Contains(t, rec.Body.String(), "Upstream is overloaded")
+	require.Less(t, time.Since(start), 4*time.Second)
+}
+
+func TestOverloadBillingExecutedToolBlocksHTTPReplay(t *testing.T) {
+	for _, route := range []string{"responses", "passthrough"} {
+		t.Run(route, func(t *testing.T) {
+			const payload = `{"error":{"code":"server_is_overloaded"},"response":{"output":[{"type":"function_call","name":"synthetic"}]}}`
+			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(payload))}}
+			svc := newOpenAIImageGenerationControlTestService(upstream)
+			c, _ := newOpenAIImageGenerationControlTestContext(true, "synthetic-audit")
+			account := newOpenAIImageGenerationControlTestAccount()
+			account.Extra = map[string]any{"openai_passthrough": route == "passthrough", "openai_responses_supported": true}
+			start := OpenAIAttemptEvents(c)
+			result, err := svc.Forward(c.Request.Context(), c, account, []byte(`{"model":"gpt-5.5","input":"synthetic request"}`))
+			require.Error(t, err)
+			var retry *UpstreamFailoverError
+			require.False(t, errors.As(err, &retry))
+			require.Len(t, upstream.requests, 1)
+			if result != nil {
+				require.False(t, openAIUsageHasTokens(&result.Usage))
+			}
+			require.True(t, OpenAIAttemptOverloaded(c, start, account.ID))
+			require.False(t, OpenAIAttemptOverloaded(c, start, account.ID+1))
+			require.False(t, OpenAIAttemptOverloaded(c, OpenAIAttemptEvents(c), account.ID))
+			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{AccountID: account.ID, Kind: "http_error"})
+			require.False(t, OpenAIAttemptOverloaded(c, start, account.ID))
+		})
+	}
+}

@@ -982,3 +982,40 @@ func TestPassthroughLifecycle_CapacityShedSanitizesErrorCodeAndStripsRetryAfter(
 	require.False(t, gjson.GetBytes(failedFrame, "response.error.headers").Exists())
 	require.NotContains(t, string(failedFrame), "retry-after")
 }
+
+func TestBillingPassthroughOverloadAuditAndScheduling(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	upstream := newStagedPassthroughConn()
+	upstream.Send(`{"type":"response.created","response":{"id":"resp_overload","model":"gpt-5.1"}}`)
+	upstream.Send(`{"type":"response.failed","response":{"id":"resp_overload","status":"failed","error":{"code":"server_is_overloaded"},"usage":{"input_tokens":31,"output_tokens":0}}}`)
+	account := passthroughLifecycleAccount()
+	type observation struct {
+		result  *OpenAIForwardResult
+		audited bool
+	}
+	outcomes := make(chan observation, 2)
+	server, _ := startPassthroughLifecycleServerWithHooks(t, ctx, newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream), account, func(c *gin.Context) *OpenAIWSIngressHooks {
+		return &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) {
+			outcomes <- observation{result, OpenAIAttemptOverloaded(c, 0, account.ID)}
+		}}
+	})
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	for _, event := range []string{"response.created", "response.failed"} {
+		frame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.Equal(t, event, gjson.GetBytes(frame, "type").String())
+	}
+	select {
+	case out := <-outcomes:
+		require.True(t, out.audited)
+		require.NotNil(t, out.result)
+		require.True(t, out.result.ProviderOverloaded)
+		require.False(t, out.result.SucceededForScheduling())
+		require.Equal(t, 31, out.result.Usage.InputTokens)
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing failed turn")
+	}
+}

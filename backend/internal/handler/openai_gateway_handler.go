@@ -1054,6 +1054,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		forwardStart := time.Now()
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
+		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		// 跨 passthrough 边界的 failover：从 Kiro 等透传账号切到 Bedrock 等非透传账号前，
 		// 从不可变的 canonical forwardBody 派生本次尝试 body 并整块剔除上游私有的加密
@@ -1311,7 +1312,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if schedulingSucceeded && result != nil {
 					schedulingFirstToken = result.FirstTokenMs
 				}
-				if !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
+				if !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, attemptForwardModel, requireCompact, result), schedulingSucceeded, schedulingFirstToken, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -1831,6 +1832,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// 应用渠道模型映射到请求体；池请求按选中平台的渠道映射从 canonical body
 		// 派生本次 attempt 的 body：公开模型 → 选中平台渠道映射 → 账号 model_mapping。
 		forwardBody := mappedBodyForMessages(attemptPolicyMsg.Mapping.Mapped, attemptPolicyMsg.Mapping.MappedModel)
+		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		queueReselection.enabled = false
 		result, err := func() (*service.OpenAIForwardResult, error) {
@@ -2003,7 +2005,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					submitMessagesUsage(result)
 					return
 				}
-				if !service.OpenAIRequestModelRejected(c) {
+				if !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && !service.OpenAIRequestModelRejected(c) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
 				}
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
@@ -3888,6 +3890,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Passthrough rejects overlapping response.create frames, so one immutable
 		// turn-tagged slot preserves the exact mapping used for the in-flight request.
 		var turnChannelMapping atomic.Pointer[openAIWSTurnChannelMappingSnapshot]
+		var overloadedTurnFailed atomic.Bool
 		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: wsAttemptMapping})
 		// turn 级定价：首轮回退到 TurnStarted 的所属 turn 时刻；后续 turn 由
 		// BeforeTurn 重新冻结 pricingAt 并按最新门复核当前账号。
@@ -4071,6 +4074,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return checkSimpleModeTurnBilling(wsAttemptCtx)
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				overloadedTurnFailed.Store(turnErr != nil && result != nil && result.ProviderOverloaded)
 				if cacheTurns != nil {
 					cacheTurns.finishTurn(turn, result, turnErr)
 				}
@@ -4221,6 +4225,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			hooks.SkipInitialEdgeBridge = skipInitialEdgeBridge
 			skipInitialEdgeBridge = true
+			overloadedTurnFailed.Store(false)
+			attemptStart := service.OpenAIAttemptEvents(c)
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if cacheTurns != nil {
 				cacheTurns.lastErr = err
@@ -4345,7 +4351,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 
-			if shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
+			if !overloadedTurnFailed.Load() && !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsAttemptModel, false, nil), false, nil, err)
 			}
 			closeStatus, closeReason := summarizeWSCloseErrorForLog(err)

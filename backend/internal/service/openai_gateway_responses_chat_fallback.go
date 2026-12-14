@@ -221,6 +221,12 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	ccResp, usage, err := s.readCCUpstreamJSONResponse(c, resp, account, upstreamModel, writeOpenAIResponsesFallbackError)
+	if failure, ok := err.(*ccOverloadFailure); ok {
+		return s.finishCCOverload(c, resp, account, failure, openAIModelErrorResponses, &OpenAIForwardResult{
+			Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			ReasoningEffort: reasoningEffort, ServiceTier: serviceTier, Duration: time.Since(startTime),
+		}, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -307,6 +313,13 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		writeEvents(events)
 	})
 
+	if failure, ok := scan.Err.(*ccOverloadFailure); ok {
+		return s.finishCCOverload(c, resp, account, failure, openAIModelErrorResponses, &OpenAIForwardResult{
+			Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			ReasoningEffort: reasoningEffort, ServiceTier: serviceTier, Duration: time.Since(startTime),
+			Stream: true, FirstTokenMs: scan.FirstTokenMs, ClientDisconnect: clientDisconnected,
+		}, state)
+	}
 	if scan.Err != nil {
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,

@@ -403,6 +403,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			service.RememberUserCacheDiagnosticIngress(c, apiKey.UserID, body)
 			forwardBody = h.gatewayService.ReplaceModelInBody(poolPolicyBody, bodyModel)
 		}
+		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := c.Writer.Size()
 		queueReselection.enabled = false
 		result, err := func() (*service.OpenAIForwardResult, error) {
@@ -563,7 +564,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					reqLog.Warn("openai_chat_completions.upstream_failover_switching", switchFields...)
 					continue
 				}
-				if !service.OpenAIRequestModelRejected(c) {
+				if !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && !service.OpenAIRequestModelRejected(c) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, attemptForwardModel, false, nil), false, nil, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)

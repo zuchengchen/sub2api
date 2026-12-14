@@ -1530,6 +1530,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		imageCounter := newOpenAIImageOutputCounter()
 		var firstTokenMs *int
 		var observedFirstOutput bool
+		turnBilling := newOpenAIOverloadBilling(account)
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		turnPreviousResponseID := openAIWSPayloadStringFromRaw(payload, "previous_response_id")
 		turnPreviousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(turnPreviousResponseID)
@@ -1580,6 +1581,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				RequestID:                     responseID,
 				ResponseID:                    responseID,
 				Usage:                         usage,
+				ProviderOverloaded:            turnBilling.overloaded,
 				Model:                         originalModel,
 				UpstreamModel:                 mappedModel,
 				UpstreamResponseModel:         responseModelObserver.Model(),
@@ -1683,7 +1685,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 				if err := turnInterrupt.request(control.payload); err != nil {
 					lease.MarkBroken()
-					return nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "interrupt must target the current response with discard_partial_items", err)
+					rejected := NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "interrupt must target the current response with discard_partial_items", err)
+					return partialResultWithUsage(), wrapOpenAIWSIngressTurnError("invalid_interrupt", rejected, wroteDownstream)
 				}
 				if err := sendInterrupt(control.payload); err != nil {
 					lease.MarkBroken()
@@ -1772,6 +1775,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 			if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
+			}
+			turnBilling.observe(upstreamMessage, eventType)
+			if eventType == "error" || eventType == "response.failed" {
+				turnBilling.recordWS(c, account, lease.HandshakeHeader("x-request-id"), &usage)
 			}
 			replayGuard.Observe(upstreamMessage, eventType)
 			if account.Platform == PlatformOpenAI && missingContext.observe(eventType, upstreamMessage) {
@@ -2048,6 +2055,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					OpenAIWSMode:                  true,
 					ClientDisconnect:              clientDisconnected,
 					UpstreamTerminalEvent:         terminalEvent,
+					ProviderOverloaded:            turnBilling.overloaded,
 					ResponseHeaders:               lease.HandshakeHeaders(),
 					Duration:                      time.Since(turnStart),
 					FirstTokenMs:                  firstTokenMs,

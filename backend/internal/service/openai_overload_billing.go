@@ -175,7 +175,7 @@ func (b *openAIOverloadBilling) diagnostic(estimated bool) *OpsOverloadBilling {
 }
 
 // Keep diagnostics for every rejected attempt, including ones that may
-// safely fail over. Only positive actual usage can force terminal settlement.
+// safely fail over. Metering and business output independently block replay.
 func openAIHTTPOverloadEvidence(account *Account, body []byte) *openAIOverloadBilling {
 	billing := newOpenAIOverloadBilling(account)
 	if !billing.enabled || !isOpenAIUpstreamCapacityShedEvent(body) {
@@ -191,14 +191,52 @@ func openAIHTTPOverloadEvidence(account *Account, body []byte) *openAIOverloadBi
 }
 
 func openAIHTTPOverloadBilling(account *Account, body []byte) *openAIOverloadBilling {
-	if !bytes.Contains(body, []byte(`"usage"`)) && !bytes.Contains(body, []byte(`\u`)) {
-		return nil
-	}
 	billing := openAIHTTPOverloadEvidence(account, body)
-	if billing == nil || billing.source != "upstream" {
+	if billing == nil || (billing.source != "upstream" && !billing.effectiveOutput) {
 		return nil
 	}
 	return billing
+}
+
+// Include only the last event from this attempt. An earlier overload on
+// the same account must not hide a later, unrelated account failure.
+func OpenAIAttemptEvents(c *gin.Context) int {
+	if c == nil {
+		return 0
+	}
+	v, _ := c.Get(OpsUpstreamErrorsKey)
+	events, _ := v.([]*OpsUpstreamErrorEvent)
+	return len(events)
+}
+
+func OpenAIAttemptOverloaded(c *gin.Context, start int, accountID int64) bool {
+	if c == nil || start < 0 {
+		return false
+	}
+	v, _ := c.Get(OpsUpstreamErrorsKey)
+	events, _ := v.([]*OpsUpstreamErrorEvent)
+	if len(events) <= start {
+		return false
+	}
+	last := events[len(events)-1]
+	return last != nil && last.AccountID == accountID && last.Billing != nil && last.Billing.Terminal == "overload"
+}
+
+// Native WS uses observed counters only. Snapshot the decision before
+// MarkOpsStreamFailure freezes a copy of the upstream event list.
+func (b *openAIOverloadBilling) recordWS(c *gin.Context, account *Account, requestID string, usage *OpenAIUsage) {
+	if !b.overloaded || account == nil {
+		return
+	}
+	if openAIUsageHasTokens(usage) {
+		b.source = "upstream"
+	}
+	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
+		ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
+		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+		UpstreamStatusCode: http.StatusServiceUnavailable, UpstreamRequestID: requestID,
+		Kind: "ws_error", Message: "Upstream is overloaded", Billing: b.diagnostic(false),
+	})
 }
 
 // A transport error with explicit consumption is terminal. Settle the same
@@ -209,6 +247,7 @@ func (s *OpenAIGatewayService) meteredOpenAIHTTPOverload(c *gin.Context, resp *h
 		return nil, nil
 	}
 	partial := openAIMeteredErrorPartialResult(c, resp, body, model, &billing.metered)
+	partial.ProviderOverloaded = true
 	_ = s.handleOpenAIInferenceHTTPError(c.Request.Context(), account, resp, body, model)
 	body = s.redactAgentIdentitySensitiveBody(c.Request.Context(), account, body)
 	msg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(body)))
