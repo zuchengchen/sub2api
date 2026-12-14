@@ -44,7 +44,7 @@ func TestPrepareOpenAIInputTokensCountRequestValidatesAndOmitsOutputEffort(t *te
 	} {
 		t.Run(tc.preference, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-6.1-sol","messages":[{"role":"user","content":"hello"}],` + tc.preference + `}`)
-			prepared, err := prepareOpenAIInputTokensCountRequest(body, account, "")
+			prepared, err := prepareOpenAIInputTokensCountRequest(t.Context(), body, account, "")
 			if tc.rejected != "" {
 				require.ErrorContains(t, err, fmt.Sprintf("gpt-6.1-sol does not support reasoning effort %q", tc.rejected))
 				require.Nil(t, prepared)
@@ -138,7 +138,7 @@ func TestOpenAIGatewayService_ForwardCountTokensAsAnthropic_OAuthFallsBackWhenPl
 		Schedulable: true,
 	}
 
-	prepared, err := prepareOpenAIInputTokensCountRequest(body, account, "gpt-5.4")
+	prepared, err := prepareOpenAIInputTokensCountRequest(t.Context(), body, account, "gpt-5.4")
 	require.NoError(t, err)
 	expectedEstimate, err := estimateOpenAIInputTokens(prepared.Request)
 	require.NoError(t, err)
@@ -377,7 +377,7 @@ func TestEstimateOpenAIInputTokens_CompareWithOpenAIAPI(t *testing.T) {
 	account := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			prepared, err := prepareOpenAIInputTokensCountRequest(tc.anthropicBody, account, tc.defaultOpenAIModel)
+			prepared, err := prepareOpenAIInputTokensCountRequest(t.Context(), tc.anthropicBody, account, tc.defaultOpenAIModel)
 			require.NoError(t, err)
 
 			estimated, err := estimateOpenAIInputTokens(prepared.Request)
@@ -445,4 +445,49 @@ func maxLocalInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestPrepareOpenAIInputTokensCountRequestMappedEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested, upstream, scope, target string
+		reject                                   bool
+	}{
+		{"strict_public_alias", "public", "gpt-6.2-sol", "", "", true},
+		{"mapped_public_alias", "public", "gpt-6.2-sol", "gpt-6.2-sol", "low", false},
+		{"legacy_astra_scope", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-astra", "low", false},
+		{"unrelated_scope", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.2-sol", "low", true},
+		{"invalid_target", "public", "gpt-6.3-astra", "gpt-6.3-astra", "minimal", true},
+		{"deny", "public", "gpt-6.2-sol", "gpt-6.2-sol", ReasoningEffortMappingDeny, true},
+		{"strict_61", "public", "gpt-6.1-sol", "gpt-6.1-sol", "low", true},
+		{"mapped_away", "gpt-6.2-sol", "gpt-5.5", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"fixture"}],"thinking":{"type":"disabled"}}`, tc.requested))
+			account := rawGPT56ResponsesAPIKeyAccount(tc.requested, tc.upstream)
+			ctx := t.Context()
+			if tc.scope != "" {
+				ctx = WithOpenAIReasoningEffortPolicyForMessages(ctx, body, "", []ReasoningEffortMapping{
+					{From: "none", To: tc.target, MatchType: "exact", Model: tc.scope},
+				}, "")
+			}
+			prepared, err := prepareOpenAIInputTokensCountRequest(ctx, body, account, "")
+			if tc.reject {
+				require.Nil(t, prepared)
+				if tc.target == ReasoningEffortMappingDeny {
+					require.True(t, IsReasoningEffortPolicyDenied(err))
+				} else {
+					require.ErrorContains(t, err, tc.upstream+" does not support reasoning effort")
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.requested, prepared.OriginalModel)
+			require.Equal(t, tc.upstream, prepared.Request.Model)
+			encoded, err := json.Marshal(prepared.Request)
+			require.NoError(t, err)
+			for _, field := range []string{"reasoning", "reasoning_effort", "thinking", "output_config"} {
+				require.False(t, gjson.GetBytes(encoded, field).Exists())
+			}
+		})
+	}
 }

@@ -132,11 +132,17 @@ func TestResetCreditUsesAccountCredentials(t *testing.T) {
 	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{OpenAITokenCacheKey(account): "fake-token"}}
 	tokenProvider := NewOpenAITokenProvider(repo, tokenCache, nil)
 	var body map[string]string
+	var calls []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", r.URL.Path)
+		calls = append(calls, r.Method+" "+r.URL.Path)
 		require.Equal(t, "account-reset", r.Header.Get("chatgpt-account-id"))
 		require.Equal(t, "Bearer fake-token", r.Header.Get("authorization"))
+		if r.Method == http.MethodGet && r.URL.Path == manualResetCreditsPath {
+			http.NotFound(w, r)
+			return
+		}
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, manualResetConsumePath, r.URL.Path)
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		w.Header().Set("content-type", "application/json")
 		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":2}`))
@@ -148,6 +154,7 @@ func TestResetCreditUsesAccountCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ok", result.Code)
 	require.Equal(t, 2, result.WindowsReset)
+	require.Equal(t, []string{"GET " + manualResetCreditsPath, "POST " + manualResetConsumePath}, calls)
 	require.Len(t, body, 1)
 	require.Regexp(t, `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`, body["redeem_request_id"])
 }
@@ -204,6 +211,10 @@ func TestResetCreditAgentIdentityUsesAssertionAndRecoversInvalidTaskOnce(t *test
 		if strings.Contains(r.URL.Path, "/task/register") {
 			registerCalls++
 			_, _ = w.Write([]byte(`{"task_id":"task-reset-new"}`))
+			return
+		}
+		if r.URL.Path == "/backend-api/wham/rate-limit-reset-credits" {
+			http.NotFound(w, r) // no credit details: the reset stays untargeted
 			return
 		}
 		resetCalls++
@@ -265,6 +276,10 @@ func TestResetCreditAgentIdentityReusesConcurrentlyRecoveredTask(t *testing.T) {
 		if strings.Contains(r.URL.Path, "/task/register") {
 			registerCalls++
 			_, _ = w.Write([]byte(`{"task_id":"task-reset-unexpected"}`))
+			return
+		}
+		if r.URL.Path == "/backend-api/wham/rate-limit-reset-credits" {
+			http.NotFound(w, r) // no credit details: the reset stays untargeted
 			return
 		}
 		resetCalls++

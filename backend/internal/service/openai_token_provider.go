@@ -310,7 +310,7 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 
 	// 3) Populate cache with TTL.
 	if p.tokenCache != nil {
-		latestAccount, isStale := CheckTokenVersion(ctx, account, p.accountRepo)
+		latestAccount, isStale := p.checkCacheFillVersion(ctx, account, inference)
 		if latestAccount != nil && !sameOpenAIOAuthOwner(account, latestAccount) {
 			return "", errors.New("OpenAI OAuth credential owner changed")
 		}
@@ -357,6 +357,16 @@ func (p *OpenAITokenProvider) getAccessToken(ctx context.Context, account *Accou
 	}
 
 	return accessToken, nil
+}
+
+// Cache fills must re-read the database even when scheduling just checked this
+// account. Inference only needs the same owner, credentials, status and proxy ID
+// as a cache hit, including the conditional disable on a free-plan downgrade.
+func (p *OpenAITokenProvider) checkCacheFillVersion(ctx context.Context, account *Account, inference bool) (*Account, bool) {
+	if reader, ok := p.accountRepo.(openAICachedInferenceAccountReader); inference && ok && account != nil {
+		return checkTokenVersionWithReader(ctx, account, reader.GetOpenAICachedInferenceAccount)
+	}
+	return CheckTokenVersion(ctx, account, p.accountRepo)
 }
 
 func (p *OpenAITokenProvider) checkCachedInferenceAccount(ctx context.Context, account *Account, inference bool) error {

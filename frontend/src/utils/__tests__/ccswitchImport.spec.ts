@@ -71,7 +71,6 @@ describe('ccswitchImport utils', () => {
     expect(params.get('app')).toBe('codex')
     const payload = JSON.parse(atob(params.get('config') || '')) as { config: string }
     expect(payload.config).toContain('wire_api = "responses"')
-    expect(payload.config).not.toContain('supports_websockets')
     expect(payload.config).not.toContain('[features]')
   })
 

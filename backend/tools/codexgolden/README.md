@@ -43,7 +43,20 @@ available throughout comparison. A changed/missing companion, catalog, source,
 log, or configured V8 archive invalidates the evidence. The original six
 scenario barriers, transport evidence and model-request counts still apply.
 
-The fixture config fixes `gpt-6-astra` and `xhigh`. Its six scenarios cover WS
+For the fixed Linux GNU source build from `90404dfbbc` with the single
+`ThreadState` initialization fix, set
+`SUB2API_CODEX_NATIVE_TLS_PROFILE=openssl35-gnu` inside each isolated runner
+after clearing the environment. Keep the same setting for both ingress modes
+and trust environments. This is a process setting recorded in the candidate
+configuration fingerprint. The native HTTP probe also runs under custom CA.
+Check the actual captured handshakes. An unset profile selects the packaged
+`openssl36` default and produces different native TLS extensions.
+
+The fixture requests `gpt-6.3-astra` with `xhigh` directly. Both live captures
+verify these values in every Responses request, including prewarm and retries.
+Legacy alias redirects and forced service tiers need separate policy tests.
+
+The six scenarios cover WS
 prewarm and the initial request, WS tools, HTTP fallback tools, HTTP/WS 401
 reload and refresh, and WS compaction with continuation. Each scenario requires
 both independent models initialization requests. The synthetic upstream chooses
@@ -55,6 +68,52 @@ pending session ID. Only this fixture-owned wrapper's clock and chunk ID are
 dynamic; nested command output and unrelated fields remain semantic. Auxiliary paths such as usage,
 Live/Realtime, initial OAuth authorization-code exchange, and legacy unary
 compact need separate coverage; these six scenarios do not cover them.
+
+The synthetic gateway enables request compression on its sole OAuth account.
+Inspect the actual Zstandard POSTs, including the HTTP fallback and refresh
+retry. The fixture also enables `gateway.openai_ws.source_preconnect_enabled`
+to exercise the private upstream handshake before acknowledging an upgrade.
+This option defaults to false in the application. The recorder uses a single
+synthetic account and calls the service directly. Test authentication, group
+membership, billing and concurrency separately through the real HTTP handler.
+Verify downstream 426 followed by HTTP POSTs for fallback, a single downstream
+upgrade for each WS case, and the actual pool acquisitions for the chosen mode.
+
+### WS 401 and speculative prewarm
+
+With the fixed client, the first 401 triggers a local credential reload.
+A second 401 triggers a single token refresh. The recorder checks the actual
+refresh response write, including HTTP/2 delivery when applicable, before
+accepting a 101 and the first business response on that socket. It records
+the refresh status without retaining the token response body.
+
+Only `ws_unauthorized_refresh` may have zero or one empty prewarm. In
+`core/src/session/startup_prewarm.rs` at `90404dfbbc`, a waiting turn can
+claim the socket while authentication is still in progress. With no prewarm,
+the first message must supply the tools, developer and user context, prompt
+and reasoning configuration without a prior response ID. With a prewarm,
+a continuation must refer to the completed prewarm on the same socket.
+Compare the reference and gateway for the same handshake sequence, refresh,
+prewarm count, input and response events. A cold and a prewarmed capture
+cannot match. The other WS scenarios still require one prewarm. Re-record
+all scenarios for each trust environment and mode after updating the fixture.
+
+For the pinned source build, the two live WS 401 runs synchronize the
+upgrade at the same point in the CLI. Only the final, authenticated 101
+waits for the regular turn's `before_warmup` claim. Both drivers enable
+`codex_core::session::startup_prewarm=debug` in that scenario and read the
+current command's stderr. Missing or malformed claims, duplicates and a
+wait exceeding five seconds fail the capture. There is no fixed sleep.
+The recorder keeps the original stderr and `ws-refresh-claim.json` in
+the scenario sandbox. Check the SHA-256 of the complete claim line without
+its newline, observation and release timestamps, request sequence and
+connection against the raw 101 and the first business frame.
+
+This controlled test covers matching recovery under the same startup
+ordering. A natural run can take the other branch of the CLI startup race.
+Keep those traces separate. The comparison still checks every handshake,
+response and frame. No CLI code or deployed gateway behavior depends on
+the synchronization signal.
 
 ## Two independently captured TLS environments
 

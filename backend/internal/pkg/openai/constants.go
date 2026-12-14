@@ -72,9 +72,10 @@ const CodexUsageProbeModel = "codex-auto-review"
 //go:embed instructions.txt
 var DefaultInstructions string
 
-// instructionsGPT51 / instructionsGPT52 / instructionsGPT55 / instructionsGPT6Astra
-// 为对应非 codex 模型的真实 Codex 编码 agent base prompt，用于模型感知的 instructions 选择。
-// GPT-5.5 同时作为 GPT-5 系列的 fallback（覆盖 5.3 / 5.4 等未单独维护 prompt 的版本）。
+// instructionsGPT51 / instructionsGPT52 / instructionsGPT55 / instructionsGPT56 /
+// instructionsGPT6Astra / instructionsGPT6Sol / instructionsGPT6Luna are official
+// Codex base prompts synced from openai/codex rust-v0.172.0 for model-aware
+// default instruction selection. GPT-5.5 remains the fallback for unpinned models.
 //
 //go:embed instructions_gpt5_1.txt
 var instructionsGPT51 string
@@ -93,16 +94,55 @@ var instructionsGPT55 string
 //go:embed instructions_gpt5_5_0_163.txt
 var instructionsGPT55_0_163 string
 
-// Source: openai/codex codex-rs/models-manager/models.json at 121f91fd5d9d.
-//
+//go:embed instructions_gpt5_6.txt
+var instructionsGPT56 string
+
 //go:embed instructions_gpt6_astra.txt
 var instructionsGPT6Astra string
 
-// CodexGPT61SolMetadata is the complete official descriptor from openai/codex
-// b1e72963c3b71a9265a551e54beff078384efed9, codex-rs/models-manager/models.json.
+//go:embed instructions_gpt6_sol.txt
+var instructionsGPT6Sol string
+
+//go:embed instructions_gpt6_luna.txt
+var instructionsGPT6Luna string
+
+// CodexGPT63AstraMetadata is the official descriptor synced from openai/codex
+// rust-v0.177.3, codex-rs/models-manager/models.json.
+//
+//go:embed codex_gpt63_astra.json
+var CodexGPT63AstraMetadata []byte
+
+// GPT-6.2 descriptors preserve catalog metadata from the 2026-11-17 Codex models
+// response while syncing instructions_template to openai/codex rust-v0.172.0.
+//
+//go:embed codex_gpt62_sol.json
+var CodexGPT62SolMetadata []byte
+
+//go:embed codex_gpt62_astra.json
+var CodexGPT62AstraMetadata []byte
+
+// CodexGPT61SolMetadata / CodexGPT61TerraMetadata are official descriptors from
+// openai/codex with instructions_template synced to rust-v0.172.0.
 //
 //go:embed codex_gpt61_sol.json
 var CodexGPT61SolMetadata []byte
+
+//go:embed codex_gpt61_terra.json
+var CodexGPT61TerraMetadata []byte
+
+// codexInstructionsTemplate returns the base prompt bundled in an official
+// Codex model descriptor.
+func codexInstructionsTemplate(descriptor []byte) string {
+	var metadata struct {
+		ModelMessages struct {
+			InstructionsTemplate string `json:"instructions_template"`
+		} `json:"model_messages"`
+	}
+	if err := json.Unmarshal(descriptor, &metadata); err != nil {
+		panic(err)
+	}
+	return metadata.ModelMessages.InstructionsTemplate
+}
 
 // latestCodexInstructions 返回当前已知最新版本的 Codex base instructions，
 // 当前为 GPT-5.5；若 5.5 prompt 意外为空则回退到 DefaultInstructions 保证非空。
@@ -172,45 +212,56 @@ func IsRetiredSparkModel(model string) bool {
 	return model == "gpt-5.3-codex-spark" || strings.HasPrefix(model, "gpt-5.3-codex-spark-")
 }
 
-// CodexBaseInstructionsForModel 按模型返回最匹配的真实 Codex base instructions：
-//   - gpt-6 / gpt-6-astra（含供应商前缀与日期变体）→ GPT-6 Astra prompt
-//   - 含 "codex" 的模型（gpt-5-codex / gpt-5.x-codex / codex-max 等）→ GPT-5-Codex prompt
-//   - gpt-5.5 系非 codex 模型 → GPT-5.5 prompt
-//   - gpt-5.2 系非 codex 模型 → GPT-5.2 prompt
-//   - gpt-5.1 系非 codex 模型 → GPT-5.1 prompt
-//   - 其它（含 gpt-5.3 / gpt-5.4 / 裸 gpt-5 / 未知模型）→ 回退到最新版本（当前 GPT-5.5）
-//
-// 任一专用 prompt 意外为空时回退链最终落到 DefaultInstructions，保证返回非空。
 // CodexStableGPT55Instructions returns the base prompt captured from the
 // official codex-cli 0.163.0 golden. Only the stable wire profile uses it.
 func CodexStableGPT55Instructions() string {
 	return strings.TrimSpace(instructionsGPT55_0_163)
 }
 
+// CodexBaseInstructionsForModel returns the bundled official Codex base prompt
+// matching the model family (synced from openai/codex rust-v0.177.3 / rust-v0.172.0):
+//   - gpt-6.3-astra -> GPT-6.3 instructions_template
+//   - gpt-6.2-sol / gpt-6.2-astra -> GPT-6.2 instructions_template
+//   - gpt-6.1-sol / gpt-6.1-terra -> GPT-6.1 instructions_template
+//   - gpt-6-sol / gpt-6-luna -> GPT-6 Sol / Luna prompt
+//   - gpt-6 / gpt-6-astra -> GPT-6 Astra prompt
+//   - *codex* models -> GPT-5-Codex prompt
+//   - gpt-5.6* models -> GPT-5.6 prompt
+//   - gpt-5.5* -> GPT-5.5 prompt
+//   - gpt-5.2* / gpt-5.1* -> GPT-5.2 / GPT-5.1 prompt
+//   - others -> fallback to latestCodexInstructions (GPT-5.5)
 func CodexBaseInstructionsForModel(model string) string {
 	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
 	switch {
+	case GPT63ModelID(canonical) == "gpt-6.3-astra":
+		return codexInstructionsTemplate(CodexGPT63AstraMetadata)
 	case IsGPT62ModelSpelling(canonical):
-		if instructions := CodexCatalogInstructionsForSlug(canonical); instructions != "" {
-			return instructions
-		}
+		return CodexCatalogInstructionsForSlug(canonical)
 	case IsGPT61SolModelSpelling(canonical):
-		var metadata struct {
-			ModelMessages struct {
-				InstructionsTemplate string `json:"instructions_template"`
-			} `json:"model_messages"`
+		return codexInstructionsTemplate(CodexGPT61SolMetadata)
+	case IsGPT61TerraModelSpelling(canonical):
+		return codexInstructionsTemplate(CodexGPT61TerraMetadata)
+	case IsGPT6SolOrLunaModelSpelling(canonical):
+		if canonical == "gpt-6-sol" || strings.HasPrefix(canonical, "gpt-6-sol-") {
+			if v := strings.TrimSpace(instructionsGPT6Sol); v != "" {
+				return instructionsGPT6Sol
+			}
 		}
-		if err := json.Unmarshal(CodexGPT61SolMetadata, &metadata); err != nil {
-			panic(err)
+		if canonical == "gpt-6-luna" || strings.HasPrefix(canonical, "gpt-6-luna-") {
+			if v := strings.TrimSpace(instructionsGPT6Luna); v != "" {
+				return instructionsGPT6Luna
+			}
 		}
-		return metadata.ModelMessages.InstructionsTemplate
-	case canonical == GPT63AstraModel || canonical == "gpt-6" || canonical == "gpt-6-astra" || strings.HasPrefix(canonical, "gpt-6-astra-"):
+	case canonical == "gpt-6" || canonical == "gpt-6-astra" || strings.HasPrefix(canonical, "gpt-6-astra-"):
 		if v := strings.TrimSpace(instructionsGPT6Astra); v != "" {
 			return instructionsGPT6Astra
 		}
-	case canonical == "gpt-6-sol" || canonical == "gpt-6-luna" ||
-		strings.HasPrefix(canonical, "gpt-5.6") ||
-		strings.HasPrefix(canonical, "gpt-daybreak-"):
+	case strings.HasPrefix(canonical, "gpt-5.6"):
+		if v := CodexCatalogInstructionsForSlug(canonical); v != "" {
+			return v
+		}
+		return instructionsGPT56
+	case strings.HasPrefix(canonical, "gpt-daybreak-"):
 		if v := CodexCatalogInstructionsForSlug(canonical); v != "" {
 			return v
 		}
@@ -252,6 +303,44 @@ func IsGPT6SolOrLunaModelSpelling(model string) bool {
 	return false
 }
 
+// GPT63ModelID returns the published model ID for dated snapshots and local
+// effort/compact spellings. Keep disabled effort suffixes identifiable for
+// request validation. Codex CLI UI aliases ("ultra", "persistent") are
+// intentionally excluded from raw API model/effort spellings because Codex
+// resolves them client-side.
+func GPT63ModelID(model string) string {
+	canonical := CanonicalizeOpenAIModelAliasSpelling(model)
+	if canonical == "gpt-6.3-astra" {
+		return "gpt-6.3-astra"
+	}
+	suffix, ok := strings.CutPrefix(canonical, "gpt-6.3-astra-")
+	if ok {
+		switch suffix {
+		case "none", "minimal", "low", "medium", "high", "xhigh", "max", "openai-compact":
+			return "gpt-6.3-astra"
+		}
+		if isGPT6DateSuffix(suffix) {
+			return "gpt-6.3-astra"
+		}
+	}
+	return ""
+}
+
+func isGPT6DateSuffix(suffix string) bool {
+	if len(suffix) != 10 || suffix[4] != '-' || suffix[7] != '-' {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // IsGPT61SolModelSpelling recognizes the published model and local effort/compact
 // spellings. Invalid effort suffixes remain identifiable for request validation.
 func IsGPT61SolModelSpelling(model string) bool {
@@ -289,7 +378,7 @@ func IsGPT61TerraModelSpelling(model string) bool {
 }
 
 func RequiresResponsesForToolCalls(model string) bool {
-	return model == GPT63AstraModel || IsGPT62ModelSpelling(model) || IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
+	return GPT63ModelID(model) != "" || GPT62ModelID(model) != "" || IsGPT61SolModelSpelling(model) || IsGPT61TerraModelSpelling(model)
 }
 
 // ValidateGPT61SolReasoningEffort rejects disabled reasoning instead of silently
@@ -299,6 +388,41 @@ func ValidateGPT61SolReasoningEffort(model, effort string) error {
 		switch strings.ToLower(strings.TrimSpace(effort)) {
 		case "none", "minimal":
 			return fmt.Errorf("gpt-6.1-sol does not support reasoning effort %q; use low, medium, high, xhigh or max", effort)
+		}
+	}
+	return nil
+}
+
+// ValidateGPT61TerraReasoningEffort rejects the unpublished minimal level;
+// GPT-6.1 Terra accepts none through max.
+func ValidateGPT61TerraReasoningEffort(model, effort string) error {
+	if IsGPT61TerraModelSpelling(model) && strings.EqualFold(strings.TrimSpace(effort), "minimal") {
+		return fmt.Errorf("gpt-6.1-terra does not support reasoning effort %q; use none, low, medium, high, xhigh or max", effort)
+	}
+	return nil
+}
+
+// ValidateGPT61ReasoningEffort applies the published effort scale of each
+// GPT-6.1, GPT-6.2, and GPT-6.3 model.
+func ValidateGPT61ReasoningEffort(model, effort string) error {
+	if err := ValidateGPT63ReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	if err := ValidateGPT62ReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	if err := ValidateGPT61SolReasoningEffort(model, effort); err != nil {
+		return err
+	}
+	return ValidateGPT61TerraReasoningEffort(model, effort)
+}
+
+// ValidateGPT63ReasoningEffort rejects disabled and minimal reasoning on GPT-6.3.
+func ValidateGPT63ReasoningEffort(model, effort string) error {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "minimal":
+		if base := GPT63ModelID(model); base != "" {
+			return fmt.Errorf("%s does not support reasoning effort %q; use low, medium, high, xhigh or max", base, effort)
 		}
 	}
 	return nil

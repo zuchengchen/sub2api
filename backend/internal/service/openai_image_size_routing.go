@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/Wei-Shaw/sub2api/internal/config"
 )
 
 // AccountExtraOpenAIImageSizeTiers 是账号允许承接的生图尺寸档位列表，档位口径与
@@ -269,10 +267,20 @@ func selectOpenAIAccountByImageSizePasses(ctx context.Context, selectFn openAIAc
 			if selection.Acquired || selection.WaitPlan == nil {
 				return finish(selection, decision, nil)
 			}
-			if waiting == nil {
+			if decision.StickyPreviousHit || decision.Layer == openAIAccountScheduleLayerGuardianParent {
+				return finish(selection, decision, nil)
+			}
+			firstWait := waiting == nil
+			if firstWait {
 				waiting, waitingDecision = selection, decision
 			}
 			queuedIDs[selection.Account.ID] = struct{}{}
+			// Legacy sticky lookup can return a wait plan before scanning the
+			// account list. Probe this rank once without the busy owner, so the
+			// normal eligibility scan can also discover the next size rank.
+			if firstWait && selection.stickySessionHit {
+				continue
+			}
 		case err != nil && !errors.Is(err, ErrNoAvailableAccounts) && !errors.Is(err, ErrNoAvailableCompactAccounts):
 			if waiting != nil {
 				return finish(waiting, waitingDecision, nil)
@@ -307,7 +315,7 @@ func (s *OpenAIGatewayService) OpenAIImageSizeTierUnsupported(
 	requestedModel = strings.TrimSpace(requestedModel)
 	queryGroupID := groupID
 	includeGrouped := false
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+	if s.cfg.UsesSharedSimpleModePool() {
 		queryGroupID = nil
 		includeGrouped = true
 	}

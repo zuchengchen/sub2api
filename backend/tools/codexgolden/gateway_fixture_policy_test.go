@@ -64,8 +64,8 @@ func TestGatewayFixtureUsesProductionModelPolicyAndTLSSelection(t *testing.T) {
 					svc := service.NewOpenAIGatewayService(&gatewayAccounts{account: account}, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, capture, nil, nil, nil, nil, nil, nil, nil, nil)
 					svc.StopOpenAICodexTicketHarvester()
 					defer svc.CloseOpenAIWSPool()
-					require.True(t, account.AllowsOpenAIOAuthModelPolicy("gpt-6-astra"))
-					body := []byte(`{"model":"gpt-6-astra","instructions":"Reply briefly.","input":[{"role":"user","content":"ok"}],"stream":true,"store":false}`)
+					require.True(t, account.AllowsOpenAIOAuthModelPolicy(fixtureModel))
+					body := []byte(`{"model":"` + fixtureModel + `","instructions":"Reply briefly.","input":[{"role":"user","content":"ok"}],"stream":true,"store":false}`)
 					c, _ := gin.CreateTestContext(httptest.NewRecorder())
 					c.Request = httptest.NewRequest("POST", "/v1/responses", strings.NewReader(string(body)))
 					c.Request.Header.Set("User-Agent", "codex_cli_rs/0.166.0")
@@ -80,7 +80,7 @@ func TestGatewayFixtureUsesProductionModelPolicyAndTLSSelection(t *testing.T) {
 						require.Equal(t, tlsfingerprint.BuiltinProfile("openssl36").Name, capture.profile.Name)
 						require.True(t, capture.profile.H1)
 					}
-					require.Equal(t, "gpt-6-astra", account.GetMappedModel("gpt-6-astra"))
+					require.Equal(t, fixtureModel, account.GetMappedModel(fixtureModel))
 				})
 			}
 		})

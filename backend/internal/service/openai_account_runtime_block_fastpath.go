@@ -142,10 +142,14 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		// HTTP/WS dispatch owns verified rejections. The generic policy has
 		// neither the final credential nor the route and must not write again
 		// or bypass a failed comparison after reauthorization.
-		if s != nil && s.modelUnavailableAccountRepository() == nil && s.rateLimitService != nil && firstRequestedModel(canonicalModel) != "" {
-			s.rateLimitService.handleCanonicalModelNotFound(stateCtx, account, canonicalModel[0], statusCode, responseBody)
+		model := firstRequestedModel(canonicalModel)
+		if s != nil && s.modelUnavailableAccountRepository() == nil && s.rateLimitService != nil && model != "" {
+			handled := s.rateLimitService.handleCanonicalModelNotFound(stateCtx, account, model, statusCode, responseBody)
+			return handled && account.IsPoolMode()
 		}
-		return false
+		// A pool may fail this attempt over without persisting a cooldown
+		// or bypassing the verified writer's credential comparison.
+		return account.IsPoolMode() && account.ShouldHandleErrorCode(statusCode) && model != "" && isUpstreamModelNotFoundError(statusCode, responseBody)
 	}
 
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIContextWindowError("", responseBody) {
@@ -494,12 +498,11 @@ func (s *OpenAIGatewayService) isOpenAIAccountModelRuntimeBlocked(account *Accou
 	if s == nil || account == nil {
 		return false
 	}
-	state := s.getOpenAIAccountModelTransientState()
-	if state == nil {
-		return false
-	}
-	canonicalModel := canonicalOpenAIAccountSchedulingModel(account, requestedModel)
-	return state.isBlocked(account.ID, openAIAccountModelTransientModel(canonicalModel), time.Now())
+	return s.isOpenAIAccountTargetRuntimeBlocked(account, canonicalOpenAIAccountSchedulingModel(account, requestedModel))
+}
+
+func (s *OpenAIGatewayService) isOpenAIAccountTargetRuntimeBlocked(account *Account, target string) bool {
+	return s.getOpenAIAccountModelTransientState().isBlocked(account.ID, openAIAccountModelTransientModel(target), time.Now())
 }
 
 func accountPersistedSchedulingCooldownActive(account *Account) bool {
@@ -582,6 +585,9 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 // IsOpenAIResponsesCompactPath）：门票门控按真正出站的模型名判定，否则 compact
 // 请求会被按客户端原始模型误拦（见 openAICodexTicketOutboundModel）。
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string, requireCompact bool) bool {
+	return s.isOpenAIAccountRequestRuntimeBlockedWithContext(nil, account, requestedModel, requireCompact)
+}
+func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlockedWithContext(ctx context.Context, account *Account, requestedModel string, requireCompact bool) bool {
 	if s == nil {
 		return false
 	}
@@ -605,6 +611,10 @@ func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Acc
 			return true
 		}
 		s.clearOpenAIAccountRuntimeBlockIfUnchanged(account.ID, snapshot)
+	}
+	if forward, changed := compositePoolAccountModel(ctx, account, requestedModel); changed {
+		scoped := context.WithValue(ctx, openAIForwardModelContextKey{}, forward)
+		return s.isOpenAIAccountTargetRuntimeBlocked(account, openAIModelCooldownTarget(scoped, account, forward.model))
 	}
 	return s.isOpenAIAccountModelRuntimeBlocked(account, requestedModel)
 }

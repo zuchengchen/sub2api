@@ -32,6 +32,9 @@ type openAIWSClientFrameConn struct {
 	// model identifier they supplied for the current turn.
 	restoreResponseModel func([]byte) []byte
 	restoreToolNames     func([]byte) []byte
+	// Upstream reports its own catalog ETag; clients compare it with the ETag
+	// of the manifest the gateway served them.
+	rewriteModelsETag func([]byte) []byte
 }
 
 // openAIWSPolicyEnforcingFrameConn wraps a client-side FrameConn and runs
@@ -658,11 +661,20 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if normalized, changed := normalizeCompletedImageGenerationStatus(payload); changed {
 			payload = normalized
 		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(payload); ok {
+			payload = stripped
+		}
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
 		}
 		if c.restoreToolNames != nil {
 			payload = c.restoreToolNames(payload)
+		}
+		if c.rewriteModelsETag != nil {
+			payload = c.rewriteModelsETag(payload)
+		}
+		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
+			payload = rewritten
 		}
 	}
 	return c.conn.Write(ctx, msgType, payload)
@@ -760,6 +772,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
+	if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
+		return s.handleOpenAIWSEffortError(ctx, c, clientConn, hooks, policyErr)
+	} else {
+		firstClientMessage = next
+	}
 	firstClientMessage = s.rewriteOpenAIClientLocalTimeForRequest(c, account, firstClientMessage)
 	var webSearchHistory openAIWSWebSearchHistory
 	preparedFirst, preflightErr := prepareOpenAIFinalWSProtocol(c, account, capturedSessionModel, firstClientMessage, webSearchHistory.begin(account, firstClientMessage))
@@ -767,8 +784,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return s.writeOpenAIProtocolValidationWS(ctx, c, clientConn, hooks, preflightErr)
 	}
 	firstClientMessage = preparedFirst
+	preserveSourceToolUUIDs := preserveCodexSourceToolUUIDs(c, account)
 	firstMessageResponsesLite := openAIResponsesLiteForNormalization(account, capturedSessionModel, "", firstClientMessage)
-	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite); normalizeErr != nil {
+	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite, preserveSourceToolUUIDs); normalizeErr != nil {
 		return fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)
 	} else if compatibilityChanged {
 		firstClientMessage = normalized
@@ -892,100 +910,17 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if nativeTurnState {
 		headers.Del(openAIWSTurnStateHeader)
 	}
-	proxyURL := resolveAccountProxyURL(account)
-
-	dialer := s.getOpenAIWSPassthroughDialer()
-	if dialer == nil {
-		return errors.New("openai ws passthrough dialer is nil")
-	}
-
-	agentTaskRecoveryTried := false
-	oauthRecoveryStep := 0
-	var oauthCredentialOwner *Account
-	var upstreamConn openAIWSClientConn
-	var modelAttempt openAIWSModelAttempt
-	statusCode := 0
-	var handshakeHeaders http.Header
-	for {
-		var dialCredentialOwner *Account
-		headers, dialCredentialOwner, err = s.refreshOpenAIWSAuthHeaders(ctx, account, headers)
+	var dialResult openAIWSPassthroughDialResult
+	if pre := s.takeSourcePreconnection(ctx, c, account, initialUpstreamModel, OpenAIWSIngressModePassthrough, wsURL, headers, originalFirstClientMessage); pre != nil {
+		dialResult = pre.dial
+	} else {
+		dialResult, err = s.dialOpenAIWSPassthrough(ctx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
 		if err != nil {
-			return fmt.Errorf("refresh ws authentication headers: %w", err)
+			return err
 		}
-		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
-		sentHeaders := cloneHeader(headers)
-		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
-		modelAttempt = openAIWSModelAttemptForDial(account, attempted, sentHeaders)
-		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
-			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
-		}, headers, dialer)
-		cancelDial()
-		modelAttempt = modelAttempt.verified(upstreamConn, err)
-		if err == nil {
-			break
-		}
-		var handshakeErr *openAIWSHandshakeError
-		responseBody := []byte(nil)
-		if errors.As(err, &handshakeErr) && handshakeErr != nil {
-			responseBody = handshakeErr.Body
-		}
-		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
-		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
-			s.cooldownOpenAIWSModelUnavailable(ctx, account, modelAttempt, initialUpstreamModel)
-			recordOpenAIWSDialRejected(c, account, dialErr)
-			return newOpenAIUpstreamFailoverError(statusCode, handshakeHeaders, responseBody, err.Error(), false)
-		}
-		if s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
-			agentTaskRecoveryTried = true
-			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
-				return fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
-			}
-			continue
-		}
-		if statusCode == http.StatusUnauthorized {
-			if p := s.openAITokenProvider; p != nil {
-				p.refreshAPI.rejectVerifiedOpenAIAccess(dialCredentialOwner, sentHeaders.Get("Authorization"))
-			}
-			if oauthRecoveryStep < 2 {
-				var recovered bool
-				if oauthRecoveryStep == 0 {
-					headers, oauthCredentialOwner, recovered = s.reloadOpenAIOAuthHeaders(ctx, account, sentHeaders)
-				} else {
-					headers, oauthCredentialOwner, recovered = s.recoverOpenAIOAuthHeaders(ctx, oauthCredentialOwner, sentHeaders)
-				}
-				oauthRecoveryStep++
-				if recovered {
-					continue
-				}
-			} else if oauthCredentialOwner != nil && s.openAITokenProvider != nil && openAIWSDialAuthAttemptUnchanged(dialErr) {
-				s.recordOpenAIInferenceUnauthorizedAfterRefresh(ctx, oauthCredentialOwner, strings.TrimPrefix(sentHeaders.Get("Authorization"), "Bearer "), attempted)
-			}
-			if openAIWSDialAuthAttemptUnchanged(dialErr) {
-				s.recordOpenAIInferenceUnauthorized(ctx, attempted, dialErr.ResponseBody)
-			}
-		}
-		logOpenAIWSV2Passthrough(
-			"relay_dial_failed account_id=%d status_code=%d err=%s",
-			account.ID,
-			statusCode,
-			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
-		)
-		s.handleOpenAIWSDialTransientFailure(ctx, account, capturedSessionModel, dialErr)
-		recordOpenAIWSDialRejected(c, account, dialErr)
-		if statusCode == http.StatusTooManyRequests {
-			s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, handshakeHeaders, dialErr.ResponseBody, capturedSessionModel)
-			return s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, handshakeHeaders, dialErr.ResponseBody, err.Error(), false, false)
-		}
-		// The relay has not started: the handler can replay the first frame on
-		// another account instead of closing with "authentication failed".
-		if statusCode == http.StatusForbidden {
-			return s.newOpenAIWSDialForbiddenFailoverError(ctx, account, capturedSessionModel, dialErr)
-		}
-		if action := openAIWSSessionFallbackActionFor(classifyOpenAIWSAcquireError(dialErr)); action.capability {
-			s.markOpenAIWSSessionDisabled(resolveOpenAIWSSessionScope(c, account, originalFirstClientMessage), action.reason)
-		}
-		return s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
 	}
+	upstreamConn, modelAttempt := dialResult.conn, dialResult.modelAttempt
+	statusCode, handshakeHeaders := dialResult.statusCode, dialResult.handshakeHeaders
 	defer func() {
 		_ = upstreamConn.Close()
 	}()
@@ -1070,6 +1005,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		},
 		restoreToolNames: func(payload []byte) []byte {
 			return prepareOpenAIImageOutput(c, restoreCodexToolNamesFromContext(c, payload))
+		},
+		rewriteModelsETag: func(payload []byte) []byte {
+			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
 		},
 	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
@@ -1244,13 +1182,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				payload = s.ReplaceModelInBody(payload, model)
 			}
 			if isResponseCreate {
+				if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks); policyErr != nil {
+					return payload, nil, s.handleOpenAIWSEffortError(ctx, c, clientConn, hooks, policyErr)
+				} else {
+					payload = next
+				}
 				prepared, preflightErr := prepareOpenAIFinalWSProtocol(c, account, model, payload, webSearchHistory.begin(account, payload))
 				if preflightErr != nil {
 					return payload, nil, s.writeOpenAIProtocolValidationWS(ctx, c, clientConn, hooks, preflightErr)
 				}
 				payload = prepared
 				responsesLite := openAIResponsesLiteForNormalization(account, model, "", payload)
-				if normalized, changed, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, payload, account, responsesLite); normalizeErr != nil {
+				if normalized, changed, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, payload, account, responsesLite, preserveSourceToolUUIDs); normalizeErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", normalizeErr)
 				} else if changed {
 					payload = normalized
@@ -1806,6 +1749,137 @@ func markOpenAIWSV2PassthroughCyberPolicy(c *gin.Context, payload []byte) bool {
 	usage := OpenAIUsage{}
 	parseOpenAIWSResponseUsageFromCompletedEvent(payload, &usage)
 	return markOpenAICyberPolicyEvent(c, payload, http.StatusOK, &usage)
+}
+
+// openAIWSPassthroughDialResult describes the last actual upgrade attempt.
+// A successful caller owns conn. On failure, dialErr retains the upstream
+// response and cause separately from the relay's mapped error.
+type openAIWSPassthroughDialResult struct {
+	conn             openAIWSClientConn
+	statusCode       int
+	handshakeHeaders http.Header
+	modelAttempt     openAIWSModelAttempt
+	dialErr          *openAIWSDialError
+	handshakeDigest  [32]byte
+}
+
+func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
+	ctx context.Context,
+	c *gin.Context,
+	account *Account,
+	wsURL string,
+	headers http.Header,
+	capturedSessionModel, initialUpstreamModel string,
+	originalFirstClientMessage []byte,
+) (openAIWSPassthroughDialResult, error) {
+	var result openAIWSPassthroughDialResult
+	var err error
+	proxyURL := resolveAccountProxyURL(account)
+
+	dialer := s.getOpenAIWSPassthroughDialer()
+	if dialer == nil {
+		return result, errors.New("openai ws passthrough dialer is nil")
+	}
+
+	agentTaskRecoveryTried := false
+	oauthRecoveryStep := 0
+	var oauthCredentialOwner *Account
+	var upstreamConn openAIWSClientConn
+	var modelAttempt openAIWSModelAttempt
+	statusCode := 0
+	var handshakeHeaders http.Header
+	for {
+		var dialCredentialOwner *Account
+		headers, dialCredentialOwner, err = s.refreshOpenAIWSAuthHeaders(ctx, account, headers)
+		if err != nil {
+			return result, fmt.Errorf("refresh ws authentication headers: %w", err)
+		}
+		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		sentHeaders := cloneHeader(headers)
+		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
+		modelAttempt = openAIWSModelAttemptForDial(account, attempted, sentHeaders)
+		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
+			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
+		}, headers, dialer)
+		cancelDial()
+		modelAttempt = modelAttempt.verified(upstreamConn, err)
+		result = openAIWSPassthroughDialResult{
+			conn:             upstreamConn,
+			statusCode:       statusCode,
+			handshakeHeaders: handshakeHeaders,
+			modelAttempt:     modelAttempt,
+		}
+		if err == nil {
+			if originalFirstClientMessage == nil {
+				result.handshakeDigest = sourceHandshakeDigest(sentHeaders, wsURL, proxyURL, dialCredentialOwner)
+			}
+			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
+			break
+		}
+		var handshakeErr *openAIWSHandshakeError
+		responseBody := []byte(nil)
+		if errors.As(err, &handshakeErr) && handshakeErr != nil {
+			responseBody = handshakeErr.Body
+		}
+		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
+		result.dialErr = dialErr
+		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
+			s.cooldownOpenAIWSModelUnavailable(ctx, account, modelAttempt, initialUpstreamModel)
+			recordOpenAIWSDialRejected(c, account, dialErr)
+			return result, newOpenAIUpstreamFailoverError(statusCode, handshakeHeaders, responseBody, err.Error(), false)
+		}
+		if s.isAgentIdentityAccount(ctx, account) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
+			agentTaskRecoveryTried = true
+			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, account.GetCredential("task_id")); recoveryErr != nil {
+				return result, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
+			}
+			continue
+		}
+		if statusCode == http.StatusUnauthorized {
+			if p := s.openAITokenProvider; p != nil {
+				p.refreshAPI.rejectVerifiedOpenAIAccess(dialCredentialOwner, sentHeaders.Get("Authorization"))
+			}
+			if oauthRecoveryStep < 2 {
+				var recovered bool
+				if oauthRecoveryStep == 0 {
+					headers, oauthCredentialOwner, recovered = s.reloadOpenAIOAuthHeaders(ctx, account, sentHeaders)
+				} else {
+					headers, oauthCredentialOwner, recovered = s.recoverOpenAIOAuthHeaders(ctx, oauthCredentialOwner, sentHeaders)
+				}
+				oauthRecoveryStep++
+				if recovered {
+					continue
+				}
+			} else if oauthCredentialOwner != nil && s.openAITokenProvider != nil && openAIWSDialAuthAttemptUnchanged(dialErr) {
+				s.recordOpenAIInferenceUnauthorizedAfterRefresh(ctx, oauthCredentialOwner, strings.TrimPrefix(sentHeaders.Get("Authorization"), "Bearer "), attempted)
+			}
+			if openAIWSDialAuthAttemptUnchanged(dialErr) {
+				s.recordOpenAIInferenceUnauthorized(ctx, attempted, dialErr.ResponseBody)
+			}
+		}
+		logOpenAIWSV2Passthrough(
+			"relay_dial_failed account_id=%d status_code=%d err=%s",
+			account.ID,
+			statusCode,
+			truncateOpenAIWSLogValue(err.Error(), openAIWSLogValueMaxLen),
+		)
+		s.handleOpenAIWSDialTransientFailure(ctx, account, capturedSessionModel, dialErr)
+		recordOpenAIWSDialRejected(c, account, dialErr)
+		if statusCode == http.StatusTooManyRequests {
+			s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, handshakeHeaders, dialErr.ResponseBody, capturedSessionModel)
+			return result, s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, handshakeHeaders, dialErr.ResponseBody, err.Error(), false, false)
+		}
+		// The relay has not started: the handler can replay the first frame on
+		// another account instead of closing with "authentication failed".
+		if statusCode == http.StatusForbidden {
+			return result, s.newOpenAIWSDialForbiddenFailoverError(ctx, account, capturedSessionModel, dialErr)
+		}
+		if action := openAIWSSessionFallbackActionFor(classifyOpenAIWSAcquireError(dialErr)); action.capability {
+			s.markOpenAIWSSessionDisabled(resolveOpenAIWSSessionScope(c, account, originalFirstClientMessage), action.reason)
+		}
+		return result, s.mapOpenAIWSPassthroughDialError(err, statusCode, handshakeHeaders)
+	}
+	return result, nil
 }
 
 func (s *OpenAIGatewayService) mapOpenAIWSPassthroughDialError(

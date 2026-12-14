@@ -156,9 +156,11 @@ func (s *OpenAIGatewayService) guardOpenAICodexTurnStateEcho(c *gin.Context, acc
 	if s == nil || h == nil || account == nil {
 		return
 	}
-	state := strings.TrimSpace(h.Get(openAICodexTurnStateHeader))
-	if s.openAICodexTurnStateHasDifferentOwner(c, account, state) {
-		h.Del(openAICodexTurnStateHeader)
+	for _, value := range h.Values(openAICodexTurnStateHeader) {
+		if s.openAICodexTurnStateHasDifferentOwner(c, account, strings.TrimSpace(value)) {
+			h.Del(openAICodexTurnStateHeader)
+			return
+		}
 	}
 }
 
@@ -195,7 +197,7 @@ func (s *OpenAIGatewayService) openAICodexTurnStateHasDifferentOwner(c *gin.Cont
 		return false
 	}
 	if !origin.expiresAt.IsZero() && time.Now().After(origin.expiresAt) {
-		s.openaiCodexTurnStateOrigins.Delete(key)
+		s.openaiCodexTurnStateOrigins.CompareAndDelete(key, raw)
 		return false
 	}
 	return origin.accountID != account.ID || origin.oauthOwner != openAIOAuthOwnerForAccount(account)
@@ -211,7 +213,11 @@ func (s *OpenAIGatewayService) sweepOpenAICodexTurnStateOrigins() {
 	s.openaiCodexTurnStateOrigins.Range(func(key, value any) bool {
 		origin, ok := value.(openAICodexTurnStateOrigin)
 		if !ok || (!origin.expiresAt.IsZero() && now.After(origin.expiresAt)) {
-			s.openaiCodexTurnStateOrigins.Delete(key)
+			if ok {
+				s.openaiCodexTurnStateOrigins.CompareAndDelete(key, value)
+			} else {
+				s.openaiCodexTurnStateOrigins.Delete(key)
+			}
 		}
 		return true
 	})

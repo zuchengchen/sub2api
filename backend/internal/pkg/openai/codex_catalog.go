@@ -8,7 +8,7 @@ import (
 )
 
 // codexCatalogModelsJSON is the official codex-rs models-manager/models.json
-// pinned at HEAD d138398cef (rust-v0.164.0-alpha.9). It is the single source of
+// pinned at 90404dfbbcb0f7e4f277a34cf47c63aa71b6f60b. It is the single source of
 // truth for Codex model descriptors and prompts on the OAuth synthesis path;
 // the hash is asserted by TestCodexCatalogPinnedHash.
 //
@@ -71,13 +71,6 @@ func loadCodexCatalog() *codexCatalogIndex {
 			}
 			index.bySlug[slug] = model
 		}
-		for _, raw := range [][]byte{codexGPT62AstraMetadata, codexGPT62SolMetadata} {
-			var model CodexCatalogModel
-			if err := json.Unmarshal(raw, &model); err != nil {
-				panic(err)
-			}
-			index.bySlug[model.Slug] = model
-		}
 		codexCatalogValue = index
 	})
 	return codexCatalogValue
@@ -130,4 +123,4 @@ func CodexCatalogInstructionsForSlug(model string) string {
 
 // CodexCatalogPinnedHash is the sha256 of the embedded catalog. The generator
 // (backend/tools/codexprompts) prints this value after refreshing the file.
-const CodexCatalogPinnedHash = "943ca7fe1d19ed019054158303f0dbbd80b3bef43b3aa425a71aa7cb3fb52c2b"
+const CodexCatalogPinnedHash = "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb"

@@ -749,6 +749,26 @@ describe('admin RiskControlView', () => {
     wrapper.unmount()
   })
 
+  it('preserves account exclusions on save and labels upstream image safety rejections', async () => {
+    getConfig.mockResolvedValueOnce({
+      ...baseConfig(),
+      excluded_account_ids: [92, 107],
+      excluded_accounts: [{ id: 92, name: 'Selected relay', platform: 'openai', type: 'apikey' }],
+    })
+    const row = { ...auditLog(), action: 'image_safety', error: 'upstream rejected image' }
+    listLogs.mockResolvedValue({ items: [row], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    const summary = wrapper.get('[data-test="excluded-accounts-overview"]').text()
+    expect(summary).toContain('Selected relay')
+    expect(summary).toContain('#107')
+    expect(wrapper.text()).toContain('admin.riskControl.action.imageSafety')
+    await wrapper.get('[data-test="save-risk-control"]').trigger('click')
+    await flushPromises()
+    expect(updateConfig.mock.calls.at(-1)?.[0].excluded_account_ids).toEqual([92, 107])
+    wrapper.unmount()
+  })
+
   it('saves canonical Layer 1 and Layer 2 keyword lists without legacy aliases', async () => {
     const wrapper = mountView()
     await flushPromises()

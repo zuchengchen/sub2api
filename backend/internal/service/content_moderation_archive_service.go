@@ -78,7 +78,7 @@ func (s *ContentModerationService) CloseContentModerationRuntime() {
 	if s == nil {
 		return
 	}
-	s.stopBackgroundHealthWorkers()
+	s.Stop()
 	if s.archiveRuntime != nil {
 		s.archiveRuntime.Close()
 	}

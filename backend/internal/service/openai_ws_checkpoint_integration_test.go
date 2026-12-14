@@ -445,7 +445,7 @@ func TestHTTPToWSAutoContinuationConcurrentBranches(t *testing.T) {
 	require.Len(t, gjson.GetBytes(full, "input").Array(), 4)
 }
 
-func TestHTTPToWSCheckpointPrewarmEmptyTail(t *testing.T) {
+func TestHTTPToWSCheckpointPrewarmEmptyInput(t *testing.T) {
 	for _, exact := range []bool{false, true} {
 		t.Run(fmt.Sprint(exact), func(t *testing.T) {
 			frames := make(chan []byte, 3)
@@ -485,16 +485,16 @@ func TestHTTPToWSCheckpointPrewarmEmptyTail(t *testing.T) {
 			poolConfig := *svc.cfg
 			poolConfig.Gateway.OpenAIWS.ExactFidelityEnabled = false
 			svc.openaiWSPool.cfg = &poolConfig
-			c, _ := httpBridgeContext("empty-tail")
+			c, _ := httpBridgeContext("empty-prewarm")
 			c.Request.Header.Set("User-Agent", "synthetic-compatible-client")
 			_, err := svc.Forward(context.Background(), c, account, autoContinuationBody(false))
 			require.NoError(t, err)
 			warm, turn := <-frames, <-frames
 			require.False(t, gjson.GetBytes(warm, "generate").Bool())
 			require.True(t, gjson.GetBytes(warm, "generate").Exists())
-			require.NotEmpty(t, gjson.GetBytes(warm, "input").Array())
+			require.Equal(t, "[]", gjson.GetBytes(warm, "input").Raw)
 			require.Equal(t, "resp_warm", gjson.GetBytes(turn, "previous_response_id").String())
-			require.Equal(t, "[]", gjson.GetBytes(turn, "input").Raw)
+			require.JSONEq(t, gjson.GetBytes(autoContinuationBody(false), "input").Raw, gjson.GetBytes(turn, "input").Raw)
 		})
 	}
 }

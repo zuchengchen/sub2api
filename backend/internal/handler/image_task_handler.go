@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -292,6 +293,13 @@ func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Dura
 	recorderCtx, _ := gin.CreateTestContext(recorder)
 	taskCtx.Writer = recorderCtx.Writer
 	taskCtx.Request = request
+	if reservation, ok := contentModerationReservation(taskCtx); ok && reservation.Retain() {
+		cancelTask := cancel
+		cancel = sync.OnceFunc(func() {
+			cancelTask()
+			reservation.Release()
+		})
+	}
 	return taskCtx, recorder, cancel, nil
 }
 

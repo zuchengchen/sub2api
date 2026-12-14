@@ -223,8 +223,9 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 		return nil, err
 	}
 
-	// 执行请求
+	// 执行请求（按配置对上游 JSON 请求体做 gzip 压缩）
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
@@ -309,6 +310,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 	}
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
+	client = s.httpClientWithGzip(client)
 	client = httpClientWithGrokAccessDeniedFallback(client)
 	resp, err := doUpstreamRequest(client, req, s.upstreamDrainTimeout())
 	if err != nil {
@@ -1701,6 +1703,28 @@ func (d *decompressedBody) Close() error {
 	return d.closer.Close()
 }
 
+// The 90404dfbbc reqwest client advertises its response decoders after
+// application headers, before hyper adds framing. Both raw HTTP transports
+// and the OAuth device transport decode these codings in decompressResponseBody.
+func appendCodexResponseEncoding(req *http.Request, ordered []codexwire.HeaderKV) []codexwire.HeaderKV {
+	path := strings.TrimRight(req.URL.Path, "/")
+	switch {
+	case req.Method == http.MethodGet && strings.HasSuffix(path, "/codex/models"):
+	case req.Method == http.MethodPost && (strings.HasSuffix(path, "/codex/responses") || path == "/oauth/token"):
+	default:
+		return ordered
+	}
+	if !service.IsCodexSourceBuildHTTPIdentity(req.Header) {
+		return ordered
+	}
+	for _, field := range ordered {
+		if field.Name == "range" || field.Name == "accept-encoding" {
+			return ordered
+		}
+	}
+	return append(ordered, codexwire.HeaderKV{Name: "accept-encoding", Value: "zstd,gzip"})
+}
+
 // doCodexH1Uncontrolled routes a codex-lane request through the raw HTTP/1.1
 // client: OpenSSL-profile ClientHello without ALPN, hyper h1 header order and
 // casing, and one fresh connection per request — the official Codex CLI's
@@ -1711,6 +1735,7 @@ func (s *httpUpstreamService) doCodexH1Uncontrolled(req *http.Request, proxyURL 
 		return nil, err
 	}
 	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
+	ordered = appendCodexResponseEncoding(req, ordered)
 	filtered := ordered[:0]
 	for _, kv := range ordered {
 		// Framing headers are written by the transport after the user headers.
@@ -1798,6 +1823,7 @@ func (s *httpUpstreamService) doCodexH2Uncontrolled(req *http.Request, proxyURL 
 		}
 	}
 	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
+	ordered = appendCodexResponseEncoding(req, ordered)
 	// Framing headers are owned by the transport; content-length is emitted
 	// from the actual body length (skip_value_index → literal-not-indexed).
 	filtered := ordered[:0]

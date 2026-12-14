@@ -200,7 +200,7 @@ func TestOAuthReliabilityModelUnavailableTerminalWSBridgeMetered(t *testing.T) {
 		c, _ := newOpenAIUpstreamErrorTestContext(t)
 		payload := []byte(`{"type":"response.create","model":"gpt-5.2","instructions":"test","input":"hi"}`)
 		var writes [][]byte
-		result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic", payload, len(payload), "gpt-5.2", "", "", "", "", 1, func(body []byte) error { writes = append(writes, bytes.Clone(body)); return nil })
+		result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic", payload, len(payload), "gpt-5.2", "", "", "", "", 1, nil, func(body []byte) error { writes = append(writes, bytes.Clone(body)); return nil })
 		require.Error(t, err)
 		var failover *UpstreamFailoverError
 		require.False(t, errors.As(err, &failover))
@@ -349,7 +349,7 @@ func TestOAuthReliabilityModelUnavailableTerminalBridgeBareErrorUsage(t *testing
 	c, _ := newOpenAIUpstreamErrorTestContext(t)
 	payload := []byte(`{"type":"response.create","model":"gpt-5.2","instructions":"test","input":"hi"}`)
 	var writes [][]byte
-	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic", payload, len(payload), "gpt-5.2", "", "", "", "", 1, func(body []byte) error {
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic", payload, len(payload), "gpt-5.2", "", "", "", "", 1, nil, func(body []byte) error {
 		writes = append(writes, bytes.Clone(body))
 		return nil
 	})

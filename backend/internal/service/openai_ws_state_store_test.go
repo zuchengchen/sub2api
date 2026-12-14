@@ -275,3 +275,39 @@ func TestWithOpenAIWSStateStoreRedisTimeout_WithParentContext(t *testing.T) {
 	_, ok := ctx.Deadline()
 	require.True(t, ok, "应附加短超时")
 }
+
+func TestOpenAIWSStateStoreTurnStateFollowsCredential(t *testing.T) {
+	store := NewOpenAIWSStateStore(nil)
+	a := &Account{ID: 51, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"api_key": "synthetic-a"}}
+	b := *a
+	b.ID++
+	rekeyed := *a
+	rekeyed.Credentials = map[string]any{"api_key": "synthetic-b"}
+	store.BindSessionTurnStateForAccount(1, "scope", a, "from-a", time.Minute)
+	got, ok := store.GetSessionTurnStateForAccount(1, "scope", a)
+	require.True(t, ok)
+	require.Equal(t, "from-a", got)
+	for _, foreign := range []*Account{&b, &rekeyed} {
+		state, found := store.GetSessionTurnStateForAccount(1, "scope", foreign)
+		require.False(t, found)
+		require.Empty(t, state)
+	}
+	// Concurrent replacements can evict an entry, but may never return a
+	// different account's state under the caller's credential.
+	done := make(chan bool, 2)
+	for _, owner := range []*Account{a, &b} {
+		go func(account *Account) {
+			state := fmt.Sprintf("state-%d", account.ID)
+			for range 100 {
+				store.BindSessionTurnStateForAccount(1, "scope", account, state, time.Minute)
+				if got, ok := store.GetSessionTurnStateForAccount(1, "scope", account); ok && got != state {
+					done <- false
+					return
+				}
+			}
+			done <- true
+		}(owner)
+	}
+	require.True(t, <-done)
+	require.True(t, <-done)
+}

@@ -75,7 +75,7 @@ func recordGatewayNativeTLS() ([]map[string]any, error) {
 		svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, repository.NewHTTPUpstream(cfg), nil, nil, nil, nil, nil, nil, nil, nil)
 		svc.StopOpenAICodexTicketHarvester()
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		body := []byte(`{"model":"gpt-6-astra","instructions":"Reply briefly.","input":[{"role":"user","content":"ok"}],"stream":true,"store":false}`)
+		body := []byte(`{"model":"` + fixtureModel + `","instructions":"Reply briefly.","input":[{"role":"user","content":"ok"}],"stream":true,"store":false}`)
 		if !websocket {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body))).WithContext(ctx)

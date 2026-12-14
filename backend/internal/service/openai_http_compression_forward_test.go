@@ -312,7 +312,7 @@ func TestOpenAIHTTPCompressionWSIngressHTTPBridge(t *testing.T) {
 				result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 					context.Background(), c, account, "synthetic-token", payload, len(payload),
 					"gpt-6-astra", "", "", "", "", 1,
-					func(event []byte) error {
+					nil, func(event []byte) error {
 						events = append(events, bytes.Clone(event))
 						return nil
 					},

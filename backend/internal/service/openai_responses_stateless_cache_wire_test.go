@@ -74,25 +74,32 @@ func TestResponsesStatelessCacheFullGenerationUsesSingleWireRequest(t *testing.T
 			frame := <-frames
 			require.True(t, json.Valid(frame))
 			require.NotEmpty(t, gjson.GetBytes(frame, "prompt_cache_key").String())
-			require.NotEmpty(t, gjson.GetBytes(frame, "input").Array())
-			require.Contains(t, string(frame), "lookup result")
-			require.Contains(t, string(frame), "opaque-fixture")
 			assignment, action := responsesStatelessCacheTrialObservation(c)
 			if mode == "" {
 				require.Empty(t, assignment)
-				require.True(t, gjson.GetBytes(frame, "generate").Exists())
-				require.False(t, gjson.GetBytes(frame, "generate").Bool())
+				require.Equal(t, gjson.False, gjson.GetBytes(frame, "generate").Type)
+				require.False(t, gjson.GetBytes(frame, "previous_response_id").Exists())
+				require.Equal(t, "[]", gjson.GetBytes(frame, "input").Raw)
 				require.Len(t, frames, 1)
-				next := <-frames
-				require.Equal(t, "resp_warm", gjson.GetBytes(next, "previous_response_id").String())
-				require.Empty(t, gjson.GetBytes(next, "input").Array())
+				frame = <-frames
+				require.Equal(t, "resp_warm", gjson.GetBytes(frame, "previous_response_id").String())
 			} else {
 				require.Equal(t, "fixed_full", assignment)
 				require.Equal(t, "full_input_written", action)
 				require.False(t, gjson.GetBytes(frame, "previous_response_id").Exists())
-				require.False(t, gjson.GetBytes(frame, "generate").Exists())
-				require.Empty(t, frames)
 			}
+			require.Empty(t, frames)
+			require.True(t, json.Valid(frame))
+			require.NotEmpty(t, gjson.GetBytes(frame, "prompt_cache_key").String())
+			require.False(t, gjson.GetBytes(frame, "generate").Exists())
+			input := gjson.GetBytes(frame, "input")
+			require.Equal(t, "opaque-fixture", input.Get(`#(type=="reasoning").encrypted_content`).String())
+			call := input.Get(`#(type=="function_call")`)
+			resultItem := input.Get(`#(type=="function_call_output")`)
+			require.Equal(t, "lookup", call.Get("name").String())
+			require.NotEmpty(t, call.Get("call_id").String())
+			require.Equal(t, call.Get("call_id").String(), resultItem.Get("call_id").String())
+			require.Equal(t, "lookup result", resultItem.Get("output").String())
 		})
 	}
 }

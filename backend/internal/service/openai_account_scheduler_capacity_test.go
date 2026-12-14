@@ -483,7 +483,7 @@ func TestOpenAIAccountSchedulerCapacity_QueuedRequestAcquiresEligibleAlternative
 					failureThreshold: 1, failureWindow: time.Minute, quarantineTTL: time.Minute, maxEntries: 16,
 				}),
 			}
-			tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(proxyID, time.Now())
+			tripped, _ := svc.openaiProxyStreamCircuit.recordFailure(openAIProxyStreamCircuitKey{accountID: blocked.ID, proxyID: proxyID}, time.Now())
 			require.True(t, tripped)
 			excluded := map[int64]struct{}{failed.ID: {}}
 			selection, _, err := svc.SelectAccountWithSchedulerForCapability(ctx, &groupID, "", "queued",

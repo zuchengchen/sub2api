@@ -150,6 +150,7 @@ func registerContentModerationRoutes(admin *gin.RouterGroup, h *handler.Handlers
 		// Explicit name for the paid/real API usability test. Keep the legacy
 		// route above for existing admin clients.
 		risk.POST("/deepseek/channels/:id/test-api", h.Admin.ContentModeration.TestContentModerationChannelAPI)
+		risk.GET("/accounts/search", h.Admin.ContentModeration.SearchAccounts)
 		risk.GET("/status", h.Admin.ContentModeration.GetStatus)
 		risk.GET("/usage-policy", h.Admin.UsagePolicy.GetConfig)
 		risk.PUT("/usage-policy", h.Admin.UsagePolicy.UpdateConfig)

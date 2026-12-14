@@ -189,7 +189,7 @@ func gatewayMain(args []string) int {
 	meta := map[string]any{
 		"codex_version": actualVersion, "source_commit": *commit, "binary_sha256": fmt.Sprintf("%x", sha256.Sum256(binary)),
 		"models_sha256": fmt.Sprintf("%x", sha256.Sum256(modelsJSON)), "recorded_at": time.Now().UTC().Format(time.RFC3339),
-		"recorder": "backend/tools/codexgolden gateway", "tls_mode": recorderTLSMode(), "model": "gpt-6-astra", "reasoning_effort": "xhigh", "scenarios": names, "native_tls_pending": false, "candidate_ingress_mode": *ingressMode, "gateway_config_sha256": gatewayHash,
+		"recorder": "backend/tools/codexgolden gateway", "tls_mode": recorderTLSMode(), "model": fixtureModel, "reasoning_effort": "xhigh", "scenarios": names, "native_tls_pending": false, "candidate_ingress_mode": *ingressMode, "gateway_config_sha256": gatewayHash,
 	}
 	if hash, ok := buildMeta["source_build_receipt_sha256"]; ok {
 		meta["source_build_receipt_sha256"] = hash
@@ -277,7 +277,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := configureGatewayIngressMode(cfg, account, ingressMode); err != nil {
 		return nil, nil, nil, err
 	}
-	configHash := gatewayConfigFingerprint(cfg)
+	configHash := gatewayConfigFingerprint(cfg, account)
 	upstream := gatewayObservedHTTPUpstream{HTTPUpstream: repository.NewHTTPUpstream(cfg)}
 	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
 	svc.StopOpenAICodexTicketHarvester()
@@ -348,11 +348,31 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 				mu.Unlock()
 			}()
 
+			// The isolated repository has one eligible synthetic account. Let the
+			// production service negotiate its upstream before accepting the CLI.
+			model := svc.CodexSourcePreconnectModel(c)
+			observation.PreconnectModel = model
+			pre, err := svc.PreconnectCodexSourceWebSocket(r.Context(), c, acc, model)
+			if pre != nil {
+				defer pre.Close()
+				observation.Preconnected = true
+			}
+			if errors.Is(err, service.ErrCodexSourceUpgradeRequired) {
+				observation.DownstreamStatus = http.StatusUpgradeRequired
+				w.WriteHeader(http.StatusUpgradeRequired)
+				return
+			}
+			if err != nil {
+				recordError(err)
+				http.Error(w, "gateway preconnect failed", http.StatusBadGateway)
+				return
+			}
 			conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{CompressionMode: coderws.CompressionContextTakeover})
 			if err != nil {
 				recordError(err)
 				return
 			}
+			observation.DownstreamStatus = http.StatusSwitchingProtocols
 			defer conn.CloseNow()
 			conn.SetReadLimit(service.ResolveOpenAIWSClientReadLimitBytes(cfg))
 			_, first, err := service.ReadOpenAIWSClientMessage(r.Context(), conn, 30*time.Second, coderws.StatusPolicyViolation, "missing first response.create message")
@@ -366,8 +386,18 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 					fingerprintIngress = append(fingerprintIngress, entry)
 					mu.Unlock()
 				}
+				// The upstream handshake may have refreshed credentials. Use the
+				// same synthetic account, reloaded after the first frame arrives.
+				if pre != nil {
+					acc, err = accounts.GetByID(r.Context(), id)
+					if err != nil {
+						recordError(err)
+					}
+				}
 				var token string
-				token, _, err = svc.GetAccessToken(r.Context(), acc)
+				if err == nil {
+					token, _, err = svc.GetAccessToken(r.Context(), acc)
+				}
 				if err == nil {
 					err = svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, acc, token, first, nil)
 				}
@@ -384,6 +414,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 			}
 			return
 		}
+		service.SetOpenAIClientTransport(c, service.OpenAIClientTransportHTTP)
 		body, err := requestbody.ReadRequestBodyWithPrealloc(r)
 		if err == nil {
 			entry, captureErr := gatewayIngressFingerprint("http", r.Header, body)
@@ -406,7 +437,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	}))
 	defer server.Close()
 	ingress = strings.TrimPrefix(server.URL, "http://")
-	_, runErr := runCodex(ctx, bin, "", sb, "Reply with ok.")
+	_, runErr := runCodex(ctx, bin, "", sb, "Reply with ok.", up.refreshClaim)
 	if err := os.CopyFS(filepath.Join(out, "driver", sc.Name), os.DirFS(sb.root)); err != nil {
 		return nil, nil, nil, fmt.Errorf("save synthetic driver evidence: %w", err)
 	}
@@ -449,6 +480,11 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
+	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" {
+		if err := validateGatewaySourcePreconnect(sc.Name, ingressObservations, routes, recs); err != nil {
+			return recs, hellos.export(), provenance, err
+		}
+	}
 	normalized, err := normalizeRecords(recs, sb, up.port())
 	if err != nil {
 		return nil, nil, provenance, err
@@ -475,6 +511,9 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	provenance["fixture_endpoint_mapping"] = map[string]string{"chatgpt.com": "localhost", "auth.openai.com": "localhost"}
 	if runErr != nil || ctx.Err() != nil {
 		return normalized, hellos.export(), provenance, fmt.Errorf("CLI failed: exec=%v context=%v: %s", runErr, ctx.Err(), tail(stderr, 2000))
+	}
+	if err := validateLiveFixtureModel(recs); err != nil {
+		return normalized, hellos.export(), provenance, err
 	}
 	if err := validateScenario(sc, recs); err != nil {
 		return normalized, hellos.export(), provenance, err
@@ -505,6 +544,7 @@ func gatewayScenarioConfig() *config.Config {
 	cfg.Gateway.OpenAITiboRoute.Enabled = &disableTibo
 	cfg.Gateway.OpenAIWS.Enabled = true
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	cfg.Gateway.OpenAIWS.SourcePreconnectEnabled = true
 	cfg.Gateway.OpenAIWS.ResponsesWebsocketsV2 = true
 	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
 	cfg.Gateway.OpenAIWS.IngressModeDefault = "passthrough"
@@ -524,7 +564,7 @@ func gatewaySyntheticModelPolicyExtra(extra map[string]any) map[string]any {
 		out[key] = value
 	}
 	out[service.OpenAIAstraPolicyExtraKey] = map[string]any{
-		"model":          "gpt-6-astra",
+		"model":          fixtureModel,
 		"recent_samples": []any{map[string]any{"verdict": "healthy", "at": "2020-01-01T00:00:00Z"}},
 	}
 	return out

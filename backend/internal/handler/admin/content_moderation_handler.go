@@ -55,6 +55,7 @@ type contentModerationConfigRequest struct {
 	AutoBanEnabled          *bool                                            `json:"auto_ban_enabled"`
 	BanThreshold            *int                                             `json:"ban_threshold"`
 	ViolationWindowHours    *int                                             `json:"violation_window_hours"`
+	ExcludedAccountIDs      *[]int64                                         `json:"excluded_account_ids"`
 	// cyber_policy 命中是否排除出自动封号计数；前端 RiskControlView 已发送该字段，
 	// service.UpdateContentModerationConfigInput 已支持，此前 handler 层缺透传导致开关静默失效。
 	CyberPolicyExcludeFromBanCount *bool                                 `json:"cyber_policy_exclude_from_ban_count"`
@@ -116,6 +117,7 @@ func (h *ContentModerationHandler) UpdateConfig(c *gin.Context) {
 		RemoteReviewers:                req.RemoteReviewers,
 		AllGroups:                      req.AllGroups,
 		GroupIDs:                       req.GroupIDs,
+		ExcludedAccountIDs:             req.ExcludedAccountIDs,
 		RecordNonHits:                  req.RecordNonHits,
 		BlockStatus:                    req.BlockStatus,
 		BlockMessage:                   req.BlockMessage,
@@ -287,6 +289,45 @@ func (h *ContentModerationHandler) ClearFlaggedHashes(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+func (h *ContentModerationHandler) SearchAccounts(c *gin.Context) {
+	allGroups := strings.EqualFold(strings.TrimSpace(c.Query("all_groups")), "true") || strings.TrimSpace(c.Query("all_groups")) == "1"
+	var groupIDs []int64
+	for _, rawVal := range c.QueryArray("group_ids") {
+		for _, part := range strings.Split(rawVal, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(part, 10, 64)
+			if err != nil || id <= 0 {
+				response.BadRequest(c, "Invalid group_ids")
+				return
+			}
+			groupIDs = append(groupIDs, id)
+		}
+	}
+	limit := 20
+	if rawLimit := strings.TrimSpace(c.Query("limit")); rawLimit != "" {
+		parsedLimit, err := strconv.Atoi(rawLimit)
+		if err != nil || parsedLimit <= 0 {
+			response.BadRequest(c, "Invalid limit")
+			return
+		}
+		limit = parsedLimit
+	}
+	items, err := h.service.SearchAccounts(c.Request.Context(), service.ContentModerationAccountSearchFilter{
+		Search:    strings.TrimSpace(c.Query("search")),
+		AllGroups: allGroups,
+		GroupIDs:  groupIDs,
+		Limit:     limit,
+	})
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, items)
 }
 
 func (h *ContentModerationHandler) PreviewArchive(c *gin.Context) {

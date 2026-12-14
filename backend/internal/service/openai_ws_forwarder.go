@@ -58,8 +58,9 @@ var openAIWSIngressPreflightPingIdle = 20 * time.Second
 
 // openAIWSFallbackError 表示可安全回退到 HTTP 的 WS 错误（尚未写下游）。
 type openAIWSFallbackError struct {
-	Reason string
-	Err    error
+	retryAt time.Time
+	Reason  string
+	Err     error
 }
 
 func (e *openAIWSFallbackError) Error() string {
@@ -80,7 +81,12 @@ func (e *openAIWSFallbackError) Unwrap() error {
 }
 
 func wrapOpenAIWSFallback(reason string, err error) error {
-	return &openAIWSFallbackError{Reason: strings.TrimSpace(reason), Err: err}
+	fallback := &openAIWSFallbackError{Reason: strings.TrimSpace(reason), Err: err}
+	var dial *openAIWSDialError
+	if errors.As(err, &dial) && dial != nil {
+		fallback.retryAt = openAIWSRetryDeadline(dial.ResponseHeaders.Get("Retry-After"), time.Now())
+	}
+	return fallback
 }
 
 // OpenAIWSClientCloseError 表示应以指定 WebSocket close code 主动关闭客户端连接的错误。
@@ -243,6 +249,7 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
+	BridgeHistory *ResponsesWSBridgeHistory
 	// ClientLifecycleContext is the request context before an ingress lease
 	// adds its independent cancellation signal. Downstream writes bind to it
 	// so shutdown and disconnect cancellation remain direct during lease loss.

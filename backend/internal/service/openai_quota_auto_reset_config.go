@@ -16,6 +16,8 @@ const (
 	OpenAIAutoResetCredit7dThresholdExtraKey  = "auto_reset_credit_7d_threshold"
 	OpenAIAutoResetCreditStateExtraKey        = "codex_auto_reset_credit_state"
 	OpenAIAutoResetCreditOptInVersionExtraKey = "auto_reset_credit_opt_in_version"
+	OpenAIAutoResetCredit5hDisabledExtraKey   = "auto_reset_credit_5h_disabled"
+	OpenAIAutoResetCredit7dDisabledExtraKey   = "auto_reset_credit_7d_disabled"
 
 	openAIAutoResetCreditDefaultThreshold = 1.0
 	openAIAutoResetCreditMinimumThreshold = 0.001
@@ -28,6 +30,8 @@ type OpenAIAutoResetCreditConfig struct {
 	Enabled     bool
 	Threshold5h float64
 	Threshold7d float64
+	Disabled5h  bool
+	Disabled7d  bool
 }
 
 // ResolveOpenAIAutoResetCreditConfig 只接受 OpenAI OAuth 账号；历史账号未配置时
@@ -44,6 +48,8 @@ func ResolveOpenAIAutoResetCreditConfig(account *Account) OpenAIAutoResetCreditC
 	// since its removal. Restoring the worker must require a new explicit opt-in.
 	version, _ := resolveAccountExtraNumber(account.Extra, OpenAIAutoResetCreditOptInVersionExtraKey)
 	config.Enabled = account.Extra[OpenAIAutoResetCreditEnabledExtraKey] == true && version == openAIAutoResetCreditOptInVersion
+	config.Disabled5h = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit5hDisabledExtraKey)
+	config.Disabled7d = resolveAccountExtraBool(account.Extra, OpenAIAutoResetCredit7dDisabledExtraKey)
 	if value, ok := resolveAccountExtraNumber(account.Extra, OpenAIAutoResetCredit5hThresholdExtraKey); ok && isValidOpenAIAutoResetThreshold(value) {
 		config.Threshold5h = value
 	}
@@ -70,7 +76,9 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, extra map
 	_, hasEnabled := normalized[OpenAIAutoResetCreditEnabledExtraKey]
 	_, has5h := normalized[OpenAIAutoResetCredit5hThresholdExtraKey]
 	_, has7d := normalized[OpenAIAutoResetCredit7dThresholdExtraKey]
-	if !hasEnabled && !has5h && !has7d {
+	_, hasDisabled5h := normalized[OpenAIAutoResetCredit5hDisabledExtraKey]
+	_, hasDisabled7d := normalized[OpenAIAutoResetCredit7dDisabledExtraKey]
+	if !hasEnabled && !has5h && !has7d && !hasDisabled5h && !hasDisabled7d {
 		return normalized, nil
 	}
 	if platform != PlatformOpenAI || accountType != AccountTypeOAuth {
@@ -88,18 +96,32 @@ func normalizeOpenAIAutoResetCreditExtra(platform, accountType string, extra map
 	if enabled {
 		normalized[OpenAIAutoResetCreditOptInVersionExtraKey] = openAIAutoResetCreditOptInVersion
 	}
-	for key, present := range map[string]bool{
-		OpenAIAutoResetCredit5hThresholdExtraKey: has5h,
-		OpenAIAutoResetCredit7dThresholdExtraKey: has7d,
+	for _, key := range []string{
+		OpenAIAutoResetCredit5hDisabledExtraKey,
+		OpenAIAutoResetCredit7dDisabledExtraKey,
 	} {
-		if !present {
+		if value, ok := normalized[key]; ok {
+			if _, valid := value.(bool); !valid {
+				return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_CONDITION_INVALID", "%s must be a boolean", key)
+			}
+		}
+	}
+	if enabled && normalized[OpenAIAutoResetCredit5hDisabledExtraKey] == true && normalized[OpenAIAutoResetCredit7dDisabledExtraKey] == true {
+		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_CONDITION_REQUIRED", "at least one automatic reset credit condition must be selected")
+	}
+	for _, key := range []string{
+		OpenAIAutoResetCredit5hThresholdExtraKey,
+		OpenAIAutoResetCredit7dThresholdExtraKey,
+	} {
+		raw, ok := normalized[key]
+		if !ok {
 			if enabled {
 				normalized[key] = openAIAutoResetCreditDefaultThreshold
 			}
 			continue
 		}
-		value, ok := parseOpenAIAutoResetThreshold(normalized[key])
-		if !ok || !isValidOpenAIAutoResetThreshold(value) {
+		value, valid := parseOpenAIAutoResetThreshold(raw)
+		if !valid || !isValidOpenAIAutoResetThreshold(value) {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_AUTO_RESET_CREDIT_THRESHOLD_INVALID", "%s must be between 0.001 and 1.0", key)
 		}
 		normalized[key] = value
@@ -117,6 +139,8 @@ func stripOpenAIAutoResetCreditManagedExtra(extra map[string]any, stripConfig bo
 		delete(extra, OpenAIAutoResetCreditEnabledExtraKey)
 		delete(extra, OpenAIAutoResetCredit5hThresholdExtraKey)
 		delete(extra, OpenAIAutoResetCredit7dThresholdExtraKey)
+		delete(extra, OpenAIAutoResetCredit5hDisabledExtraKey)
+		delete(extra, OpenAIAutoResetCredit7dDisabledExtraKey)
 	}
 	return extra
 }

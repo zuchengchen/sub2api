@@ -109,7 +109,7 @@ func TestOpsUserErrorCategoryFilters(t *testing.T) {
 
 	ops := service.NewOpsService(repo, nil, nil, nil, nil, nil, nil, nil, nil)
 	settings := service.NewSettingService(opsCategoryTestSettings{}, nil)
-	usageHandler := handler.NewUsageHandler(nil, nil, ops, settings)
+	usageHandler := handler.NewUsageHandler(nil, nil, ops, settings, nil)
 	adminHandler := adminhandler.NewOpsHandler(ops)
 	gin.SetMode(gin.TestMode)
 	router := gin.New()

@@ -45,7 +45,7 @@ var (
 )
 
 // codexDeviceDroppedHeaders are added by Go/req or by legacy browser
-// impersonation and are never sent by the Codex CLI on these calls.
+// impersonation. The transport negotiates response compression separately.
 var codexDeviceDroppedHeaders = map[string]bool{
 	"accept-encoding": true,
 	"accept-language": true,
@@ -172,6 +172,9 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 		}
 	}
 	ordered := codexDeviceOrderedHeaders(r.URL.String(), headers)
+	if !t.authCode {
+		ordered = appendCodexResponseEncoding(r, ordered)
+	}
 	profile := t.profile
 	var pool *codexwire.H2Pool
 	var h1Pool *codexwire.H1Pool

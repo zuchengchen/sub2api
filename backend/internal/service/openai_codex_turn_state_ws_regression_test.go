@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -66,5 +67,48 @@ func TestCodexOAuthTurnStateAcrossHTTPAndWebSocket(t *testing.T) {
 			svc.guardOpenAICodexTurnStateEcho(origin, &Account{ID: 746}, echo)
 			require.Empty(t, echo.Get(openAICodexTurnStateHeader), "delivered WS state cannot return over another account's HTTP request")
 		})
+	}
+}
+
+func TestCodexTurnStateHTTPBuildersPreserveOwnerAndStripForeignEcho(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: newOpenAIWSExecutionScopeTestConfig()}
+	owner := newOpenAIOAuthNamespaceTestAccount()
+	other := *owner
+	other.ID++
+	for _, mode := range []string{"normal", "passthrough"} {
+		for _, account := range []*Account{owner, &other} {
+			caseName := "owner"
+			if account != owner {
+				caseName = "foreign"
+			}
+			t.Run(mode+"/"+caseName, func(t *testing.T) {
+				c, _ := newTurnStateTestContext(t, 72, "cross-transport")
+				svc.noteOpenAICodexTurnStateProvenance(c, owner, "previous-state")
+				c.Request.Header.Add(openAICodexTurnStateHeader, "unknown-state")
+				c.Request.Header.Add(openAICodexTurnStateHeader, "previous-state")
+				body := []byte(`{"model":"gpt-5.5","input":[{"role":"user","content":"preserve me"}],"client_metadata":{"x-codex-turn-state":"previous-state","other":"unchanged"}}`)
+				var req *http.Request
+				var err error
+				if mode == "passthrough" {
+					req, err = svc.buildUpstreamRequestOpenAIPassthrough(t.Context(), c, account, body, "synthetic")
+				} else {
+					req, err = svc.buildUpstreamRequest(t.Context(), c, account, body, "synthetic", true, "", true)
+				}
+				require.NoError(t, err)
+				defer req.Body.Close()
+				raw, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.Contains(t, string(raw), "preserve me")
+				require.Equal(t, "unchanged", gjson.GetBytes(raw, "client_metadata.other").String())
+				state := gjson.GetBytes(raw, "client_metadata."+openAICodexTurnStateHeader)
+				if account == owner {
+					require.Contains(t, req.Header.Values(openAICodexTurnStateHeader), "previous-state")
+					require.Equal(t, "previous-state", state.String())
+				} else {
+					require.Empty(t, req.Header.Values(openAICodexTurnStateHeader))
+					require.False(t, state.Exists())
+				}
+			})
+		}
 	}
 }

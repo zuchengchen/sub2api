@@ -70,9 +70,13 @@ func CheckTokenVersion(ctx context.Context, account *Account, repo AccountReposi
 		return nil, false
 	}
 
+	return checkTokenVersionWithReader(ctx, account, repo.GetByID)
+}
+
+func checkTokenVersionWithReader(ctx context.Context, account *Account, read func(context.Context, int64) (*Account, error)) (*Account, bool) {
 	currentVersion := account.GetCredentialAsInt64("_token_version")
 
-	latestAccount, err := repo.GetByID(ctx, account.ID)
+	latestAccount, err := read(ctx, account.ID)
 	if err != nil || latestAccount == nil {
 		// 查询失败，默认允许缓存，不返回 latestAccount
 		return nil, false

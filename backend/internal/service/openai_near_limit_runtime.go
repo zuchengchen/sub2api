@@ -24,6 +24,7 @@ type openAINearLimitRuntimeState struct {
 	backoffUntil    time.Time
 	probeLeaseUntil time.Time
 	reason          string
+	yieldOnce       bool
 }
 
 type openAINearLimitCandidate struct {
@@ -36,7 +37,7 @@ type openAINearLimitCandidate struct {
 type skipOpenAINearLimitKey struct{}
 
 // WithSkipOpenAINearLimitAccounts skips chaining additional near-limit accounts
-// for this request. Production request paths do not use it.
+// for this request, including when a continuation needs a fallback.
 func WithSkipOpenAINearLimitAccounts(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -155,7 +156,7 @@ func openAINearLimitSnapshotFresh(extra map[string]any, now time.Time) bool {
 	if updatedAt.IsZero() {
 		return false
 	}
-	return now.Sub(updatedAt) <= openAICodexAutoPauseStaleAfter
+	return !updatedAt.After(now) && now.Sub(updatedAt) <= openAICodexAutoPauseStaleAfter
 }
 
 func openAINearLimitWindowHit(extra map[string]any, window string, now time.Time) (openAINearLimitCandidate, bool) {
@@ -222,22 +223,9 @@ func openAINearLimitHigherPriority(a, b openAINearLimitCandidate) bool {
 	return aID < bID
 }
 
-func sortOpenAINearLimitCandidates(cands []openAINearLimitCandidate) {
-	for i := 1; i < len(cands); i++ {
-		j := i
-		for j > 0 && openAINearLimitHigherPriority(cands[j], cands[j-1]) {
-			cands[j], cands[j-1] = cands[j-1], cands[j]
-			j--
-		}
-	}
-}
-
-// MarkOpenAINearLimit429 records a 2s in-process probe backoff when the account
-// is currently a 95% near-limit candidate. It is not a database cooldown.
-func MarkOpenAINearLimit429(account *Account) {
-	if account == nil {
-		return
-	}
+// Keep the longer backoff when concurrent requests finish out of order.
+// A quick response must not clear another request's 429, timeout or lease.
+func recordOpenAINearLimitBackoff(account *Account, duration time.Duration, reason string) {
 	now := time.Now()
 	if _, ok := classifyOpenAINearLimitCandidate(account, now); !ok {
 		return
@@ -249,112 +237,73 @@ func MarkOpenAINearLimit429(account *Account) {
 		st = &openAINearLimitRuntimeState{}
 		openAINearLimitState[account.ID] = st
 	}
-	st.backoffUntil = now.Add(openAINearLimit429ProbeBackoff(nil))
-	st.reason = "429"
+	if until := now.Add(duration); until.After(st.backoffUntil) {
+		st.backoffUntil = until
+		st.reason = reason
+	}
+}
+
+// MarkOpenAINearLimit429 records a short in-process backoff, not a DB cooldown.
+func MarkOpenAINearLimit429(account *Account) {
+	markOpenAINearLimit429WithConfig(account, nil)
 }
 
 func markOpenAINearLimit429WithConfig(account *Account, cfg *config.Config) {
-	if account == nil {
-		return
-	}
-	now := time.Now()
-	if _, ok := classifyOpenAINearLimitCandidate(account, now); !ok {
-		return
-	}
-	openAINearLimitMu.Lock()
-	defer openAINearLimitMu.Unlock()
-	st := openAINearLimitState[account.ID]
-	if st == nil {
-		st = &openAINearLimitRuntimeState{}
-		openAINearLimitState[account.ID] = st
-	}
-	st.backoffUntil = now.Add(openAINearLimit429ProbeBackoff(cfg))
-	st.reason = "429"
+	recordOpenAINearLimitBackoff(account, openAINearLimit429ProbeBackoff(cfg), "429")
 }
 
 func MarkOpenAINearLimitFirstTokenTimeout(account *Account) {
-	if account == nil {
-		return
-	}
-	now := time.Now()
-	if _, ok := classifyOpenAINearLimitCandidate(account, now); !ok {
-		return
-	}
-	openAINearLimitMu.Lock()
-	defer openAINearLimitMu.Unlock()
-	st := openAINearLimitState[account.ID]
-	if st == nil {
-		st = &openAINearLimitRuntimeState{}
-		openAINearLimitState[account.ID] = st
-	}
-	st.backoffUntil = now.Add(openAINearLimitTTFTBackoff(nil))
-	st.reason = "first_token_timeout"
+	recordOpenAINearLimitBackoff(account, openAINearLimitTTFTBackoff(nil), "first_token_timeout")
 }
 
 func updateOpenAINearLimitTTFTState(account *Account, firstToken time.Duration, cfg *config.Config) {
-	if account == nil {
-		return
+	if firstToken > openAINearLimitTTFTThreshold(cfg) {
+		recordOpenAINearLimitBackoff(account, openAINearLimitTTFTBackoff(cfg), "ttft")
 	}
-	now := time.Now()
-	if _, ok := classifyOpenAINearLimitCandidate(account, now); !ok {
-		return
-	}
-	threshold := openAINearLimitTTFTThreshold(cfg)
-	openAINearLimitMu.Lock()
-	defer openAINearLimitMu.Unlock()
-	if firstToken <= threshold {
-		delete(openAINearLimitState, account.ID)
-		return
-	}
-	st := openAINearLimitState[account.ID]
-	if st == nil {
-		st = &openAINearLimitRuntimeState{}
-		openAINearLimitState[account.ID] = st
-	}
-	st.backoffUntil = now.Add(openAINearLimitTTFTBackoff(cfg))
-	st.reason = "ttft"
 }
 
-func canClaimOpenAINearLimitPreference(accountID int64, now time.Time, checkBackoff bool) bool {
+func canClaimOpenAINearLimitPreference(accountID int64, now time.Time) bool {
 	openAINearLimitMu.Lock()
 	defer openAINearLimitMu.Unlock()
 	st := openAINearLimitState[accountID]
-	if st == nil {
-		return true
-	}
-	if !st.probeLeaseUntil.IsZero() && now.Before(st.probeLeaseUntil) {
-		return false
-	}
-	if checkBackoff && !st.backoffUntil.IsZero() && now.Before(st.backoffUntil) {
-		return false
-	}
-	return true
+	return st == nil || (!now.Before(st.backoffUntil) && !now.Before(st.probeLeaseUntil))
 }
 
-func claimOpenAINearLimitPreference(accountID int64, lease time.Duration) bool {
-	now := time.Now()
+// Give the ordinary scheduler the next comparable opportunity after a bonus.
+// This prevents a serial stream of new sessions monopolizing one account.
+func yieldOpenAINearLimitPreference(accountID int64) bool {
 	openAINearLimitMu.Lock()
 	defer openAINearLimitMu.Unlock()
+	if st := openAINearLimitState[accountID]; st != nil && st.yieldOnce {
+		st.yieldOnce = false
+		return true
+	}
+	return false
+}
+
+func claimOpenAINearLimitPreference(accountID int64, lease time.Duration) func() {
+	openAINearLimitMu.Lock()
+	defer openAINearLimitMu.Unlock()
+	now := time.Now()
 	st := openAINearLimitState[accountID]
 	if st == nil {
 		st = &openAINearLimitRuntimeState{}
 		openAINearLimitState[accountID] = st
 	}
-	if !st.probeLeaseUntil.IsZero() && now.Before(st.probeLeaseUntil) {
-		return false
+	if now.Before(st.probeLeaseUntil) || now.Before(st.backoffUntil) || st.yieldOnce {
+		return nil
 	}
-	st.probeLeaseUntil = now.Add(lease)
-	return true
-}
-
-func releaseOpenAINearLimitPreference(accountID int64) {
-	openAINearLimitMu.Lock()
-	defer openAINearLimitMu.Unlock()
-	st := openAINearLimitState[accountID]
-	if st == nil {
-		return
+	until := now.Add(lease)
+	st.probeLeaseUntil = until
+	return func() {
+		openAINearLimitMu.Lock()
+		defer openAINearLimitMu.Unlock()
+		// An expired probe must not release the lease of its successor.
+		if st.probeLeaseUntil == until {
+			st.probeLeaseUntil = time.Time{}
+			st.yieldOnce = true
+		}
 	}
-	st.probeLeaseUntil = time.Time{}
 }
 
 func logOpenAINearLimitPrioritized(cand openAINearLimitCandidate) {

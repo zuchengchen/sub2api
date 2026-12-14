@@ -243,7 +243,7 @@ func TestOpenAIWSSessionDisableRegistry(t *testing.T) {
 	svc.clearOpenAIWSSessionDisabled(scope)
 	require.Empty(t, svc.openAIWSSessionDisabledReason(scope))
 
-	// Even an old marker survives the former retry/capability TTLs.
+	// Observing a marker does not itself initiate a foreground request.
 	svc.openaiWSSessionDisabled.Store(scope, openAIWSSessionDisableState{reason: "read_event", since: time.Now().Add(-48 * time.Hour)})
 	require.Equal(t, "read_event", svc.openAIWSSessionDisabledReason(scope))
 	otherSession := scope
@@ -306,7 +306,7 @@ func TestOpenAIWSSessionRegistryLifetime(t *testing.T) {
 	old := openAIWSSessionScope{AccountID: 1, Session: "old"}
 	svc.openaiWSSessionDisabled.Store(active, openAIWSSessionDisableState{reason: "read_event", since: time.Now().Add(-7 * 24 * time.Hour), lastUsed: time.Now()})
 	svc.openaiWSSessionDisabled.Store(old, openAIWSSessionDisableState{reason: "read_event", lastUsed: time.Now().Add(-openAIWSSessionIdleLifetime - time.Second)})
-	require.Equal(t, "read_event", svc.openAIWSSessionDisabledReason(active), "an active session never retries due to age of the failure")
+	require.Equal(t, "read_event", svc.openAIWSSessionDisabledReason(active), "a diagnostic read does not trigger recovery")
 	require.Empty(t, svc.openAIWSSessionDisabledReason(old), "idle retention ends the local session")
 }
 
@@ -328,10 +328,12 @@ func TestOpenAIWSSessionFallbackActionFor(t *testing.T) {
 	require.True(t, a.fallbackHTTP)
 	require.False(t, a.markDisable)
 
-	// 超大帧：HTTP 无帧上限，本请求回退但不标记。
-	a = openAIWSSessionFallbackActionFor("message_too_big")
-	require.True(t, a.fallbackHTTP)
-	require.False(t, a.markDisable)
+	for _, reason := range []string{"message_too_big", "payload_too_large"} {
+		a = openAIWSSessionFallbackActionFor(reason)
+		require.True(t, a.fallbackHTTP)
+		require.True(t, a.markDisable)
+		require.False(t, a.capability)
+	}
 
 	// 握手 403（多为边缘拦截）：本请求回退 HTTP，不标记会话。
 	a = openAIWSSessionFallbackActionFor(openAIWSUpstreamForbiddenReason)

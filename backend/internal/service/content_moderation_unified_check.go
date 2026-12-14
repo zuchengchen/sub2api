@@ -139,7 +139,7 @@ func (s *ContentModerationService) checkUnifiedFragments(ctx context.Context, in
 	// Group and model scope is configuration-driven. The request snapshot keeps
 	// the original API-key group stable across account/fallback routing, while
 	// avoiding any provider- or name-based eligibility shortcut.
-	if !cfg.includesGroup(input.Scope.GroupID) || !cfg.includesModel(input.Model) {
+	if !runtime.includesGroup(input.Scope.GroupID) || !runtime.includesModel(input.Model) {
 		return allow
 	}
 	// VIP 用户只执行第一层关键词拦截：
@@ -1811,7 +1811,7 @@ func (s *ContentModerationService) reviewUnifiedCandidateEvidenceBundle(
 	flight, leader := s.beginContentModerationCandidateReviewFlight(flightKey)
 	if leader {
 		reviewCfg := cloneContentModerationConfig(cfg)
-		go func() {
+		review := func() {
 			outcome := contentModerationCandidateReviewOutcome{}
 			defer func() {
 				if recovered := recover(); recovered != nil {
@@ -1826,7 +1826,17 @@ func (s *ContentModerationService) reviewUnifiedCandidateEvidenceBundle(
 			reviewCtx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			outcome = s.reviewUnifiedCandidateEvidenceBundleUncached(reviewCtx, reviewCfg, namespace, work)
-		}()
+		}
+		if s.beginAsyncWork() {
+			go func() {
+				defer s.backgroundDone.Done()
+				review()
+			}()
+		} else {
+			// An admitted shadow job may still need to finish a review while
+			// shutdown is draining it. Keep that review on the caller's stack.
+			review()
+		}
 	}
 	select {
 	case <-ctx.Done():
@@ -2574,12 +2584,13 @@ func (s *ContentModerationService) handleContextualReviewUnavailable(
 }
 
 func (s *ContentModerationService) launchContentModerationShadowReview(job func()) bool {
-	if s == nil || job == nil {
+	if s == nil || job == nil || !s.beginAsyncWork() {
 		return false
 	}
 	s.secondLayerShadowSubmitted.Add(1)
 	s.secondLayerShadowInFlight.Add(1)
 	go func() {
+		defer s.backgroundDone.Done()
 		defer func() {
 			s.secondLayerShadowInFlight.Add(-1)
 			if recovered := recover(); recovered != nil {

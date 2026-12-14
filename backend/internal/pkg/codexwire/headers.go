@@ -36,6 +36,8 @@ var codexWSHeaderOrder = []string{
 	"originator",
 	"openai-beta",
 	"version",
+	"x-codex-exclude-stream-fields",
+	"x-codex-exclude",
 	"x-codex-beta-features",
 	"x-client-request-id",
 	"session-id",
@@ -76,7 +78,7 @@ func SplitCodexWSHeaders(h http.Header) (ordered, leftover []HeaderKV) {
 			}
 			matched[key] = true
 			for _, value := range values {
-				if strings.TrimSpace(value) == "" {
+				if strings.TrimSpace(value) == "" && !explicitCodexExclusion(name, value) {
 					continue
 				}
 				out = append(out, HeaderKV{Name: name, Value: value})
@@ -95,4 +97,10 @@ func SplitCodexWSHeaders(h http.Header) (ordered, leftover []HeaderKV) {
 		}
 	}
 	return out, leftover
+}
+
+// A provider can explicitly send an empty value to opt out of the stream
+// defaults. Preserve that distinction for the two Responses negotiation fields.
+func explicitCodexExclusion(name, value string) bool {
+	return value == "" && (name == "x-codex-exclude-stream-fields" || name == "x-codex-exclude")
 }
