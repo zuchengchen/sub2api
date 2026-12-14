@@ -256,11 +256,6 @@ func normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode int, body, respon
 		contentParam == messageContentParam && isExplicitOpenAIResponsesNullContentRejection(code, message) {
 		return normalizeOpenAIResponsesRejectedNullContentAtIndex(body, index)
 	}
-	maxZeroContentParam := openAIResponsesMaxZeroContentParamFromMessage(message)
-	if index, ok := openAIResponsesRejectedContentIndex(param); ok &&
-		param == maxZeroContentParam && code == "array_above_max_length" {
-		return removeOpenAIResponsesRejectedReasoningContentAtIndex(body, index)
-	}
 	return nil, "", false, nil
 }
 
@@ -279,6 +274,40 @@ func openAIResponsesRejectedParamFromMessage(message string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(match[1]))
+}
+
+// An exact length-zero rejection warrants an indexed diagnostic, never
+// deleting the field or resending the turn. Only change the client error
+// copy. Keep any recorded usage, output and response identifiers intact.
+func sanitizeOpenAIRejectedInputArray(status int, payload []byte) ([]byte, bool) {
+	if status != http.StatusBadRequest {
+		return payload, false
+	}
+	rejected, ok := normalizeOpenAIUpstreamError(payload)
+	if !ok || (rejected.StatusCode != 0 && rejected.StatusCode != http.StatusBadRequest) || rejected.Code != "array_above_max_length" || rejected.Param != openAIResponsesMaxZeroContentParamFromMessage(rejected.Message) {
+		return payload, false
+	}
+	index, ok := openAIResponsesRejectedContentIndex(rejected.Param)
+	if !ok {
+		return payload, false
+	}
+	message := fmt.Sprintf("input[%d].content must be empty for this upstream protocol. Use compatible conversation history to preserve all input.", index)
+	path := "error"
+	if gjson.GetBytes(payload, "response.error").IsObject() {
+		path = "response.error"
+	}
+	sanitized := fmt.Sprintf(`{"type":"invalid_request_error","code":"array_above_max_length","param":"input[%d].content","message":%q}`, index, message)
+	updated, err := sjson.SetRawBytes(payload, path, []byte(sanitized))
+	if err != nil {
+		return payload, false
+	}
+	if gjson.GetBytes(payload, "message").Exists() {
+		updated, err = sjson.SetBytes(updated, "message", message)
+		if err != nil {
+			return payload, false
+		}
+	}
+	return updated, true
 }
 
 func openAIResponsesMaxZeroContentParamFromMessage(message string) string {
@@ -496,20 +525,6 @@ func normalizeOpenAIResponsesRejectedNullContentAtIndex(body []byte, index int) 
 	default:
 		return nil, "", false, nil
 	}
-}
-
-func removeOpenAIResponsesRejectedReasoningContentAtIndex(body []byte, index int) ([]byte, string, bool, error) {
-	itemPath := fmt.Sprintf("input.%d", index)
-	item := gjson.GetBytes(body, itemPath)
-	content := item.Get("content")
-	if !item.IsObject() || strings.TrimSpace(item.Get("type").String()) != "reasoning" || !content.IsArray() || len(content.Array()) == 0 {
-		return nil, "", false, nil
-	}
-	retryBody, err := sjson.DeleteBytes(body, itemPath+".content")
-	if err != nil {
-		return nil, "", false, fmt.Errorf("delete rejected reasoning content at input[%d]: %w", index, err)
-	}
-	return retryBody, "indexed reasoning content maximum-length rejection", true, nil
 }
 
 func removeOpenAIResponsesRejectedNamespaceAtIndex(body []byte, index int) ([]byte, string, bool, error) {

@@ -262,6 +262,7 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 
 	apiKey := &service.APIKey{
 		ID:      1812,
+		UserID:  1712,
 		GroupID: &groupID,
 		User:    &service.User{ID: 1712, Status: service.StatusActive},
 		Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
@@ -300,6 +301,9 @@ func TestOpenAIResponsesWebSocket_FirstFrameStickyHitContinuesWithPreviousRespon
 	cancelRead()
 	require.NoError(t, err)
 	require.Equal(t, "resp_ws_sticky_turn_1", gjson.GetBytes(msgA, "response.id").String())
+	bound, err := gatewaySvc.ValidateOpenAIHTTPResponseOwner(t.Context(), groupID, "resp_ws_sticky_turn_1", apiKey.User.ID, apiKey.ID)
+	require.NoError(t, err)
+	require.True(t, bound, "the first terminal frame must publish the authenticated owner before reconnect")
 	require.NoError(t, connA.Close(coderws.StatusNormalClosure, "done"))
 
 	// Socket B: reconnect with valid bound previous_response_id.

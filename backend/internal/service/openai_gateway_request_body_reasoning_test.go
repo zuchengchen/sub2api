@@ -371,7 +371,7 @@ func TestNormalizeOpenAIParallelToolCallsWithoutTools_KeepsResponsesLiteAddition
 	require.Equal(t, gjson.False, gjson.GetBytes(normalized, "parallel_tool_calls").Type)
 }
 
-func TestNormalizeOpenAIResponsesReasoningContentReplayStripsCrossProviderArray(t *testing.T) {
+func TestNormalizeOpenAIResponsesReasoningContentReplayRejectsLossyCrossProviderArray(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.6-sol","input":[` +
 		`{"type":"message","role":"user","content":"one"},` +
 		`{"type":"message","role":"assistant","content":"two"},` +
@@ -382,12 +382,13 @@ func TestNormalizeOpenAIResponsesReasoningContentReplayStripsCrossProviderArray(
 		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}` +
 		`]}`)
 
+	original := string(body)
 	normalized, changed, err := normalizeOpenAIResponsesReasoningContentReplay(body)
-
-	require.NoError(t, err)
-	require.True(t, changed)
-	require.Equal(t, "reasoning", gjson.GetBytes(normalized, "input.5.type").String())
-	require.False(t, gjson.GetBytes(normalized, "input.5.content").Exists())
+	require.ErrorContains(t, err, "input[5].content")
+	require.NotContains(t, err.Error(), "visible reasoning")
+	require.False(t, changed)
+	require.Equal(t, original, string(normalized))
+	require.Equal(t, "visible reasoning", gjson.GetBytes(normalized, "input.5.content.0.text").String())
 	require.Equal(t, "portable", gjson.GetBytes(normalized, "input.5.summary.0.text").String())
 	require.Equal(t, "9007199254740993", gjson.GetBytes(normalized, "input.5.opaque").Raw)
 	require.Equal(t, "answer", gjson.GetBytes(normalized, "input.6.content.0.text").String())
@@ -409,19 +410,15 @@ func TestNormalizeOpenAIResponsesReasoningContentReplayKeepsPortableShapes(t *te
 func TestNormalizeOpenAIResponsesWebSocketCompatibilityBodyScopesReasoningContentToDestination(t *testing.T) {
 	body := []byte(`{"type":"response.create","model":"gpt-5.6-sol","store":true,"input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"keep"}],"content":[{"type":"reasoning_text","text":"remove"}]}]}`)
 	for _, accountType := range []string{AccountTypeAPIKey, AccountTypeOAuth} {
-		normalized, changed, err := normalizeOpenAIResponsesWebSocketCompatibilityBody(body, &Account{
-			Platform: PlatformOpenAI,
-			Type:     accountType,
-		}, false)
-		require.NoError(t, err)
+		account := &Account{Platform: PlatformOpenAI, Type: accountType}
+		normalized, err := prepareOpenAIFinalWSProtocol(nil, account, "gpt-5.6-sol", body, false)
 		if accountType == AccountTypeOAuth {
-			// The native Codex schema preserves reasoning_text content.
-			require.False(t, changed)
-			require.Equal(t, "remove", gjson.GetBytes(normalized, "input.0.content.0.text").String())
+			require.NoError(t, err)
 		} else {
-			require.True(t, changed)
-			require.False(t, gjson.GetBytes(normalized, "input.0.content").Exists())
+			require.ErrorContains(t, err, "input[0].content")
 		}
+		require.Equal(t, body, normalized)
+		require.Equal(t, "remove", gjson.GetBytes(normalized, "input.0.content.0.text").String())
 		require.Equal(t, "keep", gjson.GetBytes(normalized, "input.0.summary.0.text").String())
 	}
 

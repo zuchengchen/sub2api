@@ -780,6 +780,9 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
+	if sanitized, ok := sanitizeOpenAIRejectedInputArray(resp.StatusCode, body); ok {
+		body = sanitized
+	}
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 	upstreamDetail := ""
@@ -834,6 +837,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 			AccountID:          account.ID,
 			AccountName:        account.Name,
 			UpstreamStatusCode: resp.StatusCode,
+			Billing:            openAIHTTPOverloadEvidence(account, body).diagnostic(false),
 			UpstreamRequestID:  resp.Header.Get("x-request-id"),
 			Kind:               "failover",
 			Message:            upstreamMsg,
@@ -884,6 +888,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 			AccountID:          account.ID,
 			AccountName:        account.Name,
 			UpstreamStatusCode: resp.StatusCode,
+			Billing:            openAIHTTPOverloadEvidence(account, body).diagnostic(false),
 			UpstreamRequestID:  resp.Header.Get("x-request-id"),
 			Kind:               "http_error",
 			Message:            upstreamMsg,
@@ -923,6 +928,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		AccountID:          account.ID,
 		AccountName:        account.Name,
 		UpstreamStatusCode: resp.StatusCode,
+		Billing:            openAIHTTPOverloadEvidence(account, body).diagnostic(false),
 		UpstreamRequestID:  resp.Header.Get("x-request-id"),
 		Kind:               kind,
 		Message:            upstreamMsg,
@@ -1073,6 +1079,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		return nil, fmt.Errorf("grok content policy rejection: %s", clientMsg)
 	}
 
+	if sanitized, ok := sanitizeOpenAIRejectedInputArray(resp.StatusCode, body); ok {
+		body = sanitized
+	}
 	upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(body))
 	if upstreamMsg == "" {
 		upstreamMsg = fmt.Sprintf("Upstream error: %d", resp.StatusCode)
@@ -1144,6 +1153,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 			AccountID:          account.ID,
 			AccountName:        account.Name,
 			UpstreamStatusCode: resp.StatusCode,
+			Billing:            openAIHTTPOverloadEvidence(account, body).diagnostic(false),
 			UpstreamRequestID:  resp.Header.Get("x-request-id"),
 			Kind:               "http_error",
 			Message:            upstreamMsg,
@@ -1177,6 +1187,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		AccountID:          account.ID,
 		AccountName:        account.Name,
 		UpstreamStatusCode: resp.StatusCode,
+		Billing:            openAIHTTPOverloadEvidence(account, body).diagnostic(false),
 		UpstreamRequestID:  resp.Header.Get("x-request-id"),
 		Kind:               kind,
 		Message:            upstreamMsg,

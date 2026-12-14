@@ -21,11 +21,11 @@ func TestOpenAIWSDialForbiddenIsEdge(t *testing.T) {
 		body    string
 		edge    bool
 	}{
-		{name: "empty body", body: "", edge: true},
-		{name: "cf-mitigated header", headers: http.Header{"Cf-Mitigated": []string{"challenge"}}, body: `{"detail":"x"}`, edge: true},
+		{name: "empty body", body: "", edge: false},
+		{name: "cf-mitigated header", headers: http.Header{"Cf-Mitigated": []string{"challenge"}}, body: `{"detail":"x"}`, edge: false},
 		{name: "cloudflare challenge html", body: `<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>`, edge: true},
-		{name: "cloudflare 1010", body: `error code: 1010`, edge: true},
-		{name: "bare text", body: `Forbidden`, edge: true},
+		{name: "bare 1010 text without corroborating edge headers", body: `error code: 1010`, edge: false},
+		{name: "bare text", body: `Forbidden`, edge: false},
 		{name: "structured account error", body: `{"error":{"code":"account_deactivated","message":"deactivated"}}`, edge: false},
 		{name: "structured detail", body: `{"detail":"Unusual activity has been detected from your device."}`, edge: false},
 	} {

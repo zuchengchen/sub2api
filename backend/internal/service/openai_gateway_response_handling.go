@@ -417,14 +417,18 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	// both list the same call_id — counting both would ~2× the surcharge).
 	streamSearchSeen := make(map[string]struct{})
 	var streamedBilling strings.Builder
+	billing := newOpenAIOverloadBilling(account)
 	estimateRequestBody := takeOpenAIUsageEstimateRequestBody(c)
 	resultWithUsage := func() *openaiStreamingResult {
 		// Keep upstream metering immutable; failure settlement must not reuse
 		// local estimates that are retained for the existing success path.
+		if billing.overloaded {
+			*usage = billing.metered
+		}
 		resultUsage := *usage
 		// Staging overflow buffers multi-MB uncommitted SSE. tiktoken Count of
 		// that buffer can stall failover for minutes; skip estimation there only.
-		if streamedBilling.Len() > 0 && !firstOutputStagingFailed {
+		if !billing.skipEstimate() && streamedBilling.Len() > 0 && !firstOutputStagingFailed {
 			applyEstimatedOpenAIUsageIfMissing(&resultUsage, originalModel, estimateRequestBody, streamedBilling.String())
 		}
 		return &openaiStreamingResult{
@@ -469,6 +473,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		return finishOpenAIMissingReasoningStream(c, account, false, upstreamRequestID, responseID, originalModel, bareErrorPayload, terminal, clientDisconnected)
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
+		if billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
+			!openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) &&
+			openAIStreamErrorEventShouldFailover(bareErrorPayload, failedMessage) {
+			return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, bareErrorPayload, failedMessage, mappedModel, resp)
+		}
 		if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
 			return resultWithUsage(), finishMissingReasoning(nil)
 		}
@@ -483,7 +492,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// The bare error is the only failure signal when the upstream ends
 				// the stream without an authoritative response.failed. Record the
 				// original payload so the post-output failure stays queryable.
-				s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage)
+				s.recordOpenAIStreamBillingError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, bareErrorPayload, failedMessage, billing.diagnostic(false))
 				afterOutputFailureRecorded = true
 			}
 		}
@@ -653,6 +662,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				codexFailureTerminal = true
 			}
 			replayGuard.Observe(dataBytes, eventType)
+			billing.observe(dataBytes, eventType)
+			if billing.overloaded && eventType == "error" {
+				codexFailureTerminal = true
+			}
 			if codexFailureTerminal && sawBareError && !sawResponseFailed &&
 				(eventType == "response.completed" || eventType == "response.done") {
 				// A later successful terminal is authoritative over a pending bare
@@ -770,7 +783,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 					// An API-key upstream may send only the error frame and close.
 					if outputStarted && (eventType == "response.failed" || !codexFailureTerminal) {
 						if !afterOutputFailureRecorded {
-							s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage)
+							s.recordOpenAIStreamBillingError(c, account, false, upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, failedMessage, billing.diagnostic(false))
 							afterOutputFailureRecorded = true
 						}
 						upstreamFailureRecorded = true
@@ -786,6 +799,13 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 						}
 					}
 					if shouldFailover && replayGuard.CanReplay(c) {
+						// A bare error can be followed by the only authoritative
+						// metering. Delay pre-output failover until that event or EOF.
+						if billing.overloaded && eventType == "error" && codexFailureTerminal {
+							sawFailedEvent = true
+							return
+						}
+
 						sawFailedEvent = true
 						streamEarlyErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, dataBytes, failedMessage, mappedModel, resp)
 						return
@@ -796,7 +816,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
 							if !upstreamFailureRecorded {
-								s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage)
+								s.recordOpenAIStreamBillingError(c, account, false, upstreamRequestID, "http_error", dataBytes, failedMessage, billing.diagnostic(false))
 							}
 							MarkResponseCommitted(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -815,7 +835,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				if eventType == "response.failed" && !cyberHit {
 					status := openAIStreamFailureStatus(dataBytes, failedMessage)
 					if !upstreamFailureRecorded {
-						s.recordOpenAIStreamUpstreamError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+						s.recordOpenAIStreamBillingError(c, account, false, upstreamRequestID, "stream_failed", dataBytes, failedMessage, billing.diagnostic(false))
 					}
 					errType := "upstream_error"
 					if status == http.StatusBadRequest {
@@ -2292,7 +2312,14 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 				return nil, failoverErr
 			}
 		}
-		msg = s.recordOpenAIStreamUpstreamError(c, account, false, resp.Header.Get("x-request-id"), "stream_failed", terminalPayload, msg)
+		billing := newOpenAIOverloadBilling(account)
+		if billing.enabled && isOpenAIUpstreamCapacityShedEvent(terminalPayload) {
+			forEachOpenAISSEFrame(bodyText, func(eventType string, payload []byte) { billing.observe(payload, eventType) })
+			if billing.overloaded {
+				*usage = billing.metered
+			}
+		}
+		msg = s.recordOpenAIStreamBillingError(c, account, false, resp.Header.Get("x-request-id"), "stream_failed", terminalPayload, msg, billing.diagnostic(false))
 		partial := &openaiNonStreamingResult{
 			OpenAIUsage: usage, usage: usage, responseID: extractOpenAIResponseIDFromJSONBytes(terminalPayload),
 			imageCount: countOpenAIImageOutputsFromSSEBody(bodyText), imageOutputSizes: collectOpenAIImageOutputSizesFromSSEBody(bodyText),
@@ -2489,7 +2516,7 @@ func buildOpenAIResponseFailedEvent(responseID, model string, createdAt int64, s
 			`,"response":{"object":"response","created_at":` + strconv.FormatInt(createdAt, 10) +
 			`,"status":"failed","output":[],"error":{"code":"upstream_error","message":"Upstream response failed"}}}`)
 	}
-	if normalized, changed := normalizeOpenAIModelUnavailableClientEvent(payload); changed {
+	if normalized, changed := normalizeOpenAIParameterErrorClientEvent(payload); changed {
 		return normalized
 	}
 	return payload
@@ -2555,7 +2582,7 @@ func sanitizeOpenAIResponseFailedEventForClient(payload []byte, eventType string
 		return payload, false
 	}
 	updated := payload
-	if normalized, changed := normalizeOpenAIModelUnavailableClientEvent(updated); changed {
+	if normalized, changed := normalizeOpenAIParameterErrorClientEvent(updated); changed {
 		return normalized, true
 	}
 	// 容量降载码对 Codex CLI 是致命错误；事件既然要写给客户端（failover 已不可用），

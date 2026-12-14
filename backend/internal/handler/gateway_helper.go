@@ -238,17 +238,18 @@ func (h *ConcurrencyHelper) TryAcquireUserSlot(ctx context.Context, userID int64
 // AcquireUserSlotForAPIKeyWithWait acquires a user concurrency slot for a
 // connection that cannot carry SSE pings, such as a WebSocket turn. Like the
 // HTTP path, it waits in the bounded per-user queue for up to timeout instead
-// of failing as soon as the user is at the limit.
+// of failing as soon as the user is at the limit. After that wait, the
+// authenticated key has the same immediate admission check as HTTP.
 //
-// It returns *WaitQueueFullError when the queue is full, *ConcurrencyError when
-// the wait times out, and the context error when ctx ends first.
-func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context, userID int64, maxConcurrency int, apiKeyID int64, timeout time.Duration) (func(), error) {
+// It returns *WaitQueueFullError for a full user queue, *ConcurrencyError
+// for a user timeout or a full key, and the context error if ctx ends first.
+func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context, userID int64, maxConcurrency int, apiKey *service.APIKey, timeout time.Duration) (func(), error) {
 	releaseFunc, acquired, err := h.TryAcquireUserSlot(ctx, userID, maxConcurrency)
 	if err != nil {
 		return nil, err
 	}
 	if acquired {
-		return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+		return h.withAPIKeyConcurrencyLimit(ctx, apiKey, releaseFunc)
 	}
 
 	queueLimit := service.CalculateMaxWait(maxConcurrency) - maxConcurrency
@@ -268,7 +269,7 @@ func (h *ConcurrencyHelper) AcquireUserSlotForAPIKeyWithWait(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	return h.withAPIKeySlot(ctx, apiKeyID, releaseFunc), nil
+	return h.withAPIKeyConcurrencyLimit(ctx, apiKey, releaseFunc)
 }
 
 // waitForUserSlot polls for a user slot with the same backoff as
@@ -405,10 +406,15 @@ func (h *ConcurrencyHelper) withAPIKeyConcurrencyLimit(ctx context.Context, apiK
 		return h.withAPIKeySlot(ctx, apiKey.ID, releaseFunc), nil
 	}
 	result, err := h.concurrencyService.AcquireAPIKeySlot(ctx, apiKey.ID, apiKey.Concurrency)
-	if err != nil {
-		return nil, err
-	}
-	if result == nil || !result.Acquired {
+	if err != nil || result == nil || !result.Acquired {
+		// We already own the user slot. A rejected request never receives
+		// a release callback, so return that slot here on every failure.
+		if releaseFunc != nil {
+			releaseFunc()
+		}
+		if err != nil {
+			return nil, err
+		}
 		return nil, &ConcurrencyError{SlotType: "api_key"}
 	}
 	return func() {

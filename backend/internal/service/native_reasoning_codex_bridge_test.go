@@ -69,13 +69,13 @@ func TestNativeReasoningReplayCodexReasoningContentBoundary(t *testing.T) {
 		{"public_apikey", &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			next, _, err := normalizeOpenAIResponsesWebSocketCompatibilityBody(body, tc.account, false)
-			require.NoError(t, err)
+			next, err := prepareOpenAIFinalWSProtocol(nil, tc.account, "gpt-6-astra", body, false)
 			if tc.keep {
-				require.Equal(t, "preserve native content", gjson.GetBytes(next, "input.0.content.0.text").String())
+				require.NoError(t, err)
 			} else {
-				require.False(t, gjson.GetBytes(next, "input.0.content").Exists())
+				require.ErrorContains(t, err, "input[0].content")
 			}
+			require.Equal(t, "preserve native content", gjson.GetBytes(next, "input.0.content.0.text").String())
 			require.Equal(t, "opaque", gjson.GetBytes(next, "input.0.encrypted_content").String())
 		})
 	}

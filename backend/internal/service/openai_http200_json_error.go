@@ -42,9 +42,17 @@ func (s *OpenAIGatewayService) handleOpenAIHTTP200JSONFailure(
 	status, message := http.StatusBadGateway, "Upstream returned an invalid JSON error response"
 	errorBody := gin.H{"type": "upstream_error", "message": message}
 	var usage *OpenAIUsage
+	billing := newOpenAIOverloadBilling(account)
 	if normalized {
 		if parsed, ok := extractOpenAIUsageFromJSONBytes(body); ok && openAIUsageHasTokens(&parsed) {
 			usage = &parsed
+		}
+		billing.observe(body, "response.failed")
+		if billing.overloaded {
+			usage = nil
+			if billing.source == "upstream" {
+				usage = &billing.metered
+			}
 		}
 		markOpenAICyberPolicyEvent(c, body, resp.StatusCode, usage)
 		var guard openAIResponseReplayGuard
@@ -95,7 +103,7 @@ func (s *OpenAIGatewayService) handleOpenAIHTTP200JSONFailure(
 	// A contradictory/duplicate/oversized envelope is a protocol failure, not
 	// permission to repair it or to manufacture billable usage from one view.
 	diagnostic, _ := json.Marshal(gin.H{"error": errorBody, "status_code": status})
-	s.recordOpenAIStreamUpstreamError(c, account, passthrough, resp.Header.Get("x-request-id"), "http_error", diagnostic, message)
+	s.recordOpenAIStreamBillingError(c, account, passthrough, resp.Header.Get("x-request-id"), "http_error", diagnostic, message, billing.diagnostic(false))
 	setOpsUpstreamError(c, status, message, "")
 	keepaliveCommitted := StopOpenAICompactSSEKeepaliveCommitted(c)
 	if c.Writer.Written() || keepaliveCommitted {

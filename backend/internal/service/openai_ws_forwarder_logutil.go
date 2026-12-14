@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -172,7 +173,11 @@ func openAIWSEventShouldParseUsage(eventType string) bool {
 }
 
 func openAIWSMessageShouldParseUsage(eventType string, message []byte) bool {
-	return openAIWSEventShouldParseUsage(eventType) && bytes.Contains(message, []byte(`"usage"`))
+	return openAIWSEventShouldParseUsage(eventType) && openAIWSMayContainUsage(message)
+}
+
+func openAIWSMayContainUsage(message []byte) bool {
+	return bytes.Contains(message, []byte(`"usage"`)) || bytes.Contains(message, []byte(`\u`))
 }
 
 func parseOpenAIWSEventEnvelope(message []byte) (eventType string, responseID string, response gjson.Result) {
@@ -202,14 +207,24 @@ func parseOpenAIWSResponseUsageFromCompletedEvent(message []byte, usage *OpenAIU
 	parseOpenAIWSResponseUsageWithObservation(message, usage)
 }
 
-// Return only whether the existing parser observed upstream usage, including
-// zero. The observation never changes accumulation, replay or billing rules.
+// Keep the replay guard independent: an invalid claim cannot authorize
+// replay, erase earlier usage or become billable via gjson.Int coercion.
 func parseOpenAIWSResponseUsageWithObservation(message []byte, usage *OpenAIUsage) bool {
-	if usage == nil || len(message) == 0 || !bytes.Contains(message, []byte(`"usage"`)) {
+	if usage == nil || !openAIWSMayContainUsage(message) {
 		return false
 	}
-	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(message); ok {
-		if openAIStreamEventTypeIsTerminal(effectiveOpenAISSEEventType(message, "")) {
+	event := effectiveOpenAISSEEventType(message, "")
+	if (event == "error" || event == "response.failed") && !gjson.GetBytes(message, "usage").IsObject() && !gjson.GetBytes(message, "response.usage").IsObject() {
+		// A nested data.usage on an error can be an echo of the request.
+		return false
+	}
+	value, image := openAIUsageSourcesFromJSONBytes(message)
+	if !openai.UsageValid(value) || (image.IsObject() && !openai.UsageValid(image)) {
+		return false
+	}
+	if parsedUsage, ok := openAIUsageFromGJSON(value); ok {
+		mergeHostedImageGenToolUsage(image, &parsedUsage)
+		if openAIStreamEventTypeIsTerminal(event) {
 			if !openAIUsageHasTokens(&parsedUsage) && openAIUsageHasTokens(usage) {
 				return true
 			}

@@ -146,6 +146,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		return nil, err
 	}
 	traceOpenAIInbound(ctx, c, account, body)
+	var initialInputEffort string
+	if account.IsOpenAIApiKey() {
+		initialInputEffort = latestResponsesInputEffort(body)
+	}
 	setOpenAIImageOutputRequest(c, body)
 	beginUpstreamResponseModelObservation(c)
 	ClearActualOpenAIUpstreamEndpoint(c)
@@ -166,7 +170,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				model = fallback
 			}
 		}
-		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		normalized, _, err := normalizeOpenAIExplicitNoneFromContext(ctx, account, model, body)
+		if err == nil {
+			normalized, err = normalizeGPT63ResponsesRequest(normalized, model)
+		}
 		if err != nil {
 			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
 				MarkResponseCommitted(c)
@@ -400,6 +407,14 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		return s.forwardGrokResponses(ctx, c, account, body, originalModel, reqStream, startTime)
 	}
 
+	// Check the input before store=false compatibility may remove replay-only
+	// fields. Chat-only accounts use their independent conversion contract.
+	if !shouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+		if validationErr := validateOpenAIReasoningReplay(body, account); validationErr != nil {
+			writeOpenAIProtocolValidationError(c, validationErr, false)
+			return nil, validationErr
+		}
+	}
 	if account.IsOpenAIApiKey() {
 		apiKeyBodyChanged := false
 		if !responsesLite && requestView.HasParallelToolCalls {
@@ -459,17 +474,6 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
 	if account.IsOpenAI() && (account.IsOpenAIApiKey() || account.IsOpenAIOAuthLike()) {
-		normalizedReasoningBody, reasoningChanged, reasoningErr := normalizeOpenAIResponsesReasoningContentReplayWithInput(body, requestView.Input)
-		if reasoningErr != nil {
-			return nil, fmt.Errorf("normalize OpenAI Responses reasoning content replay: %w", reasoningErr)
-		}
-		if reasoningChanged {
-			body = normalizedReasoningBody
-			originalBody = normalizedReasoningBody
-			requestView = newOpenAIRequestView(normalizedReasoningBody)
-			reqModel, reqStream, promptCacheKey = requestView.Model, requestView.Stream, requestView.PromptCacheKey
-			originalModel = reqModel
-		}
 		sanitizedBody, changed, sanitizeErr := sanitizeOpenAIResponsesInputItemIDsWithAccountInput(body, requestView.Input, account)
 		if sanitizeErr != nil {
 			return nil, fmt.Errorf("sanitize OpenAI Responses input item IDs: %w", sanitizeErr)
@@ -1619,6 +1623,14 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 	}
 
 	reasoningEffort := extractOpenAIReasoningEffortFromView(requestView, upstreamModel, billingModel, originalModel)
+	// API-key Responses providers historically report the explicit wire field
+	// separately from the requested input update. Preserve that contract unless
+	// compatibility actually rewrote the active update (e.g. none to low).
+	if initialInputEffort != "" && initialInputEffort == latestResponsesInputEffort(body) {
+		if top := firstNonEmpty(requestView.ReasoningEffort, requestView.ReasoningEffortTop); top != "" {
+			reasoningEffort = optionalTrimmedStringPtr(normalizeOpenAIReasoningEffortForModel(top, upstreamModel))
+		}
+	}
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
 	if managedNonReasoning {
@@ -1739,6 +1751,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, diagnosticUpstreamAttempt)
+			if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorResponses); partial != nil {
+				stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, billingModel, upstreamModel, reqStream, startTime)
+				return partial, err
+			}
 
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -1842,6 +1858,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 					AccountID:          account.ID,
 					AccountName:        account.Name,
 					UpstreamStatusCode: resp.StatusCode,
+					Billing:            openAIHTTPOverloadEvidence(account, respBody).diagnostic(false),
 					UpstreamRequestID:  resp.Header.Get("x-request-id"),
 					Kind:               "failover",
 					Message:            upstreamMsg,

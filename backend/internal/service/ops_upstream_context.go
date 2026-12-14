@@ -398,6 +398,7 @@ func snapshotOpsStreamErrorContext(c *gin.Context, streamErr *OpsStreamError) {
 				}
 				copyOfEvent := *event
 				copyOfEvent.ReplayBoundary = cloneOpsReplayBoundary(event.ReplayBoundary)
+				copyOfEvent.Billing = cloneOpsOverloadBilling(event.Billing)
 				streamErr.UpstreamErrors = append(streamErr.UpstreamErrors, &copyOfEvent)
 			}
 		}
@@ -530,6 +531,33 @@ func cloneOpsReplayBoundary(boundary *OpsReplayBoundary) *OpsReplayBoundary {
 	}
 }
 
+// OpsOverloadBilling records the metering decision for a failed attempt.
+// Missing snapshots (including historical events) have unknown provenance.
+type OpsOverloadBilling struct {
+	Terminal        string `json:"terminal"`
+	UsageSource     string `json:"usage_source"`
+	Decision        string `json:"decision"`
+	EffectiveOutput bool   `json:"effective_output"`
+}
+
+func cloneOpsOverloadBilling(d *OpsOverloadBilling) *OpsOverloadBilling {
+	if d == nil || d.Terminal != "overload" {
+		return nil
+	}
+	switch d.UsageSource {
+	case "upstream", "upstream_zero", "absent", "invalid", "estimated":
+	default:
+		return nil
+	}
+	switch d.Decision {
+	case "metered", "skip_estimate", "preserve_partial":
+		copy := *d
+		return &copy
+	default:
+		return nil
+	}
+}
+
 // OpsUpstreamErrorEvent describes one upstream error attempt during a single gateway request.
 // It is stored in ops_error_logs.upstream_errors as a JSON array.
 type OpsUpstreamErrorEvent struct {
@@ -557,7 +585,8 @@ type OpsUpstreamErrorEvent struct {
 
 	// ReplayBoundary belongs to this exact attempt, never the request's last
 	// context event. Existing/uninstrumented protocols leave it nil.
-	ReplayBoundary *OpsReplayBoundary `json:"replay_boundary,omitempty"`
+	ReplayBoundary *OpsReplayBoundary  `json:"replay_boundary,omitempty"`
+	Billing        *OpsOverloadBilling `json:"billing,omitempty"`
 
 	// Outcome
 	UpstreamStatusCode int    `json:"upstream_status_code,omitempty"`
@@ -636,6 +665,7 @@ func appendOpsUpstreamError(c *gin.Context, ev OpsUpstreamErrorEvent) {
 
 	evCopy := ev
 	evCopy.ReplayBoundary = cloneOpsReplayBoundary(ev.ReplayBoundary)
+	evCopy.Billing = cloneOpsOverloadBilling(ev.Billing)
 	existing = append(existing, &evCopy)
 	c.Set(OpsUpstreamErrorsKey, existing)
 

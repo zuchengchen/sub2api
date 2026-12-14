@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"mime"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +25,8 @@ const (
 )
 
 // This is local transport policy, not an upstream limit or account penalty.
-// Integration must only return this error from a fresh dial whose request is
-// already eligible for a pre-output HTTP fallback. It must never mark the
+// Only the fresh-dial path can return this hint. Native ingress must recheck
+// bridge eligibility or tell the client to retry. It must never mark the
 // logical WS session disabled, evict a healthy socket, or consume a 403 strike.
 var errOpenAIWSEdgeBackoff = errors.New("upstream websocket edge backoff active")
 
@@ -98,9 +100,10 @@ type openAIWSEdgeBackoffEntry struct {
 	activeUntil  time.Time
 	lastTouched  time.Time
 	inFlight     int
+	confirmation chan struct{} // transient notification, closed on the next dial completion
 }
 
-// Only digests, counters and timestamps live in this service-local registry.
+// Only digests, counters, timestamps and a per-key notification channel live here.
 // No accounts, credentials, requests, responses, contexts or session flags are
 // cached. It has no background goroutine and no relationship to the session
 // disable registry or proxy/account scheduling health.
@@ -146,6 +149,8 @@ type openAIWSEdgeDialLease struct {
 	entry    *openAIWSEdgeBackoffEntry
 	epoch    uint64
 	probe    bool
+	native   bool
+	tripped  bool // published by Finish to the caller responsible for this dial
 	ctx      context.Context
 	cancel   context.CancelFunc
 	once     sync.Once
@@ -163,20 +168,28 @@ func (l *openAIWSEdgeDialLease) Context() context.Context {
 // already-authorized HTTP fallback; it does not manufacture an upstream 403.
 // Nil/disabled/unscoped/capacity-limited registries fail open. Canceled requests
 // also keep their original context and must not become HTTP fallback attempts.
-func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time) (lease *openAIWSEdgeDialLease, bypass bool) {
+func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time) (*openAIWSEdgeDialLease, bool) {
+	lease, bypass, _ := b.acquire(ctx, key, now, false)
+	return lease, bypass
+}
+
+// A first confirmed failure is insufficient to bridge. Let one native dial
+// confirm it while concurrent arrivals wait briefly for the same outcome.
+// There is no wait or extra serialization for a healthy route.
+func (b *openAIWSEdgeBackoff) acquire(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native bool) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	lease = &openAIWSEdgeDialLease{ctx: ctx}
+	lease = &openAIWSEdgeDialLease{ctx: ctx, native: native}
 	if b == nil || b.settings.Disabled || key == (openAIWSEdgeBackoffKey{}) || ctx.Err() != nil {
-		return lease, false
+		return lease, false, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	entry := b.entries[key]
 	if entry == nil {
 		if !b.makeRoomLocked(now) {
-			return lease, false
+			return lease, false, nil
 		}
 		b.epoch++
 		entry = &openAIWSEdgeBackoffEntry{epoch: b.epoch}
@@ -184,7 +197,7 @@ func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBacko
 	}
 	entry.lastTouched = now
 	if now.Before(entry.blockedUntil) || now.Before(entry.probeUntil) {
-		return nil, true
+		return nil, true, nil
 	}
 	probe := !entry.blockedUntil.IsZero()
 	if probe {
@@ -197,6 +210,12 @@ func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBacko
 	} else if !entry.windowStart.IsZero() && (now.Before(entry.windowStart) || now.Sub(entry.windowStart) >= b.settings.FailureWindow) {
 		entry.failures = 0
 		entry.windowStart = time.Time{}
+	}
+	if native && !probe && entry.failures > 0 && entry.inFlight > 0 && now.Before(entry.activeUntil) {
+		if entry.confirmation == nil {
+			entry.confirmation = make(chan struct{})
+		}
+		return nil, false, entry.confirmation
 	}
 	// A half-open probe always gets its own bounded context. Ordinary fresh
 	// dials retain the caller's existing dial deadline; integration must pass
@@ -211,7 +230,7 @@ func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBacko
 	entry.activeUntil = now.Add(b.settings.ProbeTimeout)
 	entry.inFlight++
 	lease.registry, lease.key, lease.entry, lease.epoch, lease.probe = b, key, entry, entry.epoch, probe
-	return lease, false
+	return lease, false, nil
 }
 
 func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
@@ -228,11 +247,19 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			return
 		}
 		edge := !canceled && openAIWSEdgeBackoffEligibleFailure(err)
+		if edge && l.native {
+			dial, _ := openAIWSDialForbidden(err)
+			edge = dial.ResponseHeaders.Get("Retry-After") == "" && openAIWSDialAuthAttemptUnchanged(dial)
+		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		entry := b.entries[l.key]
 		if entry != l.entry || entry.epoch != l.epoch {
 			return
+		}
+		if entry.confirmation != nil {
+			close(entry.confirmation)
+			entry.confirmation = nil
 		}
 		entry.inFlight--
 		entry.lastTouched = now
@@ -246,6 +273,11 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 		if !edge {
 			// Cancellations and other failure classes neither count nor extend
 			// the cooldown. A failed/canceled probe releases its exclusive slot.
+			// A different failure breaks the run of consecutive rejections.
+			if !canceled {
+				entry.failures = 0
+				entry.windowStart = time.Time{}
+			}
 			if l.probe || (entry.inFlight == 0 && entry.failures == 0 && entry.blockedUntil.IsZero()) {
 				delete(b.entries, l.key)
 			}
@@ -257,6 +289,7 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 		}
 		entry.failures++
 		if l.probe || entry.failures >= openAIWSEdgeBackoffFailureThreshold {
+			l.tripped = true
 			entry.failures = openAIWSEdgeBackoffFailureThreshold
 			b.epoch++
 			entry.epoch = b.epoch
@@ -264,6 +297,25 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			entry.blockedUntil = now.Add(b.delay(l.key, entry.epoch))
 		}
 	})
+}
+
+// An empty 403, text/plain or a CDN header in isolation says nothing about
+// who rejected the request. Require all three headers on a complete, empty
+// response. In particular, never promote a truncated permission error.
+var openAIWSEdgeRayID = regexp.MustCompile(`^[a-fA-F0-9]{16}-[A-Z]{3}$`)
+
+func openAIWSEmptyEdgeRejection(err *openAIWSDialError) bool {
+	h := err.ResponseHeaders
+	if len(h.Values("Server")) != 1 || len(h.Values("Cf-Ray")) != 1 || len(h.Values("Content-Type")) != 1 ||
+		!strings.EqualFold(strings.TrimSpace(h.Get("Server")), "cloudflare") || !openAIWSEdgeRayID.MatchString(strings.TrimSpace(h.Get("Cf-Ray"))) {
+		return false
+	}
+	media, _, parseErr := mime.ParseMediaType(h.Get("Content-Type"))
+	if parseErr != nil || media != "text/plain" {
+		return false
+	}
+	var handshake *openAIWSHandshakeError
+	return !errors.As(err, &handshake) || handshake == nil || !handshake.modelBodyIncomplete
 }
 
 // A structured 403 must retain the existing credential/permission policy even
@@ -275,6 +327,9 @@ func openAIWSEdgeBackoffEligibleFailure(err error) bool {
 		return false
 	}
 	body := bytes.TrimSpace(dialErr.ResponseBody)
+	if len(dialErr.ResponseBody) == 0 {
+		return openAIWSEmptyEdgeRejection(dialErr)
+	}
 	if len(body) == 0 || gjson.ValidBytes(body) || body[0] == '{' || body[0] == '[' {
 		return false
 	}

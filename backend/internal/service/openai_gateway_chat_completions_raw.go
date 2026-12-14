@@ -84,6 +84,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// 2. Resolve model mapping (same as ForwardAsChatCompletions)
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if normalized, changed, err := normalizeOpenAIExplicitNoneFromContext(ctx, account, upstreamModel, body); err != nil {
+		writeOpenAIProtocolValidationError(c, err, false)
+		return nil, err
+	} else if changed {
+		body = normalized
+	}
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -246,6 +252,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// 7. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorChat); partial != nil {
+			partial.Model, partial.BillingModel = originalModel, billingModel
+			partial.Stream, partial.Duration = clientStream, time.Since(startTime)
+			partial.UpstreamEndpoint, partial.ReasoningEffort, partial.ServiceTier = grokChatRawEndpoint, reasoningEffort, serviceTier
+			return partial, err
+		}
 		if account.Platform == PlatformGrok {
 			kind := "http_error"
 			if s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody) {
@@ -351,7 +363,8 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
+	billing := ccOverloadFailure{openAIOverloadBilling: newOpenAIOverloadBilling(account)}
+	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient}, billing.scannerHeaders(resp.Header))
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
@@ -405,11 +418,15 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			terminal.ObserveDataLine(trimmedPayload)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
-				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
+				if billing.observeChunk(payload) {
+					flushToClient()
+					billing.drainUsage(scanner, resp.Body)
+					break
+				}
 				if u := extractCCStreamUsage(payload); u != nil {
 					usage = *u
 				}
-				if firstTokenMs == nil && !usageOnlyChunk {
+				if firstTokenMs == nil && (billing.effectiveOutput || (!billing.enabled && !isOpenAIChatUsageOnlyStreamChunk(payload))) {
 					elapsed := int(time.Since(startTime).Milliseconds())
 					firstTokenMs = &elapsed
 				}
@@ -444,6 +461,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	if billing.overloaded {
+		partial := resultWithUsage()
+		partial.ClientDisconnect = clientDisconnected
+		return s.finishCCOverload(c, resp, account, &billing, openAIModelErrorChat, partial, nil)
+	}
 	scanErr := scanner.Err()
 	if scanErr != nil && !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 		logger.L().Warn("openai chat_completions raw: stream read error",
@@ -573,6 +595,12 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	}
 	observer.ObserveOpenAI(respBody, strings.TrimSpace(gjson.GetBytes(respBody, "type").String()))
 
+	if failure := ccJSONOverload(account, respBody); failure != nil {
+		return s.finishCCOverload(c, resp, account, failure, openAIModelErrorChat, &OpenAIForwardResult{
+			Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+			ReasoningEffort: reasoningEffort, ServiceTier: serviceTier, Duration: time.Since(startTime),
+		}, nil)
+	}
 	var usage OpenAIUsage
 	if parsedUsage, ok := extractOpenAIUsageFromJSONBytes(respBody); ok {
 		usage = parsedUsage

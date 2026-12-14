@@ -7,5 +7,5 @@ import "github.com/Wei-Shaw/sub2api/internal/service"
 // Ordinary incomplete/error responses and unconfirmed interruption remain
 // subject to the existing success/failure classification.
 func openAIForwardHasSchedulingSample(result *service.OpenAIForwardResult) bool {
-	return result == nil || !result.OpenAIWSMode || !result.ClientInterrupted
+	return result == nil || (!result.ProviderOverloaded && (!result.OpenAIWSMode || !result.ClientInterrupted))
 }

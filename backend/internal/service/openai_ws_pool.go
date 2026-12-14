@@ -47,11 +47,12 @@ var (
 )
 
 type openAIWSDialError struct {
-	StatusCode      int
-	ResponseHeaders http.Header
-	ResponseBody    []byte
-	Err             error
-	modelAttempt    openAIWSModelAttempt
+	StatusCode           int
+	ResponseHeaders      http.Header
+	ResponseBody         []byte
+	Err                  error
+	modelAttempt         openAIWSModelAttempt
+	edgeBackoffActivated bool
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -81,6 +82,7 @@ type openAIWSUnauthorizedAttemptCapture struct {
 type openAIWSAcquireRequest struct {
 	// Local request metadata. Never sent on the wire.
 	sessionGeneration uint64
+	oauthReuseScope   string
 	preconnect        bool // reserve a fresh, private socket pending first-frame admission
 	Account           *Account
 	WSURL             string
@@ -108,6 +110,7 @@ type openAIWSAcquireRequest struct {
 
 type openAIWSHandshakeCompatibilityKey struct {
 	sessionGeneration   uint64
+	oauthReuseScope     string
 	oauthOwner          openAIOAuthOwner
 	cookieGeneration    string
 	cookieScope         string
@@ -1332,6 +1335,9 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		}
 		lease.idleBefore = lease.conn.idleDuration(now)
 		lease.ageBefore = lease.conn.age(now)
+		if lease.reused && err == nil {
+			recordOpenAIWSRecoveryEvent("reused")
+		}
 	}
 	return lease, err
 }
@@ -1539,9 +1545,14 @@ retryAcquire:
 		} else if best != nil {
 			p.dropDeadConnLocked(ap, best, &evicted)
 		}
-		if routingAffinity == "" || p.cookieRequestAtCapacityLocked(ap, compatibility, effectiveMaxConns) {
+		// The oldest matching socket may be busy or have stale frames.
+		// Try other sockets with the same hint before fresh-dial admission.
+		// Keep the existing cross-hint policy for unhinted or full pools.
+		allowOtherHints := routingAffinity == "" || p.cookieRequestAtCapacityLocked(ap, compatibility, effectiveMaxConns)
+		if best != nil || allowOtherHints {
 			for _, conn := range ap.conns {
-				if conn == nil || conn == best || !conn.matchesHandshakeCompatibility(compatibility) {
+				if conn == nil || conn == best || (!allowOtherHints && !conn.matchesRoutingAffinity(routingAffinity)) ||
+					!conn.matchesHandshakeCompatibility(compatibility) {
 					continue
 				}
 				if conn.tryAcquire() {
@@ -1596,6 +1607,8 @@ retryAcquire:
 				// admission run. Its lease prevents concurrent reuse/replacement.
 				if idle.tryAcquire() {
 					replacement = idle
+				} else {
+					p.dropDeadConnLocked(ap, idle, &evicted)
 				}
 			} else {
 				delete(ap.conns, idle.id)
@@ -1642,6 +1655,8 @@ retryAcquire:
 			if req.BeforeFreshDial != nil && compatibility.cookieGeneration == "" {
 				if idle.tryAcquire() {
 					replacement = idle
+				} else {
+					p.dropDeadConnLocked(ap, idle, &evicted)
 				}
 			} else {
 				delete(ap.conns, idle.id)
@@ -2812,6 +2827,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			modelAttempt:    modelAttempt,
 		}
 		edgeLease.Finish(dialErr, time.Now())
+		dialErr.edgeBackoffActivated = edgeLease != nil && edgeLease.tripped
 		return nil, dialErr
 	}
 	if conn == nil {
@@ -3033,6 +3049,7 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	key.sessionGeneration = req.sessionGeneration
+	key.oauthReuseScope = req.oauthReuseScope
 	return key
 }
 

@@ -1319,6 +1319,20 @@ export async function getBillingOutboxHealth(): Promise<OpsBillingOutboxHealth> 
 
 export interface OpsWorkerRuntimeStatus {
   scope: string
+  // Process counters are absent on older servers. They do not follow the time picker.
+  openai_ws?: {
+    dial: number
+    reused: number
+    forbidden: number
+    backoff: number
+    probe: number
+    bridge_attempt: number
+    bridge_success: number
+    bridge_failure: number
+    terminal_edge: number
+    output_turns: number
+    first_output_ms: number
+  }
   workers: Array<{
     Descriptor: { Name: string; Kind: string; Group?: string; CoordinationMode?: string; Description?: string; Tags?: string[] }
     Lifecycle: { State: string; UpdatedAt: string }

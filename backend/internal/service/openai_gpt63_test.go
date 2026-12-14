@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func TestGPT63PublicPersistentReasoning(t *testing.T) {
@@ -312,7 +313,7 @@ func TestGPT63IdentityEffortSamplingAndGatedUltrafast(t *testing.T) {
 	}
 }
 
-func TestGPT63CompatHTTPRejectsDisabledReasoning(t *testing.T) {
+func TestGPT63CompatHTTPResolvedReasoning(t *testing.T) {
 	const model = "gpt-6.3-astra"
 	for _, protocol := range []string{"chat", "responses", "messages"} {
 		for _, effort := range []string{"none", "minimal"} {
@@ -330,7 +331,9 @@ func TestGPT63CompatHTTPRejectsDisabledReasoning(t *testing.T) {
 				c, _ := gin.CreateTestContext(recorder)
 				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+protocol, strings.NewReader(body))
 				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": model}}}
-				svc := &OpenAIGatewayService{cfg: &config.Config{}}
+				account.Credentials["api_key"] = "fixture"
+				capture := &httpUpstreamRecorder{err: errors.New("capture outbound request")}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: capture, tiboRouteDisabled: true}
 				var err error
 				switch protocol {
 				case "chat":
@@ -340,6 +343,13 @@ func TestGPT63CompatHTTPRejectsDisabledReasoning(t *testing.T) {
 				case "messages":
 					_, err = svc.forwardAnthropicViaRawChatCompletions(context.Background(), c, account, []byte(body), "")
 				}
+				if effort == "none" {
+					require.Len(t, capture.requests, 1)
+					require.Equal(t, "low", gjson.GetBytes(capture.lastBody, "reasoning_effort").String())
+					require.Equal(t, model, gjson.GetBytes(capture.lastBody, "model").String())
+					return
+				}
+				require.Empty(t, capture.requests)
 				require.ErrorContains(t, err, "does not support reasoning effort")
 				require.Equal(t, http.StatusBadRequest, recorder.Code)
 			})
@@ -384,7 +394,7 @@ func TestGPT63NativeResponsesOutbound(t *testing.T) {
 				gateway := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: capture, tiboRouteDisabled: true}
 				request := adaptiveProtocolTestContext("/v1/responses", body)
 				_, err := gateway.Forward(context.Background(), request, account, body)
-				if effort == "none" || effort == "minimal" {
+				if (effort == "none" && route != "native") || effort == "minimal" {
 					require.Empty(t, capture.requests)
 					require.ErrorContains(t, err, "does not support reasoning effort")
 					require.Equal(t, http.StatusBadRequest, request.Writer.Status())
@@ -394,7 +404,11 @@ func TestGPT63NativeResponsesOutbound(t *testing.T) {
 				var outbound map[string]any
 				require.NoError(t, json.Unmarshal(capture.lastBody, &outbound))
 				require.Equal(t, dated, outbound["model"])
-				require.Equal(t, effort, outbound["reasoning"].(map[string]any)["effort"])
+				want := effort
+				if want == "none" {
+					want = "low"
+				}
+				require.Equal(t, want, outbound["reasoning"].(map[string]any)["effort"])
 				require.Equal(t, []any{"reasoning.encrypted_content"}, outbound["include"])
 				for _, key := range []string{"temperature", "top_p", "logprobs", "top_logprobs"} {
 					require.NotContains(t, outbound, key)

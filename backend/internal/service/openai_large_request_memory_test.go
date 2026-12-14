@@ -18,6 +18,10 @@ func largeNativeResponsesBody(imageBytes int) []byte {
 	return append(body, suffix...)
 }
 
+func normalizeOpenAIResponsesReasoningContentReplay(body []byte) ([]byte, bool, error) {
+	return body, false, validateOpenAIReasoningReplay(body, &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey})
+}
+
 func TestLargeNativeResponsesRemainsByteIdentical(t *testing.T) {
 	body := largeNativeResponsesBody(2 << 20)
 	for _, fn := range []func([]byte) ([]byte, bool, error){
