@@ -283,31 +283,45 @@ func TestOpenAIWSHTTPBridgeSharedItemsCountedOnceForLargeFrame(t *testing.T) {
 	bigSize := ResponsesWSBridgeHistoryLimit * 5 / 8
 	big := strings.Repeat("z", bigSize)
 
-	done := make(chan error, 1)
+	handlerDone := make(chan struct{})
+	var handlerErr error
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
-			done <- err
+			handlerErr = err
 			return
 		}
 		defer func() { _ = conn.CloseNow() }()
 		conn.SetReadLimit(int64(bigSize) + 4096)
 		_, firstMessage, err := conn.Read(r.Context())
 		if err != nil {
-			done <- err
+			handlerErr = err
 			return
 		}
 		ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 		ginCtx.Request = r
-		done <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token", firstMessage, nil)
+		handlerErr = svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "access-token", firstMessage, nil)
 	}))
 	defer wsServer.Close()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), largeBridgeFrameTestTimeout)
 	defer cancel()
 	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.CloseNow() })
+	t.Cleanup(func() {
+		// httptest.Server.Close does not join a hijacked WebSocket. Wait even
+		// after a failed read so replay work cannot run into the next test.
+		_ = client.CloseNow()
+		select {
+		case <-handlerDone:
+			require.NoError(t, handlerErr)
+			require.Len(t, upstream.requests, 2)
+			require.Equal(t, processBytes, sharedResponsesWSBridgeHistory.bytes.Load())
+		case <-time.After(largeBridgeFrameTestTimeout):
+			t.Fatal("timed out waiting for the large-frame bridge handler to exit")
+		}
+	})
 	client.SetReadLimit(1 << 20)
 
 	read := func(id string) {
@@ -324,11 +338,8 @@ func TestOpenAIWSHTTPBridgeSharedItemsCountedOnceForLargeFrame(t *testing.T) {
 	require.NoError(t, client.Write(ctx, coderws.MessageText,
 		[]byte(`{"type":"response.create","model":"grok","previous_response_id":"resp_first","input":"next"}`)))
 	read("resp_second")
-	require.Len(t, upstream.requests, 2)
 
 	require.NoError(t, client.Close(coderws.StatusNormalClosure, ""))
-	require.NoError(t, <-done)
-	require.Equal(t, processBytes, sharedResponsesWSBridgeHistory.bytes.Load())
 }
 
 func TestResponsesWSBridgeReplayUnionBytesPrefixAndAliases(t *testing.T) {
