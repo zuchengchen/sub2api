@@ -74,6 +74,7 @@ func advanceOpenAIWSCyberBlockState(blocked, pending, marked bool, turnErr error
 	return blocked, pending
 }
 
+var errOpenAIWSUserAdmission = errors.New("local websocket user or API key admission failed")
 var errOpenAIWSUnsupportedModelSwitch = errors.New("selected account does not support websocket model switch")
 
 func newOpenAIWSUnsupportedModelSwitchError(model string) error {
@@ -86,7 +87,7 @@ func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 	if errors.As(err, &failure) && !failure.ShouldReportAccountScheduleFailure() {
 		return false
 	}
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
+	return err != nil && !errors.Is(err, errOpenAIWSUserAdmission) && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
 }
 
@@ -3490,33 +3491,29 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
 	defer releaseTurnSlots()
 
-	userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
-	if err != nil {
-		reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
-		closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
-		return
-	}
-	if !userAcquired {
-		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests)
-		return
-	}
-	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 	ensureUserSlotHeld := func() bool {
 		if currentUserRelease != nil {
 			return true
 		}
-		userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+		userReleaseFunc, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey)
 		if err != nil {
-			reqLog.Warn("openai.websocket_user_slot_reacquire_failed", zap.Error(err))
-			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
-			return false
-		}
-		if !userAcquired {
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests)
+			var rejection *service.OpenAIWSClientCloseError
+			if errors.As(err, &rejection) {
+				if rejection.StatusCode() == coderws.StatusInternalError {
+					reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
+				}
+				closeOpenAIClientWS(wsConn, rejection.StatusCode(), rejection.Reason())
+			} else {
+				reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
+				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
+			}
 			return false
 		}
 		currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 		return true
+	}
+	if !ensureUserSlotHeld() {
+		return
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
@@ -4049,12 +4046,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
-				userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+				userReleaseFunc, err := h.acquireOpenAIWSUserSlot(ctx, subject, turnBillingAPIKeys.forTurn(turn, apiKey))
 				if err != nil {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot, err)
-				}
-				if !userAcquired {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests, nil)
+					return err
 				}
 				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
 				if err != nil {
@@ -4332,6 +4326,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 			var closeErr *service.OpenAIWSClientCloseError
 			hasClientCloseErr := errors.As(err, &closeErr)
+			if hasClientCloseErr && errors.Is(err, errOpenAIWSUserAdmission) {
+				// A later turn was refused locally, before any upstream write.
+				reqLog.Info("openai.websocket_user_slot_rejected", zap.Error(err))
+				closeOpenAIClientWS(wsConn, closeErr.StatusCode(), closeErr.Reason())
+				return
+			}
 			if openAIWSIngressEndedByClient(err) {
 				closedFields := []zap.Field{zap.Int64("account_id", account.ID)}
 				if hasClientCloseErr {
@@ -5179,20 +5179,23 @@ var openAIWSUserSlotWait = 60 * time.Second
 // switch the session to HTTP after repeated rejections, which then resends the
 // whole context on every turn.
 //
-// acquired is false without an error when the wait timed out, the wait queue
-// is full or the connection context ended; callers close the connection with
-// StatusTryAgainLater as before.
-func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, apiKeyID int64) (func(), bool, error) {
-	releaseFunc, err := h.concurrencyHelper.AcquireUserSlotForAPIKeyWithWait(ctx, subject.UserID, subject.Concurrency, apiKeyID, openAIWSUserSlotWait)
+// Keep a local cause through the relay so this rejection never becomes
+// an account health sample. A matching upstream close code is not enough.
+func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, key *service.APIKey) (func(), error) {
+	release, err := h.concurrencyHelper.AcquireUserSlotForAPIKeyWithWait(ctx, subject.UserID, subject.Concurrency, key, openAIWSUserSlotWait)
 	if err == nil {
-		return releaseFunc, true, nil
+		return release, nil
 	}
+	status, reason := coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot
 	var concurrencyErr *ConcurrencyError
 	var queueFullErr *WaitQueueFullError
 	if errors.As(err, &concurrencyErr) || errors.As(err, &queueFullErr) || ctx.Err() != nil {
-		return nil, false, nil
+		status, reason = coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests
+		if concurrencyErr != nil && concurrencyErr.SlotType == "api_key" {
+			reason = userfacing.ZHEN("API Key 并发已达上限，请稍后重试", "API key concurrency limit reached, please retry later")
+		}
 	}
-	return nil, false, err
+	return nil, service.NewOpenAIWSClientCloseError(status, reason, fmt.Errorf("%w: %w", errOpenAIWSUserAdmission, err))
 }
 
 func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason string) {

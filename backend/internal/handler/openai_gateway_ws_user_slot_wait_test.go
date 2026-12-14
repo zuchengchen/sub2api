@@ -25,6 +25,20 @@ import (
 // messages reached the upstream.
 func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32) bool) (string, *atomic.Int32) {
 	t.Helper()
+	var userAttempts atomic.Int32
+	cache := &concurrencyCacheMock{
+		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
+			return userSlotFree(userAttempts.Add(1)), nil
+		},
+		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
+			return true, nil
+		},
+	}
+	return newOpenAIWSKeySlotTestServer(t, service.OpenAIWSIngressModeCtxPool, 1, 0, cache)
+}
+
+func newOpenAIWSKeySlotTestServer(t *testing.T, mode string, userLimit, keyLimit int, cache service.ConcurrencyCache) (string, *atomic.Int32) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 
 	var upstreamMessages atomic.Int32
@@ -64,7 +78,7 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 		},
 		Extra: map[string]any{
 			"openai_apikey_responses_websockets_v2_enabled": true,
-			"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeCtxPool,
+			"openai_apikey_responses_websockets_v2_mode":    mode,
 		},
 	}}
 
@@ -91,15 +105,6 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 		&service.DeferredService{}, nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	var userAttempts atomic.Int32
-	cache := &concurrencyCacheMock{
-		acquireUserSlotFn: func(ctx context.Context, userID int64, maxConcurrency int, requestID string) (bool, error) {
-			return userSlotFree(userAttempts.Add(1)), nil
-		},
-		acquireAccountSlotFn: func(ctx context.Context, accountID int64, maxConcurrency int, requestID string) (bool, error) {
-			return true, nil
-		},
-	}
 	h := &OpenAIGatewayHandler{
 		gatewayService:      gatewaySvc,
 		billingCacheService: billingCacheSvc,
@@ -109,15 +114,16 @@ func newOpenAIWSUserSlotTestServer(t *testing.T, userSlotFree func(attempt int32
 	}
 
 	apiKey := &service.APIKey{
-		ID:      1951,
-		GroupID: &groupID,
-		User:    &service.User{ID: 1851, Status: service.StatusActive},
-		Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		ID:          1951,
+		Concurrency: keyLimit,
+		GroupID:     &groupID,
+		User:        &service.User{ID: 1851, Status: service.StatusActive},
+		Group:       &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
 	}
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyAPIKey), apiKey)
-		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: 1})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: apiKey.User.ID, Concurrency: userLimit})
 		c.Next()
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
