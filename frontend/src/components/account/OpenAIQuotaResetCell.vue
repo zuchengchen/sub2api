@@ -46,7 +46,7 @@
           :aria-checked="autoResetEnabled"
           :aria-label="t('admin.accounts.autoResetCredit.title')"
           :title="autoResetToggleTitle"
-          :disabled="autoResetToggling || resetting"
+          :disabled="autoResetToggling || resetting || (!autoResetEnabled && autoResetConditionsMissing)"
           :class="[
             'relative inline-flex h-4 w-7 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-1 disabled:cursor-not-allowed disabled:opacity-50',
             autoResetEnabled ? 'bg-amber-500' : 'bg-gray-200 dark:bg-dark-600'
@@ -303,10 +303,23 @@ const autoResetThresholdPercent = (value: unknown) => {
   return Number.isFinite(threshold) && threshold >= 0.001 && threshold <= 1
     ? Number((threshold * 100).toFixed(1)) : 100
 }
-const autoResetConfirmMessage = computed(() => t('admin.accounts.autoResetCredit.enableConfirmMessage', {
-  threshold5h: autoResetThresholdPercent(props.account.extra?.auto_reset_credit_5h_threshold),
-  threshold7d: autoResetThresholdPercent(props.account.extra?.auto_reset_credit_7d_threshold)
-}))
+const autoResetConditionsMissing = computed(() =>
+  props.account.extra?.auto_reset_credit_5h_disabled === true &&
+  props.account.extra?.auto_reset_credit_7d_disabled === true
+)
+const autoResetConfirmMessage = computed(() => {
+  const extra = props.account.extra
+  if (autoResetConditionsMissing.value) return t('admin.accounts.autoResetCredit.conditionRequired')
+  const threshold5h = autoResetThresholdPercent(extra?.auto_reset_credit_5h_threshold)
+  const threshold7d = autoResetThresholdPercent(extra?.auto_reset_credit_7d_threshold)
+  if (extra?.auto_reset_credit_5h_disabled) {
+    return t('admin.accounts.autoResetCredit.enableConfirmSingleWindow', { window: '7d', threshold: threshold7d })
+  }
+  if (extra?.auto_reset_credit_7d_disabled) {
+    return t('admin.accounts.autoResetCredit.enableConfirmSingleWindow', { window: '5h', threshold: threshold5h })
+  }
+  return t('admin.accounts.autoResetCredit.enableConfirmMessage', { threshold5h, threshold7d })
+})
 const autoResetToggleTitle = computed(() =>
   `${t('admin.accounts.autoResetCredit.title')}: ${autoResetEnabled.value ? t('common.enabled') : t('common.disabled')}\n${autoResetConfirmMessage.value}`
 )
@@ -710,7 +723,7 @@ const handleAutoResetToggle = () => {
     void applyAutoResetEnabled(false)
     return
   }
-  showAutoResetConfirm.value = true
+  if (!autoResetConditionsMissing.value) showAutoResetConfirm.value = true
 }
 
 const confirmEnableAutoReset = () => {
@@ -876,6 +889,8 @@ watch(
     props.account.extra?.codex_reset_credit_owner_changed_at_us,
     props.account.extra?.auto_reset_credit_enabled,
     props.account.extra?.auto_reset_credit_opt_in_version,
+    props.account.extra?.auto_reset_credit_5h_disabled,
+    props.account.extra?.auto_reset_credit_7d_disabled,
     props.account.extra?.auto_reset_credit_5h_threshold,
     props.account.extra?.auto_reset_credit_7d_threshold
   ],

@@ -15,11 +15,11 @@ export function buildCodexModelsManifestUrl(
   baseUrl: string,
   clientVersion?: string
 ): string {
-  // Downloads follow the server's canonical client version. An actual CLI
-  // can still request its explicit version without changing negotiation.
-  const params = new URLSearchParams(clientVersion === undefined
-    ? { format: 'codex' }
-    : { client_version: clientVersion })
+  // Downloads use the gateway's automatically maintained identity. Only real
+  // clients that need version-specific negotiation should supply a version.
+  const params = new URLSearchParams(clientVersion
+    ? { client_version: clientVersion }
+    : { format: 'codex' })
   return `${buildCodexModelCatalogUrl(baseUrl)}?${params.toString()}`
 }
 

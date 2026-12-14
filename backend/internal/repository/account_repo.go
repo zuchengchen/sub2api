@@ -44,8 +44,11 @@ import (
 //   - sql: 原生 SQL 执行器，用于复杂查询和批量操作
 //   - schedulerCache: 调度器缓存，用于在账号状态变更时同步快照
 type accountRepository struct {
-	client *dbent.Client // Ent ORM 客户端
-	sql    sqlExecutor   // 原生 SQL 执行接口
+	// The statements belong to the committed PostgreSQL pool. Transaction
+	// scopes copy the repository, never an in-use synchronization primitive.
+	openAIReads *openAIAccountReads
+	client      *dbent.Client // Ent ORM 客户端
+	sql         sqlExecutor   // 原生 SQL 执行接口
 	// schedulerCache 用于在账号状态变更时主动同步快照到缓存，
 	// 确保粘性会话能及时感知账号不可用状态。
 	// Used to proactively sync account snapshot to cache when status changes,
@@ -135,7 +138,11 @@ func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCac
 // newAccountRepositoryWithSQL 是内部构造函数，支持依赖注入 SQL 执行器。
 // 这种设计便于单元测试时注入 mock 对象。
 func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
-	return &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache}
+	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache}
+	if db, ok := sqlq.(*sql.DB); ok && isPostgresDriver(db) {
+		r.openAIReads = &openAIAccountReads{db: db}
+	}
+	return r
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {
@@ -3141,11 +3148,27 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	// Sync even observational updates, without overwriting concurrent account fields.
 	// Astra must report propagation failures so the prober keeps its sample dirty.
 	if contextTx == nil {
-		if syncErr := r.syncSchedulerAccountSnapshot(baseCtx, id); updatesAstra && syncErr != nil {
+		if syncErr := r.syncSchedulerExtraSnapshot(baseCtx, id, updates); updatesAstra && syncErr != nil {
 			return syncErr
 		}
 	}
 	return nil
+}
+
+// A quota refresh and a reset reservation can both commit without an outbox
+// event. Guard their post-commit reads against out-of-order cache publication.
+func (r *accountRepository) syncSchedulerExtraSnapshot(ctx context.Context, id int64, updates map[string]any) error {
+	_, state := updates[service.OpenAIAutoResetCreditStateExtraKey]
+	_, credits := updates[codexCreditsSnapshotKey]
+	_, resets := updates[codexResetCreditSnapshotKey]
+	if cache, ok := r.schedulerCache.(*schedulerCache); ok && (state || credits || resets || hasCodexWindowFields(updates)) {
+		err := cache.refreshOpenAIQuotaSnapshot(ctx, id, r.GetByID)
+		if err != nil {
+			logger.LegacyPrintf("repository.account", "[Scheduler] sync quota snapshot failed: id=%d err=%v", id, err)
+		}
+		return err
+	}
+	return r.syncSchedulerAccountSnapshot(ctx, id)
 }
 
 // UpdateUpstreamBillingProbeSnapshot stores a probe result only while the
@@ -3510,7 +3533,15 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		// Mixed bulk edits keep OAuth mapping records intact for inspection.
 		credentialPatch := credentialPlaceholder + "::jsonb"
 		credentialPatch = "CASE WHEN platform = 'openai' AND type = 'oauth' THEN (" + credentialPatch + " - 'model_mapping' - 'compact_model_mapping') ELSE " + credentialPatch + " END"
-		setClauses = append(setClauses, "credentials = COALESCE(credentials, '{}'::jsonb) || ("+credentialPatch+")")
+		credExpr := "COALESCE(credentials, '{}'::jsonb) || " + "(" + credentialPatch + ")"
+		if rawBase, hasBase := updates.Credentials["base_url"].(string); hasBase && strings.TrimSpace(rawBase) != "" {
+			if _, hasAPIBaseURLs := updates.Credentials["api_base_urls"]; !hasAPIBaseURLs {
+				baseExpr := "btrim(" + credentialPlaceholder + "::jsonb ->> 'base_url')"
+				anthropicBaseExpr := "COALESCE(NULLIF(regexp_replace(" + baseExpr + ", '/v1/?$', ''), ''), " + baseExpr + ")"
+				credExpr = "CASE WHEN platform = 'ollama_cloud' AND jsonb_typeof(credentials -> 'api_base_urls') = 'object' THEN (" + credExpr + ") || jsonb_build_object('api_base_urls', jsonb_build_object('chat_completions', " + baseExpr + ", 'responses', " + baseExpr + ", 'anthropic', " + anthropicBaseExpr + ")) ELSE " + credExpr + " END"
+			}
+		}
+		setClauses = append(setClauses, "credentials = "+credExpr)
 		args = append(args, payload)
 		idx++
 	}
@@ -3521,8 +3552,8 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 	if _, ok := updates.Credentials["base_url"]; ok {
 		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges,
-			"NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
-				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+")")
+			"COALESCE(NOT ("+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+
+				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+"), true)")
 	}
 
 	// OpenCode Go 身份清理与 Ollama 同范式但更精确：仅当旧行按新谓词属于 OpenCode
@@ -3557,8 +3588,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				" AND COALESCE(btrim("+credentialPlaceholder+"::jsonb ->> 'account_mode') <> 'zen', true) IS NOT TRUE")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+	_, changesBaseURL := updates.Credentials["base_url"]
+	_, explicitTier := updates.Extra[service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
+	resetTier := changesBaseURL && !explicitTier
+	if resetTier || len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || len(opencodeGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
+		if resetTier {
+			extraExpression = "(CASE WHEN platform = 'openai' AND (credentials ->> 'base_url') IS DISTINCT FROM (" + credentialPlaceholder + "::jsonb ->> 'base_url') THEN " + extraExpression + " - '" + service.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey + "' ELSE " + extraExpression + " END)"
+		}
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
 			if err != nil {

@@ -73,7 +73,7 @@ func TestOpenAIOAuthCreateDefaultsAuthenticationModesAndLegacyService(t *testing
 	for _, mode := range []string{"", OpenAIAuthModePersonalAccessToken, OpenAIAuthModeAgentIdentity} {
 		t.Run(mode, func(t *testing.T) {
 			repo := &upstreamBillingProbeAccountRepo{accounts: make(map[int64]*Account)}
-			created, err := NewAccountService(repo, nil).Create(context.Background(), CreateAccountRequest{
+			created, err := NewAccountService(repo, nil, nil).Create(context.Background(), CreateAccountRequest{
 				Name: "legacy-defaults", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 				Credentials: map[string]any{"auth_mode": mode},
 			})
@@ -81,7 +81,7 @@ func TestOpenAIOAuthCreateDefaultsAuthenticationModesAndLegacyService(t *testing
 			require.Equal(t, 10, created.Concurrency)
 			require.Equal(t, boolOverridePtr(true), created.CodexImageGenerationBridgeOverride())
 			zero := 0
-			explicit, err := NewAccountService(repo, nil).Create(context.Background(), CreateAccountRequest{
+			explicit, err := NewAccountService(repo, nil, nil).Create(context.Background(), CreateAccountRequest{
 				Name: "explicit", Platform: PlatformOpenAI, Type: AccountTypeOAuth,
 				Concurrency: &zero, Extra: map[string]any{featureKeyCodexImageGenerationBridge: false},
 			})

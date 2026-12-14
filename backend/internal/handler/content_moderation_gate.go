@@ -15,10 +15,11 @@ const contentModerationWSTurnContextKey = "sub2api.content_moderation.ws_turn"
 const contentModerationWSDedupeContextKey = "sub2api.content_moderation.ws_dedupe"
 
 type contentModerationWSDedupeEntry struct {
-	stage    string
-	turn     int
-	bodyHash [sha256.Size]byte
-	decision service.ContentModerationDecision
+	accountID int64
+	stage     string
+	turn      int
+	bodyHash  [sha256.Size]byte
+	decision  service.ContentModerationDecision
 }
 
 func cachesContentModerationCompletion(stage string) bool {
@@ -79,10 +80,11 @@ func runUnifiedContentModeration(c *gin.Context, reqLog *zap.Logger, unified *se
 	}
 	if isContentModerationWebSocketStage(stage) {
 		if turnNo, ok := contentModerationWSTurn(c); ok {
+			accountID := c.GetInt64(opsAccountIDKey)
 			bodyHash := sha256.Sum256(body)
 			if cached, exists := c.Get(contentModerationWSDedupeContextKey); exists {
 				if entry, ok := cached.(contentModerationWSDedupeEntry); ok &&
-					entry.stage == stage && entry.turn == turnNo && entry.bodyHash == bodyHash {
+					entry.accountID == accountID && entry.stage == stage && entry.turn == turnNo && entry.bodyHash == bodyHash {
 					decision := entry.decision
 					logContentModerationCachedDecision(c, reqLog, stage, &decision)
 					return &decision
@@ -94,7 +96,7 @@ func runUnifiedContentModeration(c *gin.Context, reqLog *zap.Logger, unified *se
 			}
 			if decision.Allowed && !decision.Flagged {
 				c.Set(contentModerationWSDedupeContextKey, contentModerationWSDedupeEntry{
-					stage: stage, turn: turnNo, bodyHash: bodyHash, decision: *decision,
+					accountID: accountID, stage: stage, turn: turnNo, bodyHash: bodyHash, decision: *decision,
 				})
 			}
 			return decision

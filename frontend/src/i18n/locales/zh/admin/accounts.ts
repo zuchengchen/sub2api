@@ -137,6 +137,16 @@ export default {
       usageWindowsHint: '“5h / 7d”是上游账号（如 OpenAI ChatGPT、Claude）官方的滚动用量窗口限制，由上游对账号设定，并非 sub2api 配置，也与你映射的模型无关。窗口滚动到期后用量会自动重置，无法在 sub2api 端解除该限制。',
       ollamaCloud: {
         title: 'Ollama Cloud 用量',
+        accountMode: {
+          title: '账号模式',
+          legacy: 'Legacy（滚动窗口）',
+          legacyDesc: '按官方 5h / 7d 滚动窗口配额计费与监控',
+          credits: 'Credits（月度信用池）',
+          creditsDesc: '按月度美元信用额度计费与监控',
+          monthlyCreditUsd: '月度信用额度（USD）',
+          monthlyCreditUsdPlaceholder: '例如 60',
+          monthlyCreditUsdInvalid: '月度信用额度须为正数'
+        },
         sessionSecurityHint: '浏览器会话会加密落库，且只发送到固定的 Ollama 官方设置页。',
         configured: '已配置',
         notConfigured: '未配置',
@@ -156,6 +166,7 @@ export default {
         sevenDay: '7 天',
         sevenDayShort: '7d',
         balance: '余额',
+        monthlyPoolShort: '月池',
         models: '模型',
         status: '状态',
         updatedAt: '更新时间',
@@ -163,6 +174,11 @@ export default {
         unauthorized: '会话已过期',
         failed: '刷新失败',
         windowWithReset: '已用 {percent}，{reset} 重置',
+        eligibleReason: {
+          platform_not_eligible: '平台不在 Ollama Cloud 用量白名单内',
+          wrong_account_type: '仅 API Key 账号支持用量查询',
+          unsupported_base_url: 'base_url 非官方 ollama.com，无法查询用量'
+        },
         loadFailed: '加载 Ollama Cloud 用量设置失败',
         sessionSaved: 'Ollama 浏览器会话已保存',
         sessionSaveFailed: '保存 Ollama 浏览器会话失败',
@@ -329,6 +345,7 @@ export default {
         deepseek: 'DeepSeek',
         minimax: 'MiniMax',
         opencode_go: 'OpenCode',
+        ollama_cloud: 'Ollama Cloud',
       },
       cnProviders: {
         accountMode: {
@@ -367,6 +384,7 @@ export default {
             example: '示例：…/organization/org-0610bE2D…/projects/proj_0798F20…/api_keys → org-0610bE2D… 填「组织 ID」，proj_0798F20… 填「项目 ID」',
           },
         },
+        schedulingThresholdCreateHint: '可选：为该账号覆盖平台级自动停调阈值（按上游原生窗口百分比）。不勾选则跟随系统设置。',
         balance: '余额 --',
         window5h: '5h',
         windowWeekly: '7d',
@@ -626,6 +644,8 @@ export default {
       copyLink: '复制链接',
       linkCopied: '链接已复制',
       needsReauth: '需要重新授权',
+      accessTokenExpired: '访问令牌已过期',
+      usageAuthenticationFailed: '额度查询认证失败',
       rateLimited: '限流中',
       usageError: '获取失败',
       testing: '测试中...',
@@ -760,6 +780,11 @@ export default {
           '默认关闭：/responses 上的 namespace 工具声明原样转发，这正是 ChatGPT Codex 后端期望的形态。仅当该 OAuth 账号指向不认识 namespace 的兼容上游时才开启——摊平会把工具改名为 namespace__tool，使按 functions.<命名空间>.<工具> 寻址的模型（如 gpt-5.6 多智能体）无法调用。压缩（compact）请求不受该开关影响，始终摊平。',
         longContextBilling: 'API 长上下文计费',
         longContextBillingDesc: '默认开启。prompt（输入+缓存）超过 272K 时按官方长上下文计费：输入/缓存 2 倍、输出 1.5 倍。',
+        ignoreDefaultServiceTierDowngrade: '忽略上游 default 档位降级',
+        ignoreDefaultServiceTierDowngradeDesc:
+          '默认关闭。仅对自定义地址生效。若 Codex 中转始终回显 service_tier=default，开启后按出站 Fast / Ultrafast 档位计费。仍接受显式 flex 降级，不会升档。直连 OpenAI 官方 API 时始终按实际档位结算。',
+        ignoreDefaultServiceTierDowngradeCustomBaseUrlHint:
+          '检测到自定义 Base URL：如果该上游后端为第三方或自建 Codex 账号池，建议开启此开关，避免 Fast / Ultrafast 请求被降级按 Standard 计费。',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           '默认关闭。开启后可启用 responses_websockets_v2 协议能力（受网关全局开关与账号类型开关约束）。',
@@ -834,6 +859,8 @@ export default {
         creditsEnableConfirmTitle: '允许消耗点数？',
         creditsEnableConfirmMessage: '开启后，该账号套餐额度用尽时请求会继续发往上游，OpenAI 将自动扣除账号中购买的点数（Fast 模式按 2 倍、Ultrafast 按 6 倍扣除）。开启后立即生效，并解除当前因额度用尽产生的限流。确认开启？',
         creditsEnableConfirm: '确认开启',
+        codexRequestCompression: '压缩 Codex 请求（zstd）',
+        codexRequestCompressionDesc: '对发往 ChatGPT Codex Responses 端点的 HTTP 请求体做 zstd 压缩，与官方 Codex 客户端使用 ChatGPT 登录时的行为一致，可大幅减少长对话的上行流量。WebSocket 流量与 /compact 不受影响。',
         codexFingerprintMode: 'Codex 指纹收敛',
         codexFingerprintModeDesc: '多人共享同一 OAuth 账号时，将各用户的设备/会话标识收敛为账号级恒定值，减少上游可见的设备数和会话数。默认完全收敛（installation / session / thread 全部收敛）；关闭则原样透传客户端标识。部分账号开启收敛后出现过额度缩水，请按自己的实测结果选择。',
         codexFingerprintOff: '关闭（透传）',
@@ -1107,7 +1134,25 @@ export default {
         blockedName: '该请求头不允许覆写（认证头与连接控制头由系统管理）',
         duplicateName: '存在重复的请求头名称（匹配不区分大小写）',
         invalidValue: '请求头值不合法（不允许控制字符，长度不超过 8192）',
-        tooManyEntries: '请求头覆写条目过多（最多 64 条）'
+        tooManyEntries: '请求头覆写条目过多（最多 64 条）',
+        invalidVariable: '变量写法不正确：请从下方「身份上报变量」中选择，不支持其它变量名',
+        variableNotAllowed: 'OAuth 账号不支持身份上报变量，请删除该行或改为固定值',
+        removeRow: '删除该请求头',
+        previewLabel: '发送示例',
+        variablesTitle: '身份上报变量',
+        variablesHint: '把网关内的用户身份随请求头报给上游，方便逐层定位到具体用户。光标在某个值输入框内时点击变量会插入到光标处，否则新增一行。',
+        variablesUnavailable: 'OAuth 账号不支持身份上报变量：订阅上游不会收到网关内的用户身份，这里只能填写固定值。',
+        variables: {
+          user_id: { label: '用户 ID', desc: '发起请求的网关用户' },
+          api_key_id: { label: 'API Key ID', desc: '本次请求使用的 Key，同一用户多把 Key 时可区分' },
+          group_id: { label: '分组 ID', desc: 'Key 绑定的分组；未绑定分组时该请求头不发送' },
+          request_id: { label: '请求 ID', desc: '与错误记录里的「请求 ID」一致，可直接对账；字母数字和 . _ - 以外的字符会替换为下划线' }
+        },
+        variableNotes: {
+          unresolved: '取不到值时（测试连接、模型同步等没有用户的后台请求）整条请求头不发送，也不会沿用客户端自带的同名头。',
+          apiKeyOnly: '仅对 API Key 账号生效，OAuth 账号永远不会上报。',
+          websocket: 'OpenAI WebSocket 模式下握手头按连接发送：含请求 ID 的请求头不发送，不同上报身份的请求不会共用上游连接。'
+        }
       },
       grokModelDiagnostics: {
         title: '模型目录诊断',
@@ -1217,13 +1262,17 @@ export default {
 	  autoResetCredit: {
 	    title: '自动使用重置卡',
 	    enableConfirmTitle: '开启自动使用重置卡？',
+	    enableConfirmSingleWindow: '开启后，仅当 {window} 用量达到 {threshold}% 时自动消耗最早到期的可用重置卡。如果当前已达到阈值，可能立即用卡。可在编辑账号中调整触发窗口和阈值。',
 	    enableConfirmMessage: '开启后，5h 用量达到 {threshold5h}% 或 7d 用量达到 {threshold7d}% 时，会自动消耗最早到期的可用重置卡。如果当前已达到阈值，可能立即用卡。阈值可在编辑账号中调整。',
 	    enableConfirm: '确认开启',
 	    saving: '正在更新自动用卡设置，请稍后再手动重置。',
 	    hint: '仅在实际用量达到阈值时使用最早到期的可用卡；默认关闭。无卡或失败时账号保持暂停。',
+	    condition5h: '5h 触发',
+	    condition7d: '7d 触发',
+	    conditionRequired: '请至少选择一个自动用卡触发条件。',
 	    threshold5h: '5h 自动用卡阈值(%)',
 	    threshold7d: '7d 自动用卡阈值(%)',
-	    thresholdHint: '两个窗口独立判断，任一达到自身阈值即触发。可填写 0.1–100，默认均为 100。',
+	    thresholdHint: '勾选的窗口独立判断，任一达到自身阈值即触发。可填写 0.1–100，默认均为 100。',
 	    thresholdInvalid: '自动使用重置卡阈值必须在 0.1% 到 100% 之间。'
 	  },
 	  claudeResetCredits: {
@@ -1668,6 +1717,8 @@ export default {
         todayRequests: '今日请求',
         todayTokens: '今日 Token',
         todayCost: '今日费用',
+        upstreamErrors: '上游错误',
+        totalUpstreamErrors: '30天上游错误',
         usageTrend: '30天费用与请求趋势',
         noData: '该账号暂无使用数据'
       }

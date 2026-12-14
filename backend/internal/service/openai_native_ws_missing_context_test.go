@@ -182,7 +182,7 @@ func TestOpenAINativeWSMissingContextHTTPBridge(t *testing.T) {
 			c, _ := newOpenAIUpstreamErrorTestContext(t)
 			payload := []byte(`{"type":"response.create","model":"gpt-5.1","instructions":"test","input":"hi"}`)
 			var frames [][]byte
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.1", "", "", "", "", 1, func(b []byte) error {
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.1", "", "", "", "", 1, nil, func(b []byte) error {
 				frames = append(frames, b)
 				return nil
 			})
@@ -327,7 +327,7 @@ func TestOpenAINativeWSMissingContextCancellation(t *testing.T) {
 					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
 					ops, _ = newOpenAIUpstreamErrorTestContext(t)
 					payload := []byte(`{"type":"response.create","model":"gpt-5.1","instructions":"test","input":"hi"}`)
-					result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, ops, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.1", "", "", "", "", 1, func([]byte) error {
+					result, err = svc.proxyOpenAIWSHTTPBridgeTurn(ctx, ops, account, account.GetOpenAIAccessToken(), payload, len(payload), "gpt-5.1", "", "", "", "", 1, nil, func([]byte) error {
 						t.Error("a canceled bridge must not emit an in-band failure")
 						return nil
 					})

@@ -49,11 +49,28 @@ func runContentModerationStage(c *gin.Context, reqLog *zap.Logger, svc *service.
 		return nil
 	}
 	input := buildContentModerationInputForStage(c, apiKey, subject, protocol, model, body, stage)
+	// Only subsequent turns have a bound upstream. If it is missing, run the
+	// normal check immediately instead of waiting for a selection that never runs.
+	subsequent := input.RawRequest.Stage == "subsequent_turn"
+	if subsequent {
+		input.AccountID = c.GetInt64(opsAccountIDKey)
+	}
+	return checkModerationInputForStage(c, reqLog, svc, input, !subsequent)
+}
+
+func checkModerationInputForStage(c *gin.Context, reqLog *zap.Logger, svc *service.ContentModerationService, input service.ContentModerationCheckInput, beforeSelection bool) *service.ContentModerationDecision {
+	if input.RawRequest.Transport == "websocket" {
+		// One connection may carry turns of very different sizes. Keep the
+		// reservation until the next check or connection close.
+		releaseContentModerationReservation(c)
+		c.Set(pendingAccountModerationContextKey, nil)
+		c.Set(contentModerationInputContextKey, nil)
+	}
 	inModerationScope := svc.IsContentModerationRequestInScope(c.Request.Context(), input.Scope, input.Model)
 	if inModerationScope {
 		reservation, ok := contentModerationReservation(c)
 		if !ok {
-			reservation, ok = svc.ReservePendingRequestBody(int64(len(body)))
+			reservation, ok = svc.ReservePendingRequestBody(int64(len(input.Body)))
 			if !ok {
 				return &service.ContentModerationDecision{
 					Allowed:    false,
@@ -67,11 +84,22 @@ func runContentModerationStage(c *gin.Context, reqLog *zap.Logger, svc *service.
 			c.Set(contentModerationReservationContextKey, reservation)
 		}
 		input.Reservation = reservation
+		if beforeSelection && deferAccountModerationIfNeeded(c, reqLog, svc, input) {
+			return &service.ContentModerationDecision{Allowed: true, Action: service.ContentModerationActionAllow}
+		}
 	}
 	c.Set(contentModerationInputContextKey, input)
+	return runContentModerationWithInput(c.Request.Context(), reqLog, svc, input)
+}
+
+func runContentModerationWithInput(ctx context.Context, reqLog *zap.Logger, svc *service.ContentModerationService, input service.ContentModerationCheckInput) *service.ContentModerationDecision {
+	if svc == nil || ctx == nil {
+		return nil
+	}
 	if reqLog != nil {
 		reqLog.Info("content_moderation.gateway_check_start",
 			zap.String("request_id", input.RequestID),
+			zap.Int64("account_id", input.AccountID),
 			zap.Int64("user_id", input.UserID),
 			zap.Int64("api_key_id", input.APIKeyID),
 			zap.String("api_key_name", input.APIKeyName),
@@ -81,11 +109,11 @@ func runContentModerationStage(c *gin.Context, reqLog *zap.Logger, svc *service.
 			zap.String("provider", input.Provider),
 			zap.String("protocol", input.Protocol),
 			zap.String("model", input.Model),
-			zap.Int("body_bytes", len(body)),
+			zap.Int("body_bytes", len(input.Body)),
 			zap.Bool("cached", false),
 		)
 	}
-	decision, err := svc.Check(c.Request.Context(), input)
+	decision, err := svc.Check(ctx, input)
 	if err != nil {
 		if reqLog != nil {
 			reqLog.Warn("content_moderation.check_failed", zap.Error(err))
@@ -95,6 +123,7 @@ func runContentModerationStage(c *gin.Context, reqLog *zap.Logger, svc *service.
 	if reqLog != nil && decision != nil {
 		reqLog.Info("content_moderation.gateway_check_done",
 			zap.String("request_id", input.RequestID),
+			zap.Int64("account_id", input.AccountID),
 			zap.Bool("allowed", decision.Allowed),
 			zap.Bool("blocked", decision.Blocked),
 			zap.Bool("flagged", decision.Flagged),

@@ -99,13 +99,6 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeEnabled() bool {
 	return s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled
 }
 
-func (s *OpenAIGatewayService) openAIWSHTTPBridgeThresholdBytes() int64 {
-	if s == nil || s.cfg == nil || s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes <= 0 {
-		return openAIWSHTTPBridgeThresholdBytesDefault
-	}
-	return s.cfg.Gateway.OpenAIWS.HTTPBridgeThresholdBytes
-}
-
 func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloadBytes int, previousResponseID string) bool {
 	if account != nil && account.Platform == PlatformGrok {
 		return true
@@ -116,7 +109,7 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSHTTP(account *Account, payloa
 	if strings.TrimSpace(previousResponseID) != "" {
 		return false
 	}
-	threshold := s.openAIWSHTTPBridgeThresholdBytes()
+	threshold, _ := s.openAIWSHTTPBridgeThreshold(account)
 	return threshold > 0 && int64(payloadBytes) >= threshold
 }
 
@@ -124,7 +117,10 @@ func (s *OpenAIGatewayService) shouldBridgeOpenAIWSPassthroughFirstMessage(accou
 	if account != nil && account.Platform == PlatformGrok {
 		return true
 	}
-	if !s.openAIWSHTTPBridgeEnabled() || int64(len(payload)) < s.openAIWSHTTPBridgeThresholdBytes() {
+	if !s.openAIWSHTTPBridgeEnabled() {
+		return false
+	}
+	if threshold, _ := s.openAIWSHTTPBridgeThreshold(account); int64(len(payload)) < threshold {
 		return false
 	}
 	if !json.Valid(payload) {
@@ -283,6 +279,8 @@ func prepareOpenAIWSHTTPBridgeBody(account *Account, payload []byte) ([]byte, er
 }
 
 type openAIWSToolCallReplayCollector struct {
+	reserve            func(int) bool
+	disabled, overflow bool
 	items              []json.RawMessage
 	seen               map[string]struct{}
 	allItems           []json.RawMessage
@@ -299,6 +297,9 @@ type openAIWSToolCallReplayCollector struct {
 }
 
 func (c *openAIWSToolCallReplayCollector) AddEvent(eventType string, message []byte) {
+	if c.disabled || c.overflow {
+		return
+	}
 	if len(message) > openAIContinuationProofMaxBytes {
 		c.invalidOutput = true
 		return
@@ -378,7 +379,7 @@ func (c *openAIWSToolCallReplayCollector) AddEvent(eventType string, message []b
 }
 
 func (c *openAIWSToolCallReplayCollector) Complete() bool {
-	return c.terminalSeen && (c.terminalOutput || c.completeSparseOutputPositions()) && len(c.pendingOutput) == 0 && !c.unidentifiedOutput && !c.invalidOutput
+	return !c.disabled && !c.overflow && c.terminalSeen && (c.terminalOutput || c.completeSparseOutputPositions()) && len(c.pendingOutput) == 0 && !c.unidentifiedOutput && !c.invalidOutput
 }
 
 // A sparse terminal has no canonical array. Only a bounded, continuous series
@@ -550,6 +551,13 @@ func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
 		c.invalidOutput = true
 		return
 	}
+	if c.overflow || c.disabled {
+		return
+	}
+	if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead) {
+		c.overflow = true
+		return
+	}
 	c.allSeen[key] = len(c.allItems)
 	c.allBytes += len(raw)
 	c.allItems = append(c.allItems, json.RawMessage(raw))
@@ -576,15 +584,22 @@ func (c *openAIWSToolCallReplayCollector) addItem(item gjson.Result) {
 	if key == "" {
 		key = raw
 	}
-	if c.seen == nil {
-		c.seen = make(map[string]struct{})
-	}
 	if _, ok := c.seen[key]; ok {
 		return
 	}
 	if len(c.items) >= openAIContinuationProofMaxItems {
 		c.invalidOutput = true
 		return
+	}
+	if c.overflow || c.disabled {
+		return
+	}
+	if c.reserve != nil && !c.reserve(len(raw)+responsesWSBridgeHistoryItemOverhead) {
+		c.overflow = true
+		return
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
 	}
 	c.seen[key] = struct{}{}
 	c.items = append(c.items, json.RawMessage(raw))
@@ -676,6 +691,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	imageInputSize string,
 	grokCacheIdentity string,
 	turn int,
+	replayCollector *openAIWSToolCallReplayCollector,
 	writeClientMessage func([]byte) error,
 ) (*OpenAIForwardResult, error) {
 	if s == nil {
@@ -987,7 +1003,9 @@ retryHTTPBridge:
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
-	replayCollector := &openAIWSToolCallReplayCollector{}
+	if replayCollector == nil {
+		replayCollector = &openAIWSToolCallReplayCollector{}
+	}
 	firstEventType := ""
 	lastEventType := ""
 	upstreamTerminalEvent := ""
@@ -1317,6 +1335,9 @@ retryHTTPBridge:
 		if eventType == "error" || eventType == "response.failed" {
 			if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(clientMessage); changed {
 				clientMessage = rewritten
+			}
+			if stripped, ok := stripOpenAISafetyReviewDetailsForClient(clientMessage); ok {
+				clientMessage = stripped
 			}
 		}
 		if !clientDisconnected && !suppressClientMessage {

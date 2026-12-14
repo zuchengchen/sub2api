@@ -20,7 +20,7 @@ func directImagesTestAccount() *Account {
 }
 
 func TestCodexDirectImagesRouting(t *testing.T) {
-	for _, model := range []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst"} {
+	for _, model := range []string{"gpt-image-1.5", "gpt-image-2", "gpt-image-2.5-flare", "gpt-image-2.5-sunburst", "gpt-image-2.5-flare-2026-09-08", "gpt-image-2.5-sunburst-2026-09-08", "gpt-image-2.6-flare", "gpt-image-2.6-sunburst", "gpt-image-2.6-flare-2026-11-06"} {
 		t.Run(model, func(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"  原样保留 prompt  ","quality":"max","size":"auto","response_format":"url","extra":{"preserve":true}}`, model))
 			c, rec := newOpenAIImagesTestContext(t, body)
@@ -358,4 +358,42 @@ func TestCodexDirectImagesAccountTestAndWhitelist(t *testing.T) {
 	models, err := svc.FetchOpenAIAccountModels(context.Background(), account)
 	require.NoError(t, err)
 	require.Contains(t, pickerModelIDs(models), "gpt-image-2.5-sunburst")
+}
+
+func TestCodexImage26SnapshotRequiresNativeAndRejectsUnknownSnapshots(t *testing.T) {
+	require.True(t, requiresCodexDirectImages("gpt-image-2.6-flare-2026-11-06"))
+	const unknown = "gpt-image-2.6-flare-2099-01-01"
+	require.False(t, usesCodexDirectImages(unknown))
+	require.NotNil(t, validateOpenAICodexImagesModel(unknown))
+}
+
+func TestCodexImageEditsNoResponsesFallbackForNativeOptions(t *testing.T) {
+	for _, model := range []string{"gpt-image-2.5-flare", "gpt-image-2.6-flare-2026-11-06"} {
+		t.Run(model, func(t *testing.T) {
+			var paths []string
+			upstream := &codexModelsHTTPUpstreamStub{do: func(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+				paths = append(paths, req.URL.Path)
+				b, err := io.ReadAll(req.Body)
+				require.NoError(t, err)
+				require.Equal(t, model, gjson.GetBytes(b, "model").String())
+				if model == "gpt-image-2.5-flare" {
+					require.Equal(t, "data:image/png;base64,AA==", gjson.GetBytes(b, "markup.image_url").String())
+				}
+				return &http.Response{StatusCode: http.StatusMethodNotAllowed, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":{"message":"endpoint unavailable"}}`))}, nil
+			}}
+			markup := ""
+			if model == "gpt-image-2.5-flare" {
+				markup = `,"markup":{"image_url":"data:image/png;base64,AA=="}`
+			}
+			body := []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":"data:image/png;base64,AA=="}]%s}`, model, markup))
+			c, _ := newOpenAIImagesTestContext(t, body)
+			c.Request.URL.Path = openAIImagesEditsEndpoint
+			svc := newOpenAIImagesTestService(upstream)
+			parsed, err := svc.ParseOpenAIImagesRequest(c, body)
+			require.NoError(t, err)
+			_, err = svc.ForwardImages(context.Background(), c, directImagesTestAccount(), body, parsed, "")
+			require.Error(t, err)
+			require.Equal(t, []string{"/backend-api/codex/images/edits", "/backend-api/codex/images/generations"}, paths)
+		})
+	}
 }

@@ -162,9 +162,13 @@ func TestOAuthLiteWebSearchHistoryHTTPToWSPrewarm(t *testing.T) {
 			warm := oauthReliabilityContractWSRequest(t, frames)
 			turn := oauthReliabilityContractWSRequest(t, frames)
 			require.Equal(t, gjson.False, gjson.GetBytes(warm, "generate").Type)
-			require.True(t, openAIResponsesHasWebSearchHistory(warm))
+			require.Equal(t, "[]", gjson.GetBytes(warm, "input").Raw)
+			require.False(t, gjson.GetBytes(warm, "previous_response_id").Exists())
 			require.Equal(t, "resp_warm", gjson.GetBytes(turn, "previous_response_id").String())
-			require.Equal(t, "[]", gjson.GetBytes(turn, "input").Raw)
+			require.False(t, gjson.GetBytes(turn, "generate").Exists())
+			require.True(t, openAIResponsesHasWebSearchHistory(turn))
+			require.JSONEq(t, gjson.GetBytes(body, "input").Raw, gjson.GetBytes(turn, "input").Raw)
+			require.Equal(t, "9007199254740993", gjson.GetBytes(turn, "input.2.ordinal").Raw)
 			for _, frame := range [][]byte{warm, turn} {
 				require.False(t, gjson.GetBytes(frame, "client_metadata."+responsesLiteWSMetadataKey).Exists())
 				require.Equal(t, "all_turns", gjson.GetBytes(frame, "reasoning.context").String())
@@ -363,7 +367,7 @@ func TestOAuthReliabilityFinalWSHTTPBridgePreservesSchemaAndRejectsLite(t *testi
 			svc := newOpenAIRejectedFieldTestService(upstream)
 			c, _ := oauthReliabilityContractContext("/v1/responses", body)
 			var events [][]byte
-			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-6-astra", "", "", "", "", 1, func(event []byte) error {
+			result, err := svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, newOpenAIOAuthNamespaceTestAccount(), "synthetic-token", body, len(body), "gpt-6-astra", "", "", "", "", 1, nil, func(event []byte) error {
 				events = append(events, append([]byte(nil), event...))
 				return nil
 			})

@@ -340,6 +340,44 @@ describe('user KeysView column settings', () => {
     }
   })
 
+  it.each(['codex-http', 'codex-websocket'])('imports an OpenAI key using %s after catalog validation', async choice => {
+    const key = { ...createApiKey(), group_id: 1, group: { id: 1, name: 'Test group', platform: 'openai' } as Group }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    const fetchCatalog = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+      new Response(JSON.stringify({ models: [{ slug: 'gpt-6.2-sol' }] })))
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const wrapper = await mountView()
+    try {
+      const importButton = getButtonByText(wrapper, 'keys.importToCcSwitch')
+      await importButton.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+      await wrapper.get('[data-test="close-dialog"]').trigger('click')
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(open).not.toHaveBeenCalled()
+
+      await importButton.trigger('click')
+      await flushPromises()
+      const transport = wrapper.get<HTMLSelectElement>('[data-test="cc-switch-transport"]')
+      expect(transport.element.value).toBe('codex-websocket')
+      await transport.setValue(choice)
+      await wrapper.get('[role="dialog"] button.btn-primary').trigger('click')
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(open).toHaveBeenCalledTimes(1)
+      const params = new URL(open.mock.calls[0][0] as string).searchParams
+      expect(params.get('app')).toBe('codex')
+      expect(params.get('model')).toBe('gpt-6.2-sol')
+      const { config } = JSON.parse(atob(params.get('config') || '')) as { config: string }
+      const [, provider] = config.split('[model_providers.sub2api]\n')
+      expect(provider).toContain('supports_websockets = ' + (choice === 'codex-websocket'))
+      expect(provider).toContain('experimental_bearer_token = "' + key.key + '"')
+    } finally {
+      open.mockRestore()
+      fetchCatalog.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it.each([
     { initialStatus: 'quota_exhausted', status: 'active', formStatus: 'active' },
     { initialStatus: 'inactive', status: 'inactive', formStatus: 'inactive' },
@@ -731,7 +769,21 @@ describe('user KeysView column settings', () => {
       const wrapper = await mountView()
 
       expect(wrapper.find('[data-test="usage-pending"]').exists()).toBe(false)
-      expect(wrapper.get('[data-test="usage"]').text()).toContain('$0.0000')
+      const usage = () => wrapper.get('[data-test="usage"]').text()
+      expect(usage()).not.toContain('$')
+      expect(usage()).toContain('—')
+
+      getDashboardApiKeysUsage.mockResolvedValueOnce({
+        stats: { 1: { api_key_id: 1, today_actual_cost: 0, total_actual_cost: 12 } },
+      })
+      await wrapper.get('button[title="Refresh"]').trigger('click')
+      await flushPromises()
+      expect(usage()).toContain('$0.0000')
+      expect(usage()).toContain('$12.0000')
+
+      await wrapper.get('button[title="Refresh"]').trigger('click')
+      await flushPromises()
+      expect(usage()).not.toContain('$')
       consoleError.mockRestore()
     })
   })

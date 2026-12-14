@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func openAICapacityShedModelRuleAccount(accountType string) *Account {
@@ -115,6 +117,103 @@ func TestOpenAICapacityShedModelRule_HTTP(t *testing.T) {
 	require.Equal(t, "gpt-6.1-sol", repo.modelRateLimitCalls[0].scope)
 	require.Zero(t, repo.tempCalls)
 	require.False(t, c.Writer.Written())
+}
+
+func TestOpenAICapacityShedModelRule_NextSelection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		legacyAstra  = "gpt-6.2-astra"
+		currentAstra = "gpt-6.3-astra"
+		otherModel   = "gpt-6.2-sol"
+		errorFields  = `"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."`
+		streamError  = `data: {"type":"response.failed","response":{"error":{` + errorFields + `}}}` + "\n\n"
+	)
+	for _, routing := range []struct {
+		name, accountType, requestedModel, mappedModel, upstreamModel string
+		passthrough                                                   bool
+	}{
+		{"oauth_canonical", AccountTypeOAuth, legacyAstra, legacyAstra, currentAstra, false},
+		{"oauth_normalized_mapping", AccountTypeOAuth, "openai/" + legacyAstra, otherModel, currentAstra, false},
+		{"oauth_ignores_stale_mapping", AccountTypeOAuth, "astra-alias", "openai/" + legacyAstra, "astra-alias", false},
+		{"apikey_normalized_mapping", AccountTypeAPIKey, "astra-alias", "openai/" + legacyAstra, currentAstra, false},
+		{"apikey_passthrough", AccountTypeAPIKey, legacyAstra, otherModel, currentAstra, true},
+		{"apikey_passthrough_literal", AccountTypeAPIKey, "gpt-5.4", otherModel, "gpt-5.4", true},
+	} {
+		for _, upstream := range []struct {
+			name, contentType, body string
+			status                  int
+			clientStreams           bool
+		}{
+			{"http_503", "application/json", `{"error":{` + errorFields + `}}`, http.StatusServiceUnavailable, true},
+			{"stream_overload", "text/event-stream", streamError, http.StatusOK, true},
+			{"buffered_overload", "text/event-stream", streamError, http.StatusOK, false},
+		} {
+			t.Run(routing.name+"/"+upstream.name, func(t *testing.T) {
+				account := openAICapacityShedModelRuleAccount(routing.accountType)
+				account.Concurrency = 1
+				account.Credentials["model_mapping"] = map[string]any{
+					routing.requestedModel: routing.mappedModel,
+					otherModel:             otherModel,
+				}
+				account.Credentials["access_token"] = "fixture"
+				account.Credentials["api_key"] = "fixture"
+				account.Extra = map[string]any{
+					"openai_passthrough":         routing.passthrough,
+					"openai_responses_supported": true,
+				}
+				backup := *account
+				backup.ID++
+				backup.Priority++
+				repo := &modelNotFoundAccountRepoStub{}
+				upstreamRecorder := &httpUpstreamRecorder{resp: &http.Response{
+					StatusCode: upstream.status,
+					Header:     http.Header{"Content-Type": {upstream.contentType}},
+					Body:       io.NopCloser(strings.NewReader(upstream.body)),
+				}}
+				svc := &OpenAIGatewayService{
+					cfg:               &config.Config{},
+					tiboRouteDisabled: true, // Only user requests may consume the scripted response.
+					httpUpstream:      upstreamRecorder,
+					rateLimitService:  &RateLimitService{accountRepo: repo},
+				}
+				ctx := context.Background()
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
+				body, err := json.Marshal(map[string]any{
+					"model":        routing.requestedModel,
+					"instructions": "Answer briefly.",
+					"input":        "Hello",
+					"stream":       upstream.clientStreams,
+				})
+				require.NoError(t, err)
+				_, err = svc.Forward(ctx, c, account, body)
+				var failover *UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+				require.False(t, failover.RetryableOnSameAccount)
+				require.Len(t, upstreamRecorder.requests, 1, "matched model cooldown cannot replay this request")
+				require.Equal(t, routing.upstreamModel, gjson.GetBytes(upstreamRecorder.lastBody, "model").String())
+				require.Len(t, repo.modelRateLimitCalls, 1)
+				cooldown := repo.modelRateLimitCalls[0]
+				require.Equal(t, routing.upstreamModel, cooldown.scope)
+				require.Zero(t, repo.tempCalls)
+
+				// Reload the persisted model cooldown into the next request's account snapshot.
+				setAccountModelRateLimitSnapshot(account, cooldown.scope, cooldown.resetAt, cooldown.reason, time.Now())
+				require.False(t, account.IsSchedulableForModel(routing.requestedModel))
+				svc.accountRepo = stubOpenAIAccountRepo{accounts: []Account{*account, backup}}
+				selection, err := svc.SelectAccountWithLoadAwareness(ctx, nil, "", routing.requestedModel, nil)
+				require.NoError(t, err)
+				require.NotNil(t, selection)
+				require.NotNil(t, selection.Account)
+				require.Equal(t, backup.ID, selection.Account.ID, "the next request should skip the cooled account and model")
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				require.True(t, account.IsSchedulableForModel(otherModel))
+			})
+		}
+	}
 }
 
 func TestOpenAICapacityShedModelRule_ProtectionBoundaries(t *testing.T) {

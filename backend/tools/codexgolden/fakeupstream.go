@@ -102,6 +102,7 @@ type upstreamOptions struct {
 }
 
 type fakeUpstream struct {
+	refreshClaim        *wsRefreshClaim
 	h2NativeWrites      map[nativeH2Key]bool
 	ln                  net.Listener
 	scenario            scenario
@@ -131,7 +132,7 @@ func newFakeUpstream(sc scenario, opts upstreamOptions) (*fakeUpstream, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &fakeUpstream{ln: ln, scenario: sc, opts: opts, connHops: make(map[int]string), connHellos: make(map[int]*clientHello), modelsReady: make(chan struct{})}
+	f := &fakeUpstream{refreshClaim: newWSRefreshClaim(sc), ln: ln, scenario: sc, opts: opts, connHops: make(map[int]string), connHellos: make(map[int]*clientHello), modelsReady: make(chan struct{})}
 	go f.serve()
 	return f, nil
 }
@@ -318,6 +319,12 @@ func (f *fakeUpstream) handleObservedConn(c net.Conn, connID int, front bool, ob
 				}
 				continue
 			}
+			if f.refreshClaim != nil {
+				if err := f.refreshClaim.beforeUpgrade(requestSeq, connID, 5*time.Second); err != nil {
+					f.captureError(err)
+					return
+				}
+			}
 			f.serveWebSocket(c, br, connID, get("sec-websocket-key"), get("sec-websocket-extensions"), requestSeq)
 			return
 		}
@@ -355,7 +362,13 @@ func (f *fakeUpstream) handleObservedConn(c net.Conn, connID int, front bool, ob
 				"access_token":  access,
 				"refresh_token": "rt-golden-2",
 			})
-			writeJSONResponse(c, 200, tok)
+			// Retain the response status and delivery evidence, never token bytes.
+			err := writeJSONResponse(c, 200, tok)
+			f.nativeEvidence(requestSeq, connID, 200, nil, err == nil, err)
+			if err != nil {
+				f.captureError(fmt.Errorf("incomplete synthetic refresh response: %w", err))
+				return
+			}
 		case method == "POST" && strings.HasSuffix(path, "/responses") && f.scenario.UnauthorizedUntilRefresh && !f.authorizedAfterRefresh(get("authorization")):
 			err := writeJSONResponse(c, 401, []byte(`{"error":{"message":"token expired","type":"invalid_request_error","code":"token_expired"}}`))
 			f.nativeEvidence(requestSeq, connID, 401, nil, err == nil, err)

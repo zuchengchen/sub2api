@@ -187,7 +187,7 @@ func TestRejectedMessageIDWSHTTPBridgeRecoversBeforeOutput(t *testing.T) {
 	c := newOpenAIRejectedFieldTestContext(body)
 	var writes [][]byte
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, newOpenAIOAuthNamespaceTestAccount(), "test-token", body, len(body),
-		"gpt-5.6-sol", "", "", "", "", 1, func(message []byte) error { writes = append(writes, append([]byte(nil), message...)); return nil })
+		"gpt-5.6-sol", "", "", "", "", 1, nil, func(message []byte) error { writes = append(writes, append([]byte(nil), message...)); return nil })
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Equal(t, 2, upstream.callCount)

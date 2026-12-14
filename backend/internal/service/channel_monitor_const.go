@@ -58,14 +58,15 @@ const (
 
 	// MonitorProviderOpenAI 等 provider 字符串常量（也是 ent enum 的实际值）。
 	// 后 4 个 provider（kimi/zhipu/deepseek/minimax）为配额模式引入，复用 OpenAI 兼容探活。
-	MonitorProviderOpenAI     = "openai"
-	MonitorProviderAnthropic  = "anthropic"
-	MonitorProviderGrok       = "grok"
-	MonitorProviderKimi       = "kimi"
-	MonitorProviderZhipu      = "zhipu"
-	MonitorProviderDeepseek   = "deepseek"
-	MonitorProviderMiniMax    = "minimax"
-	MonitorProviderOpenCodeGo = "opencode_go"
+	MonitorProviderOpenAI      = "openai"
+	MonitorProviderAnthropic   = "anthropic"
+	MonitorProviderGrok        = "grok"
+	MonitorProviderKimi        = "kimi"
+	MonitorProviderZhipu       = "zhipu"
+	MonitorProviderDeepseek    = "deepseek"
+	MonitorProviderMiniMax     = "minimax"
+	MonitorProviderOpenCodeGo  = "opencode_go"
+	MonitorProviderOllamaCloud = "ollama_cloud"
 
 	// MonitorCheckMode 检测模式（channel_monitors.check_mode）。
 	//   probe       - LLM 探活（默认，原有行为）
@@ -148,7 +149,7 @@ var (
 		"CHANNEL_MONITOR_NOT_FOUND", "channel monitor not found",
 	)
 	ErrChannelMonitorInvalidProvider = infraerrors.BadRequest(
-		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/grok/kimi/zhipu/deepseek/minimax",
+		"CHANNEL_MONITOR_INVALID_PROVIDER", "provider must be one of openai/anthropic/grok/kimi/zhipu/deepseek/minimax/opencode_go/ollama_cloud",
 	)
 	ErrChannelMonitorInvalidCheckMode = infraerrors.BadRequest(
 		"CHANNEL_MONITOR_INVALID_CHECK_MODE", "check_mode must be one of probe/quota/quota_probe",

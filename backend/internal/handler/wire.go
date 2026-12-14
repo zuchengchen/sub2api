@@ -202,6 +202,9 @@ func ProvideHandlers(
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 ) *Handlers {
+	if gatewayHandler != nil {
+		gatewayHandler.openAIHandler = openaiGatewayHandler
+	}
 	return &Handlers{
 		KeyPouchImport:   keyPouchImportHandler,
 		Auth:             authHandler,

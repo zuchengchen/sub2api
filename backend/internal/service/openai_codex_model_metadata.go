@@ -97,9 +97,11 @@ func accountCodexToolCapabilities(account *Account, modelID string) map[string]j
 		}
 		if isOpenAIGPT6AstraModel(target) {
 			target = "gpt-6-astra"
+		} else if base := openai.GPT63ModelID(target); base != "" {
+			target = base
 		}
 		_, disabled := apiKeyCodexModelsWithoutResponsesLite[target]
-		if disabled && bytes.Equal(capabilities["use_responses_lite"], []byte("true")) {
+		if disabled {
 			capabilities["use_responses_lite"] = json.RawMessage("false")
 		}
 	}
@@ -265,8 +267,19 @@ func accountCodexModelSupportsAudioInput(account *Account, modelID string, modal
 	if len(modalities) > 0 {
 		return stringSliceContains(modalities, "audio")
 	}
-	// The bundled Codex subscription manifest declares audio for Sol. The
-	// public API model with the same slug has different input capabilities.
+	// Bundled Codex subscription manifests declare audio for GPT-6.2 Sol
+	// (subscription-only) and GPT-6.3 Astra. Official OpenAI Responses API also
+	// supports native audio input for GPT-6.3 Astra.
+	if openai.GPT63ModelID(modelID) == "gpt-6.3-astra" {
+		if account.IsOpenAIOAuthLike() {
+			return true
+		}
+		baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+		if baseURL == "" {
+			baseURL = account.GetOpenAIBaseURL()
+		}
+		return account.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(baseURL)
+	}
 	return account.IsOpenAIOAuthLike() && openai.GPT62ModelID(modelID) == "gpt-6.2-sol"
 }
 
@@ -553,6 +566,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Maximum reasoning depth for complex tasks"
 	case "ultra":
 		return "Maximum reasoning with automatic task delegation"
+	case "persistent":
+		return "Keep working on long-running tasks"
 	default:
 		return "Reasoning effort supported by the upstream model"
 	}

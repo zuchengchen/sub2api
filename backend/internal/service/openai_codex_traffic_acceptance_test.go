@@ -90,7 +90,7 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 		expectedTLSMode = "custom_ca_rustls_h2"
 	}
 	require.Equal(t, expectedTLSMode, ref.TLSMode, "reference must match this invocation's TLS environment")
-	require.Equal(t, "gpt-6-astra", ref.Model)
+	require.Equal(t, "gpt-6.3-astra", ref.Model)
 	require.Equal(t, "xhigh", ref.Reasoning)
 	require.Regexp(t, `^[0-9a-f]{64}$`, ref.ConfigHash)
 	require.Equal(t, hashFile(os.Getenv("CODEXGOLDEN_CA")), ref.CAHash)

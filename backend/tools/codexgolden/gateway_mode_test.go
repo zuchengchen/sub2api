@@ -29,7 +29,16 @@ func TestGatewayIngressModeResolvesAccountAndChangesOnlyCandidateFingerprint(t *
 		require.NoError(t, configureGatewayIngressMode(cfg, account, mode))
 		require.Equal(t, mode, account.ResolveOpenAIResponsesWebSocketV2Mode(cfg.Gateway.OpenAIWS.IngressModeDefault))
 		require.NoError(t, verifyGatewayModeResolution(cfg, account, mode))
-		hashes[mode] = gatewayConfigFingerprint(cfg)
+		require.False(t, cfg.Gateway.OpenAIRequestCompressionEnabled)
+		require.True(t, account.IsCodexRequestCompressionEnabled())
+		hashes[mode] = gatewayConfigFingerprint(cfg, account)
+		require.True(t, cfg.Gateway.OpenAIWS.SourcePreconnectEnabled)
+		cfg.Gateway.OpenAIWS.SourcePreconnectEnabled = false
+		require.NotEqual(t, hashes[mode], gatewayConfigFingerprint(cfg, account))
+		cfg.Gateway.OpenAIWS.SourcePreconnectEnabled = true
+		delete(account.Extra, "codex_request_compression")
+		require.NotEqual(t, hashes[mode], gatewayConfigFingerprint(cfg, account))
+		account.Extra["codex_request_compression"] = true
 		require.Equal(t, referenceHash, recordingConfigHash(), "candidate mode cannot alter official reference config")
 		cfg.Gateway.OpenAIWS.ForceHTTP = true
 		require.Error(t, verifyGatewayModeResolution(cfg, account, mode))
@@ -117,4 +126,55 @@ func TestGatewayMetadataMissingModeCannotPassAsGatewayCapture(t *testing.T) {
 	reference.GatewayConfigHash = ""
 	reference.Recorder = "backend/tools/codexgolden"
 	require.NoError(t, compatibleCaptureMetadata(reference, meta), "candidate-only mode never changes common reference comparison")
+}
+
+func TestGatewaySourcePreconnectBindsActualUpgradeAndHTTPFallback(t *testing.T) {
+	handshake := func(seq, status int) record {
+		return record{Kind: "ws_handshake", Method: "GET", Target: "/backend-api/codex/responses", Hop: "gateway_upstream", Seq: seq, Conn: seq, NativeResponse: &nativeResponseEvidence{RequestObservedAtUnixNano: 1, RequestSeq: seq, Conn: seq, Status: status, Complete: true}}
+	}
+	for _, fallback := range []bool{true, false} {
+		name := "ws_initial"
+		routes := map[string]int{"WS /backend-api/codex/responses": 1}
+		observation := gatewayIngressObservation{PreconnectModel: fixtureModel, Preconnected: true, DownstreamStatus: 101}
+		rows := []record{handshake(3, 101)}
+		if fallback {
+			name = "http_fallback_tool_loop"
+			observation.Preconnected = false
+			observation.DownstreamStatus = 426
+			observation.Upgrade426After = 1
+			routes["POST /backend-api/codex/responses"] = 2
+			post := record{Seq: 4, Conn: 4, Kind: "http_request", Method: "POST", Target: "/backend-api/codex/responses", Hop: "gateway_upstream"}
+			// readRecordMap may visit a later record first.
+			rows = []record{post, handshake(3, 426)}
+			post.Seq = 2
+			require.Error(t, validateGatewaySourcePreconnect(name, []gatewayIngressObservation{observation}, routes, []record{post, handshake(3, 426)}))
+		}
+		t.Run(name, func(t *testing.T) {
+			verify := func(o gatewayIngressObservation, rows []record) error {
+				return validateGatewaySourcePreconnect(name, []gatewayIngressObservation{o}, routes, rows)
+			}
+			require.NoError(t, verify(observation, rows))
+			require.Error(t, verify(observation, nil))
+			require.Error(t, verify(observation, append(rows, handshake(5, observation.DownstreamStatus))))
+			require.Error(t, verify(observation, []record{handshake(3, 401)}))
+			bad := observation
+			bad.PreconnectModel = ""
+			require.Error(t, verify(bad, rows))
+			bad = observation
+			bad.Preconnected = !bad.Preconnected
+			require.Error(t, verify(bad, rows))
+			bad = observation
+			bad.DownstreamStatus = 0
+			require.Error(t, verify(bad, rows))
+			badRow := handshake(3, observation.DownstreamStatus)
+			badRow.NativeResponse.Complete = false
+			require.Error(t, verify(observation, []record{badRow}))
+			if fallback {
+				delete(routes, "POST /backend-api/codex/responses")
+			} else {
+				routes["POST /backend-api/codex/responses"] = 1
+			}
+			require.Error(t, verify(observation, rows))
+		})
+	}
 }

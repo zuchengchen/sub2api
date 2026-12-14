@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -190,12 +192,12 @@ func TestGatewayCompositeRouteModelsAppearInBothCatalogs(t *testing.T) {
 		}}},
 	}}
 	routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{
-		{PublicModel: "route-only", MatchType: service.CompositeRouteMatchExact, Enabled: true},
-		{PublicModel: "route-only", MatchType: service.CompositeRouteMatchExact, Enabled: true},
-		{PublicModel: "mapped-model", MatchType: service.CompositeRouteMatchExact, Enabled: true},
-		{PublicModel: "image-only", MatchType: service.CompositeRouteMatchExact, Endpoint: service.CompositeRouteEndpointImages, Enabled: true},
-		{PublicModel: "prefix-", MatchType: service.CompositeRouteMatchPrefix, Enabled: true},
-		{PublicModel: "disabled", MatchType: service.CompositeRouteMatchExact, Enabled: false},
+		{PublicModel: "route-only", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Enabled: true},
+		{PublicModel: "route-only", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Enabled: true},
+		{PublicModel: "mapped-model", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Enabled: true},
+		{PublicModel: "image-only", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Endpoint: service.CompositeRouteEndpointImages, Enabled: true},
+		{PublicModel: "prefix-", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchPrefix, Enabled: true},
+		{PublicModel: "disabled", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Enabled: false},
 	}}
 	for _, tc := range []struct {
 		name      string
@@ -546,7 +548,9 @@ func TestGatewayCodexModels_GeneratedManifestUsesFinalBodyETag(t *testing.T) {
 	second := httptest.NewRecorder()
 	secondContext, _ := gin.CreateTestContext(second)
 	secondContext.Request = httptest.NewRequest(http.MethodGet, "/models?client_version=0.147.0", nil)
-	secondContext.Request.Header.Set("If-None-Match", "W/"+etag)
+	// The generated ETag is weak; its strong form must still revalidate.
+	require.True(t, strings.HasPrefix(etag, "W/"))
+	secondContext.Request.Header.Set("If-None-Match", strings.TrimPrefix(etag, "W/"))
 	secondContext.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{Group: group})
 	h.CodexModels(secondContext)
 
@@ -1573,16 +1577,22 @@ func TestGatewayModels_GPT6SolLunaDiscoveryRespectsGroupAndAccountRestrictions(t
 	}
 }
 
-// Scenario: jev-latest only works through /v1/systemone, so Composite groups list
-// it in /v1/models only when they can serve it, and never in the Codex manifest.
+// A stale TypeSafe account must not contribute defaults or mapped aliases
+// to either catalog, even in a group that still has active platforms.
 func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
-	t.Skip("TypeSafe is not registered in this fork")
 	gin.SetMode(gin.TestMode)
 
+	require.False(t, domain.IsConcretePlatform(service.PlatformTypeSafe))
+	require.NotContains(t, domain.CompositePrecedencePlatformIDs(), service.PlatformTypeSafe)
 	groupID := int64(66)
 	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 		byGroup: map[int64][]service.Account{
-			groupID: {{ID: 1, Platform: service.PlatformAnthropic}, {ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey}},
+			groupID: {
+				{ID: 1, Platform: service.PlatformAnthropic},
+				{ID: 2, Platform: service.PlatformTypeSafe, Type: service.AccountTypeAPIKey, Credentials: map[string]any{
+					"model_mapping": map[string]any{"retired-credential-alias": "jev-latest"},
+				}},
+			},
 		},
 	})
 	newContext := func(path string) (*gin.Context, *httptest.ResponseRecorder) {
@@ -1600,7 +1610,8 @@ func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	var models gatewayModelsResponseForTest
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &models))
-	require.Contains(t, modelIDsForTest(models.Data), "jev-latest")
+	require.NotContains(t, modelIDsForTest(models.Data), "jev-latest")
+	require.NotContains(t, modelIDsForTest(models.Data), "retired-credential-alias")
 	require.Contains(t, modelIDsForTest(models.Data), "claude-opus-4-6")
 
 	c, rec = newContext("/models?client_version=0.147.0")
@@ -1611,6 +1622,7 @@ func TestGatewayModels_CompositeTypeSafeListingScope(t *testing.T) {
 	slugs := codexModelSlugsForTest(manifest.Models)
 	require.Contains(t, slugs, "claude-opus-4-6")
 	require.NotContains(t, slugs, "jev-latest")
+	require.NotContains(t, slugs, "retired-credential-alias")
 }
 
 func TestDefaultModelIDsForPlatform_CompositeFallbackExcludesTypeSafe(t *testing.T) {
@@ -1619,7 +1631,6 @@ func TestDefaultModelIDsForPlatform_CompositeFallbackExcludesTypeSafe(t *testing
 }
 
 func TestGatewayModels_CompositeExactRoutesRespectTypeSafeIsolation(t *testing.T) {
-	t.Skip("TypeSafe is not registered in this fork")
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 7784
 	routes := &gatewayModelsRouteRepoStub{routes: []service.CompositeModelRoute{
@@ -1631,10 +1642,25 @@ func TestGatewayModels_CompositeExactRoutesRespectTypeSafeIsolation(t *testing.T
 		{PublicModel: "image-alias", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Endpoint: service.CompositeRouteEndpointImages, Enabled: true},
 	}}
 	h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{}, routes)
-	wantModels := make([]string, 0, len(routes.routes))
+	// A legacy route may still be marked enabled in storage. Neither an
+	// endpoint-specific match nor an allowlist can register its platform.
+	resolver := service.NewCompositeRouteResolver(routes)
 	for _, route := range routes.routes {
-		wantModels = append(wantModels, route.PublicModel)
+		endpoint := service.CompositeRouteEndpointResponses
+		if route.Endpoint == service.CompositeRouteEndpointImages {
+			endpoint = route.Endpoint
+		}
+		decision, err := resolver.Resolve(context.Background(), groupID, route.PublicModel, endpoint)
+		require.NoError(t, err)
+		if route.TargetPlatform == service.PlatformTypeSafe {
+			require.False(t, decision.Matched, route.PublicModel)
+			require.Empty(t, decision.TargetPlatform, route.PublicModel)
+		} else {
+			require.True(t, decision.Matched, route.PublicModel)
+			require.Equal(t, service.PlatformOpenAI, decision.TargetPlatform, route.PublicModel)
+		}
 	}
+	wantModels := []string{"responses-alias", "image-alias"}
 	for _, allowlisted := range []bool{false, true} {
 		name := "unrestricted"
 		if allowlisted {
@@ -1670,10 +1696,9 @@ func TestGatewayModels_CompositeExactRoutesRespectTypeSafeIsolation(t *testing.T
 }
 
 func TestGatewayModels_CompositeCodexFiltersEffectiveResponsesRoutes(t *testing.T) {
-	t.Skip("TypeSafe is not registered in this fork")
 	gin.SetMode(gin.TestMode)
 	const groupID int64 = 7793
-	defaultModel := defaultModelIDsForPlatform(service.PlatformOpenAI)[0]
+	const defaultModel = "gpt-5.5"
 	for _, scenario := range []struct {
 		name     string
 		model    string
@@ -1737,9 +1762,17 @@ func TestGatewayModels_CompositeCodexFiltersEffectiveResponsesRoutes(t *testing.
 							PublicModel: "responses-control", TargetPlatform: service.PlatformOpenAI, MatchType: service.CompositeRouteMatchExact, Endpoint: service.CompositeRouteEndpointResponses, Enabled: true,
 						})
 					}
+					repo := &gatewayModelsRouteRepoStub{routes: routes}
+					decision, err := service.NewCompositeRouteResolver(repo).Resolve(context.Background(), groupID, scenario.model, service.CompositeRouteEndpointResponses)
+					require.NoError(t, err)
+					require.NotEqual(t, service.PlatformTypeSafe, decision.TargetPlatform)
+					if scenario.model == "shared-alias" {
+						require.True(t, decision.Matched)
+						require.Equal(t, service.PlatformOpenAI, decision.TargetPlatform)
+					}
 					h := newGatewayModelsHandlerForTest(&gatewayModelsAccountRepoStub{
 						byGroup: map[int64][]service.Account{groupID: scenario.accounts},
-					}, &gatewayModelsRouteRepoStub{routes: routes})
+					}, repo)
 					group := &service.Group{ID: groupID, Platform: service.PlatformComposite}
 					if allowlisted {
 						group.ModelAllowlist = service.GroupModelAllowlist{Enabled: true, Models: []string{scenario.model, "responses-control"}}
@@ -1754,11 +1787,11 @@ func TestGatewayModels_CompositeCodexFiltersEffectiveResponsesRoutes(t *testing.
 							var manifest codexModelsResponseForTest
 							require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &manifest))
 							slugs := codexModelSlugsForTest(manifest.Models)
-							require.NotContains(t, slugs, scenario.model)
+							require.Contains(t, slugs, scenario.model)
 							if scenario.name != "fallback default override" {
 								require.Contains(t, slugs, "responses-control")
 							} else if allowlisted {
-								require.Empty(t, slugs)
+								require.Equal(t, []string{scenario.model}, slugs)
 							}
 						} else {
 							h.Models(ctx)

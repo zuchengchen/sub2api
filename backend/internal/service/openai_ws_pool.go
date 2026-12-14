@@ -79,9 +79,12 @@ type openAIWSUnauthorizedAttemptCapture struct {
 }
 
 type openAIWSAcquireRequest struct {
-	Account *Account
-	WSURL   string
-	Headers http.Header
+	// Local request metadata. Never sent on the wire.
+	sessionGeneration uint64
+	preconnect        bool // reserve a fresh, private socket pending first-frame admission
+	Account           *Account
+	WSURL             string
+	Headers           http.Header
 	// HeadersFactory resolves authentication for this dial, including a fresh
 	// OAuth owner when the stored credentials have rotated. Neither its bearer
 	// nor the resolved owner is retained in a prewarm snapshot or a dial error.
@@ -104,18 +107,24 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	sessionGeneration   uint64
 	oauthOwner          openAIOAuthOwner
 	cookieGeneration    string
 	cookieScope         string
 	cookieSlot          int
 	cookieProbe         bool
 	betaFeatures        string
+	excludeStreamFields string
+	excludeResponse     string
 	codexInstallationID string
 	sessionIDHyphen     string
 	sessionIDUnderscore string
 	threadID            string
 	clientRequestID     string
 	codexWindowID       string
+	// reportedIdentity 是握手头中由请求头覆写变量（{{user_id}} 等）生成的部分。
+	// 握手头建连后不可变，上报身份不同的请求绝不能共用连接，否则用户会被张冠李戴。
+	reportedIdentity string
 }
 
 type openAIWSConnLease struct {
@@ -128,13 +137,15 @@ type openAIWSConnLease struct {
 	ageBefore  time.Duration
 	reused     bool
 	released   atomic.Bool
+	preconnect *openAIWSAccountPool
+	committed  atomic.Bool
 }
 
 func (l *openAIWSConnLease) activeConn() (*openAIWSConn, error) {
 	if l == nil || l.conn == nil {
 		return nil, errOpenAIWSConnClosed
 	}
-	if l.released.Load() {
+	if l.released.Load() || (l.preconnect != nil && !l.committed.Load()) {
 		return nil, errOpenAIWSConnClosed
 	}
 	return l.conn, nil
@@ -303,6 +314,9 @@ func (l *openAIWSConnLease) Release() {
 		return
 	}
 	if !l.released.CompareAndSwap(false, true) {
+		return
+	}
+	if l.preconnect != nil && !l.committed.Load() && l.discardPreconnect() {
 		return
 	}
 	l.conn.release()
@@ -892,6 +906,7 @@ type openAIWSAccountPool struct {
 	pinnedConns              map[string]int
 	changedCh                chan struct{}
 	creating                 int
+	preconnects              map[*openAIWSConnLease]context.CancelFunc
 	generation               uint64
 	lastCleanupAt            time.Time
 	lastAcquire              *openAIWSAcquireRequest
@@ -964,6 +979,7 @@ type openAIWSConnPool struct {
 	workerStopCh chan struct{}
 	workerWg     sync.WaitGroup
 	closeOnce    sync.Once
+	closed       atomic.Bool
 }
 
 func (p *openAIWSConnPool) SetCookieValidator(validator func(context.Context, *Account, *openAIWSConnLease) error) {
@@ -1064,6 +1080,7 @@ func (p *openAIWSConnPool) Close() {
 		return
 	}
 	p.closeOnce.Do(func() {
+		p.closed.Store(true)
 		if p.workerStopCh != nil {
 			close(p.workerStopCh)
 		}
@@ -1075,12 +1092,16 @@ func (p *openAIWSConnPool) Close() {
 				return true
 			}
 			ap.mu.Lock()
+			pending := ap.clearPreconnectsLocked()
 			for _, conn := range ap.conns {
 				if conn != nil && !conn.isLeased() {
 					conn.close()
 				}
 			}
 			ap.mu.Unlock()
+			for _, conn := range pending {
+				conn.abort()
+			}
 			return true
 		})
 	})
@@ -1328,10 +1349,13 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	if _, err := openAIWSCookieExpiry(req.Headers); err != nil {
 		return nil, err
 	}
+	if req.preconnect {
+		return p.acquirePreconnect(ctx, req)
+	}
 
 retryAcquire:
 	accountID := req.Account.ID
-	compatibility := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	compatibility := req.handshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -1805,7 +1829,7 @@ func (p *openAIWSConnPool) recordConnPickDuration(duration time.Duration) {
 }
 
 func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generation uint64, req openAIWSAcquireRequest) {
-	if p == nil || accountID <= 0 || req.CookieWarmup {
+	if p == nil || accountID <= 0 || req.CookieWarmup || req.preconnect {
 		return
 	}
 	ap, ok := p.getAccountPool(accountID)
@@ -1817,7 +1841,7 @@ func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 		ap.mu.Unlock()
 		return
 	}
-	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key := req.handshakeCompatibility()
 	if cookieGeneration := key.cookieGeneration; cookieGeneration != "" && (key.cookieProbe || cookieGeneration != ap.cookieGenerations[key.cookieSlot]) {
 		if _, retired := ap.retiredCookieGenerations[cookieGeneration]; !retired {
 			ap.candidateAcquires[key.cookieSlot] = cloneOpenAIWSPersistentAcquireRequest(&req)
@@ -2024,7 +2048,7 @@ func (p *openAIWSConnPool) releaseConn(accountID int64, conn *openAIWSConn) {
 	}
 	ap.mu.Lock()
 	remove := ap.conns[conn.id] == conn && !conn.isLeased() &&
-		(conn.cookieExpired(time.Now()) || (conn.cookieDraining.Load() && !p.isConnPinnedLocked(ap, conn.id)))
+		(p.closed.Load() || conn.cookieExpired(time.Now()) || (conn.cookieDraining.Load() && !p.isConnPinnedLocked(ap, conn.id)))
 	if remove {
 		delete(ap.conns, conn.id)
 		delete(ap.pinnedConns, conn.id)
@@ -2248,7 +2272,14 @@ func (p *openAIWSConnPool) AccountPoolLoad(accountID int64) (inflight int, waite
 	ap.mu.Lock()
 	defer ap.mu.Unlock()
 	inflight, waiters = accountPoolLoadLocked(ap)
-	return inflight, waiters, len(ap.conns)
+	conns = len(ap.conns)
+	for lease := range ap.preconnects {
+		if lease.conn != nil {
+			inflight++
+			conns++
+		}
+	}
+	return inflight, waiters, conns
 }
 
 func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
@@ -2303,7 +2334,7 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
 		return
 	}
 	req = cloneOpenAIWSAcquireRequest(*ap.lastAcquire)
-	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key := req.handshakeCompatibility()
 	if key.cookieGeneration != "" {
 		if key.cookieProbe || key.cookieGeneration != ap.cookieGenerations[key.cookieSlot] {
 			return
@@ -2374,7 +2405,7 @@ func (p *openAIWSConnPool) targetConnCountLocked(ap *openAIWSAccountPool, maxCon
 }
 
 func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequest, total int, generations ...uint64) {
-	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key := req.handshakeCompatibility()
 	if key.cookieGeneration != "" {
 		if ap, ok := p.getAccountPool(accountID); ok && ap != nil {
 			ap.mu.Lock()
@@ -2542,6 +2573,7 @@ func (p *openAIWSConnPool) ClearAccount(accountID int64) {
 	}
 	ap.mu.Lock()
 	ap.generation++
+	pending := ap.clearPreconnectsLocked()
 	conns := make([]*openAIWSConn, 0, len(ap.conns))
 	for id, conn := range ap.conns {
 		delete(ap.conns, id)
@@ -2560,6 +2592,9 @@ func (p *openAIWSConnPool) ClearAccount(accountID int64) {
 	ap.prewarmFailAt = time.Time{}
 	ap.signalChangedLocked()
 	ap.mu.Unlock()
+	for _, conn := range pending {
+		conn.abort()
+	}
 	closeOpenAIWSConns(conns)
 }
 
@@ -2596,6 +2631,15 @@ func (p *openAIWSConnPool) evictConn(accountID int64, connID string) {
 				delete(ap.pinnedConns, connID)
 			}
 			ap.signalChangedLocked()
+		} else {
+			for lease := range ap.preconnects {
+				if lease.conn != nil && lease.conn.id == connID {
+					ap.removePreconnectLocked(lease)
+					ap.mu.Unlock()
+					lease.conn.abort()
+					return
+				}
+			}
 		}
 		ap.mu.Unlock()
 	}
@@ -2780,13 +2824,14 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 		return nil, dialErr
 	}
 	edgeLease.Finish(nil, time.Now())
+	recordOpenAIWSUpstreamMessageLimit(req.Account.ID, handshakeHeaders)
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := newOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
 	pooledConn.modelAttempt = modelAttempt
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
 	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	pooledConn.cookieExpiresAt = cookieExpiry
@@ -2980,7 +3025,15 @@ func cloneOpenAIWSPersistentAcquireRequest(req *openAIWSAcquireRequest) *openAIW
 func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
-		normalizeOpenAIWSHandshakeCompatibility(a.Account, a.Headers) == normalizeOpenAIWSHandshakeCompatibility(b.Account, b.Headers)
+		a.handshakeCompatibility() == b.handshakeCompatibility()
+}
+
+// An in-flight dial or prewarm from before recovery cannot provide a socket,
+// cached response ID or delta checkpoint to the new generation.
+func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
+	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key.sessionGeneration = req.sessionGeneration
+	return key
 }
 
 func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
@@ -3010,12 +3063,15 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
 	key := openAIWSHandshakeCompatibilityKey{
-		oauthOwner:       openAIOAuthOwnerForAccount(account),
-		cookieGeneration: normalizeOpenAIWSStableIdentityHeader(headers, openAICookieWSGenerationHeader),
-		cookieScope:      normalizeOpenAIWSStableIdentityHeader(headers, openAICookieWSScopeHeader),
-		cookieSlot:       openAIWSCookieSlot(headers),
-		cookieProbe:      headers.Get(openAICookieWSProbeHeader) == "1",
-		betaFeatures:     normalizeOpenAIWSBetaFeatures(headers),
+		oauthOwner:          openAIOAuthOwnerForAccount(account),
+		reportedIdentity:    account.headerOverrideReportedIdentity(headers),
+		cookieGeneration:    normalizeOpenAIWSStableIdentityHeader(headers, openAICookieWSGenerationHeader),
+		cookieScope:         normalizeOpenAIWSStableIdentityHeader(headers, openAICookieWSScopeHeader),
+		cookieSlot:          openAIWSCookieSlot(headers),
+		cookieProbe:         headers.Get(openAICookieWSProbeHeader) == "1",
+		betaFeatures:        normalizeOpenAIWSBetaFeatures(headers),
+		excludeStreamFields: codexExclusionKey(headers.Values(codexExcludeStreamFields)),
+		excludeResponse:     codexExclusionKey(headers.Values(codexExcludeResponse)),
 	}
 	mode := activeCodexFingerprintMode(account)
 	if mode == codexFingerprintOff && key.cookieGeneration == "" {

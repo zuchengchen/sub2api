@@ -168,6 +168,10 @@ func TestGPT62APIKeyChatToolsUseResponses(t *testing.T) {
 
 func TestGPT62FinalReasoningHonorsConfiguredMapping(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
+		wantModel := model
+		if model == "gpt-6.2-astra" {
+			wantModel = "gpt-6.3-astra"
+		}
 		for _, mapped := range []bool{false, true} {
 			body := []byte(fmt.Sprintf(`{"model":%q,"stream":false,"max_tokens":32,"messages":[{"role":"user","content":"fixture"}],"thinking":{"type":"disabled"}}`, model))
 			ctx := WithRequestedReasoningEffort(context.Background(), "none")
@@ -176,19 +180,65 @@ func TestGPT62FinalReasoningHonorsConfiguredMapping(t *testing.T) {
 			}
 			c, recorder := oauthReliabilityContractContext("/v1/messages", body)
 			c.Request = c.Request.WithContext(ctx)
-			upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_mapping", model)}
+			upstream := &httpUpstreamRecorder{resp: openAICompatSSECompletedResponse("resp_gpt62_mapping", wantModel)}
 			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
 			_, err := svc.ForwardAsAnthropic(ctx, c, newOpenAIOAuthNamespaceTestAccount(), body, "", "")
 			if mapped {
 				require.NoError(t, err)
+				require.Len(t, upstream.bodies, 1)
+				require.Equal(t, wantModel, gjson.GetBytes(upstream.lastBody, "model").String())
 				require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "reasoning.effort").String())
 			} else {
 				require.ErrorContains(t, err, "does not support reasoning effort")
 				require.Equal(t, http.StatusBadRequest, recorder.Code)
+				require.Equal(t, "reasoning.effort", gjson.GetBytes(recorder.Body.Bytes(), "error.param").String())
 				require.Empty(t, upstream.bodies)
 				var response map[string]json.RawMessage
 				require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
 			}
+		}
+	}
+}
+
+func TestGPT62MessagesEffortPolicyRejectsInvalidMappingsBeforeSending(t *testing.T) {
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"} {
+		for _, tc := range []struct {
+			name, target, raw string
+			status            int
+		}{
+			{"raw_none", "low", "none", http.StatusBadRequest},
+			{"raw_minimal", "low", "minimal", http.StatusBadRequest},
+			{"invalid_target", "minimal", "", http.StatusBadRequest},
+			{"policy_denied", ReasoningEffortMappingDeny, "", http.StatusForbidden},
+		} {
+			t.Run(model+"/"+tc.name, func(t *testing.T) {
+				body := []byte(fmt.Sprintf(`{"model":%q,"max_tokens":32,"messages":[{"role":"user","content":"fixture"}],"thinking":{"type":"disabled"}}`, model))
+				if tc.raw != "" {
+					var err error
+					body, err = sjson.SetBytes(body, "output_config.effort", tc.raw)
+					require.NoError(t, err)
+				}
+				before := bytes.Clone(body)
+				ctx := WithOpenAIReasoningEffortPolicyForMessages(context.Background(), body, "", []ReasoningEffortMapping{
+					{From: "none", To: tc.target, MatchType: "exact", Model: model},
+				}, "")
+				c, rec := oauthReliabilityContractContext("/v1/messages", body)
+				c.Request = c.Request.WithContext(ctx)
+				upstream := &httpUpstreamRecorder{}
+				svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: upstream, tiboRouteDisabled: true}
+				result, err := svc.ForwardAsAnthropic(ctx, c, newOpenAIOAuthNamespaceTestAccount(), body, "", "")
+				require.Error(t, err)
+				require.Nil(t, result)
+				require.Equal(t, tc.status, rec.Code)
+				require.Equal(t, before, body)
+				require.Empty(t, upstream.bodies)
+				if tc.status == http.StatusForbidden {
+					require.True(t, IsReasoningEffortPolicyDenied(err))
+				} else {
+					require.Equal(t, "reasoning.effort", gjson.GetBytes(rec.Body.Bytes(), "error.param").String())
+					require.ErrorContains(t, err, "does not support reasoning effort")
+				}
+			})
 		}
 	}
 }

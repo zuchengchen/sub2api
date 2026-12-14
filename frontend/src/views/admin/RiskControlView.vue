@@ -705,6 +705,11 @@
                   <span class="truncate">{{ group.name }}</span>
                 </label>
               </div>
+              <RiskControlExcludedAccountsSelector
+                v-model="configForm.excluded_accounts"
+                :all-groups="configForm.all_groups"
+                :group-ids="configForm.group_ids"
+              />
               <label>
                 <span class="input-label">{{ t('admin.riskControl.modelFilter') }}</span>
                 <select v-model="configForm.model_filter_type" class="input" data-test="model-filter-type">
@@ -863,6 +868,34 @@
             </div>
           </div>
         </details>
+
+        <div
+          v-if="excludedAccountsCount > 0"
+          data-test="excluded-accounts-overview"
+          class="flex flex-col gap-2 rounded-lg border border-gray-100 bg-gray-50 px-3 py-2 dark:border-dark-700 dark:bg-dark-900/30 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div class="flex min-w-0 items-center gap-2 text-sm text-gray-700 dark:text-gray-200">
+            <Icon name="shield" size="sm" class="flex-shrink-0 text-gray-400" />
+            <span class="font-medium">{{ t('admin.riskControl.excludedAccounts.title') }}</span>
+            <span class="truncate text-gray-500 dark:text-gray-400">{{ excludedAccountsSummary }}</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <span
+              v-for="acc in excludedAccountPreviewItems"
+              :key="acc.id"
+              class="inline-flex max-w-[200px] items-center gap-1 truncate rounded-md bg-white px-2 py-1 text-xs text-gray-600 shadow-sm dark:bg-dark-800 dark:text-gray-300"
+            >
+              <span class="font-mono text-gray-400">#{{ acc.id }}</span>
+              <span class="truncate">{{ acc.name }}</span>
+            </span>
+            <span
+              v-if="hiddenExcludedAccountCount > 0"
+              class="inline-flex rounded-md bg-white px-2 py-1 text-xs text-gray-500 shadow-sm dark:bg-dark-800 dark:text-gray-400"
+            >
+              +{{ hiddenExcludedAccountCount }}
+            </span>
+          </div>
+        </div>
 
         <section
           class="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800"
@@ -1264,10 +1297,12 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Pagination from '@/components/common/Pagination.vue'
+import RiskControlExcludedAccountsSelector from '@/components/admin/RiskControlExcludedAccountsSelector.vue'
 import { OPENAI_COMPATIBLE_PROVIDER_PRESETS } from '@/components/account/openAICompatibleProviderPresets'
 import { adminAPI } from '@/api/admin'
 import type {
   ContentModerationConfig,
+  ContentModerationExcludedAccount,
   ContentModerationEvidenceMatch,
   ContentModerationEvidenceWindow,
   ContentModerationFirstLayerStage,
@@ -1388,6 +1423,7 @@ const configForm = reactive({
   deepseek_channels: [] as EditableDeepSeekChannel[],
   all_groups: true,
   group_ids: [] as number[],
+  excluded_accounts: [] as ContentModerationExcludedAccount[],
   record_non_hits: false,
   block_status: 403,
   block_message: defaultBlockMessage(),
@@ -1518,6 +1554,20 @@ const enforceGateText = computed(() => {
   if (secondLayerEnforceReady.value) return t('admin.riskControl.enforceGateReady')
   return status.value?.second_layer_enforce_reason || t('admin.riskControl.enforceGateBlocked')
 })
+
+const excludedAccountsCount = computed(() => configForm.excluded_accounts.length)
+
+const excludedAccountsSummary = computed(() =>
+  excludedAccountsCount.value > 0
+    ? t('admin.riskControl.excludedAccounts.summaryCount', { count: excludedAccountsCount.value })
+    : t('admin.riskControl.excludedAccounts.summaryNone')
+)
+
+const excludedAccountPreviewItems = computed(() => configForm.excluded_accounts.slice(0, 6))
+
+const hiddenExcludedAccountCount = computed(() =>
+  Math.max(0, configForm.excluded_accounts.length - excludedAccountPreviewItems.value.length)
+)
 
 const layer1Keywords = computed(() => parseLineList(configForm.layer1_keywords_text))
 const layer2Keywords = computed(() => parseLineList(configForm.layer2_keywords_text))
@@ -1697,6 +1747,10 @@ function applyConfig(config: ContentModerationConfig) {
   }
   configForm.all_groups = config.all_groups ?? true
   configForm.group_ids = [...(config.group_ids ?? [])]
+  const resolvedAccounts = new Map(config.excluded_accounts?.map(item => [item.id, item]))
+  configForm.excluded_accounts = config.excluded_account_ids?.map(id =>
+    resolvedAccounts.get(id) ?? { id, name: '#' + id, platform: '', type: '' }
+  ) ?? [...resolvedAccounts.values()]
   configForm.record_non_hits = config.record_non_hits ?? false
   configForm.block_status = config.block_status ?? 403
   configForm.block_message = config.block_message || defaultBlockMessage()
@@ -1843,6 +1897,7 @@ async function saveConfig() {
       layer2_keywords: layer2Keywords.value,
       all_groups: configForm.all_groups,
       group_ids: configForm.all_groups ? [] : [...configForm.group_ids],
+      excluded_account_ids: configForm.excluded_accounts.map(item => item.id),
       record_non_hits: configForm.record_non_hits,
       block_status: clampInteger(configForm.block_status, 400, 599, 403),
       block_message: configForm.block_message.trim() || defaultBlockMessage(),
@@ -2428,6 +2483,7 @@ function auditDecisionState(row: ContentModerationLog): AuditDecisionState {
 }
 
 function resultLabel(row: ContentModerationLog): string {
+  if (row.action === 'image_safety') return t('admin.riskControl.action.imageSafety')
   switch (auditDecisionState(row)) {
     case 'evidence_capacity':
       return t('admin.riskControl.result.evidenceCapacityUndetermined')
@@ -2455,6 +2511,7 @@ function resultLabel(row: ContentModerationLog): string {
 }
 
 function resultClass(row: ContentModerationLog): string {
+  if (row.action === 'image_safety') return statusClasses.warning
   if (auditDecisionState(row) !== 'default') return statusClasses.warning
   if (row.action === 'degraded_allow') return statusClasses.warning
   if (row.action?.includes('shadow')) return statusClasses.warning

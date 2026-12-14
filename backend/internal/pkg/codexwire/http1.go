@@ -32,6 +32,8 @@ import (
 // headers. hyper writes host and content-length after all of them.
 var codexHTTPHeaderOrder = []string{
 	"version",
+	"x-codex-exclude-stream-fields",
+	"x-codex-exclude",
 	"x-codex-beta-features",
 	"x-codex-turn-state",
 	"x-codex-window-id",
@@ -100,7 +102,7 @@ func orderByTemplate(h http.Header, template []string) []HeaderKV {
 			}
 			matched[key] = true
 			for _, value := range values {
-				if strings.TrimSpace(value) == "" {
+				if strings.TrimSpace(value) == "" && !explicitCodexExclusion(name, value) {
 					continue
 				}
 				out = append(out, HeaderKV{Name: name, Value: value})

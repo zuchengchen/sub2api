@@ -239,6 +239,16 @@ func (s *OpenAIGatewayService) maybeCompressCodexUpstreamRequest(request *http.R
 		setOpenAIRequestCompressionPolicy(request, "existing_encoding")
 		return nil
 	}
+	// The account opt-in applies only to the official Responses endpoint.
+	if account.IsCodexRequestCompressionEnabled() && isCodexResponsesUpstreamRequest(request) {
+		if err := applyCodexRequestCompression(request, account); err != nil {
+			return err
+		}
+		if request.Header.Get("Content-Encoding") == codexRequestContentEncoding {
+			setOpenAIRequestCompressionPolicy(request, "zstd")
+			return nil
+		}
+	}
 	if s.cfg == nil || !s.cfg.Gateway.OpenAIRequestCompressionEnabled {
 		setOpenAIRequestCompressionPolicy(request, "disabled")
 		return nil
@@ -327,7 +337,15 @@ func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, prox
 	// Each OAuth API attempt builds a fresh official HTTP client. Scope the
 	// marker to this clone, including explicitly clearing it on other accounts.
 	if business := codexBusinessHTTPAccount(credentialAccount); business || CodexBusinessHTTPFromContext(request.Context()) {
+		original := request
 		request = request.Clone(WithCodexBusinessHTTP(request.Context(), business))
+		// A transport can consume a one-shot body and revoke replay. The
+		// caller checks the original for both auth recovery and reset retry.
+		defer func() {
+			if request.GetBody == nil {
+				original.GetBody = nil
+			}
+		}()
 	}
 	// Resolve the HTTP lane from the credential owner's profile. Routing and
 	// concurrency still belong to the selected account, including shadows.

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -24,6 +25,25 @@ var _ service.OpenAIModelCooldownRepository = (*accountRepository)(nil)
 func (r *accountRepository) GetOpenAICachedInferenceAccount(ctx context.Context, id int64) (*service.Account, error) {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.GetOpenAICachedInferenceAccount(ctx, id)
+	}
+	if reader := r.committedOpenAIReads(ctx); reader != nil {
+		const query = `SELECT id,platform,type,status,schedulable,credentials,proxy_id
+ FROM accounts WHERE id=$1 AND deleted_at IS NULL`
+		var row dbent.Account
+		var credentials []byte
+		err := reader.scan(ctx, &reader.inference, query, id, &row.ID, &row.Platform, &row.Type, &row.Status, &row.Schedulable, &credentials, &row.ProxyID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, service.ErrAccountNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(credentials) > 0 {
+			if err := json.Unmarshal(credentials, &row.Credentials); err != nil {
+				return nil, err
+			}
+		}
+		return accountEntityToService(&row), nil
 	}
 	row, err := r.client.Account.Query().Where(dbaccount.IDEQ(id), dbaccount.DeletedAtIsNil()).Select(
 		dbaccount.FieldPlatform, dbaccount.FieldType, dbaccount.FieldStatus, dbaccount.FieldSchedulable,

@@ -106,6 +106,6 @@ func newOpenAIAccessProbeRequest(ctx context.Context, account *Account) (*http.R
 	req.Header.Set("Authorization", "Bearer "+account.GetOpenAIAccessToken())
 	req.Header.Set("OpenAI-Beta", "responses=experimental")
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(ctx), req.Header)
 	return req, nil
 }

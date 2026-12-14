@@ -153,6 +153,16 @@ func compareMain(args []string) int {
 				for _, row := range group {
 					rows = append(rows, row)
 				}
+				if name == wsRefreshRecording {
+					// The map loses request order. Bootstrap traffic is projected out,
+					// so the remaining request sequence can legitimately contain gaps.
+					sort.Slice(rows, func(i, j int) bool { return rows[i].Seq < rows[j].Seq })
+					if err := validateWSUnauthorizedRefresh(rows); err != nil {
+						fmt.Fprintf(os.Stderr, "compare: invalid %s WS refresh evidence: %v\n", []string{"reference", "candidate"}[side], err)
+						invalid++
+						continue
+					}
+				}
 				if err := validateNativeContinuation(rows); err != nil {
 					var difference *nativeContinuationDifference
 					if side == 1 && errors.As(err, &difference) {
@@ -374,8 +384,10 @@ func validateTLSRecording(value any) error {
 	return nil
 }
 
+const wsRefreshRecording = "ws_unauthorized_refresh.jsonl"
+
 func compareRecords(file string, base, cand map[recordKey]record, verbose bool) int {
-	a, b := normalizedRecordGroups(base), normalizedRecordGroups(cand)
+	a, b := normalizedRecordGroups(file, base), normalizedRecordGroups(file, cand)
 	diffs := 0
 	for key, values := range a {
 		if string(mustJSON(values)) != string(mustJSON(b[key])) {

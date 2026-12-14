@@ -14,6 +14,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func responsesAffinityTestContext(keyID, userID int64, platform string) *gin.Context {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Set("api_key", &APIKey{ID: keyID, UserID: userID, Group: &Group{Platform: platform}})
+	return c
+}
+
 const statelessCacheTestBody = `{"model":"gpt-6.1-sol","prompt_cache_key":"explicit-prefix","input":[{"role":"user","content":"text"}]}`
 
 func statelessCacheContext() *gin.Context {

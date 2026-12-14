@@ -35,7 +35,7 @@ func ChatCompletionsToResponsesWithToolContract(req *ChatCompletionsRequest, min
 }
 
 func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int, rejectUnsupportedTools bool) (*ResponsesRequest, error) {
-	if err := openai.ValidateGPT61SolReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
+	if err := openai.ValidateGPT61ReasoningEffort(req.Model, req.ReasoningEffort); err != nil {
 		return nil, err
 	}
 	input, err := convertChatMessagesToResponsesInput(req.Messages)
@@ -110,6 +110,9 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, minOutputTokens int
 		if err != nil {
 			return nil, err
 		}
+	}
+	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
+		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
 	}
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
@@ -627,6 +630,21 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction, rej
 	}
 
 	return out, nil
+}
+
+func hasChatWebSearchOptions(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return len(trimmed) > 0 && trimmed != "null" && strings.HasPrefix(trimmed, "{")
+}
+
+func hasResponsesWebSearchTool(tools []ResponsesTool) bool {
+	for _, t := range tools {
+		toolType := strings.ToLower(strings.TrimSpace(t.Type))
+		if strings.HasPrefix(toolType, "web_search") || toolType == "google_search" {
+			return true
+		}
+	}
+	return false
 }
 
 func defaultStrictFalse(src *bool) *bool {

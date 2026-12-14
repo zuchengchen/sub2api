@@ -380,7 +380,7 @@ func runTiboAutoGroupMovedAccountMatrix(t *testing.T, previousResponse bool) {
 				require.NotNil(t, selection.Account)
 				require.Equal(t, wantID, selection.Account.ID)
 				require.True(t, selection.Acquired)
-				require.True(t, openAIStickyAccountMatchesGroup(selection.Account, &groupID))
+				require.True(t, selection.Account.matchesSchedulingGroup(&groupID))
 				return decision
 			}
 			beforeMove := selectAccount(oldGroup, responseID, sessionHash, moving.ID)

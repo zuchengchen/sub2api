@@ -348,7 +348,7 @@ func TestOAuthReliabilityContractRepairBudgetSurvivesAccountAndBridgeSwitch(t *t
 					oauthReliabilityContractSSE(oauthReliabilityContractCompleted),
 				}}
 				svc.httpUpstream = bridgeUpstream
-				_, err = svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, account, "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, func([]byte) error { return nil })
+				_, err = svc.proxyOpenAIWSHTTPBridgeTurn(c.Request.Context(), c, account, "synthetic-token", body, len(body), "gpt-5.6-sol", "", "", "", "", 1, nil, func([]byte) error { return nil })
 				require.Error(t, err)
 				require.Equal(t, 1, bridgeUpstream.callCount, "a transport switch must share the already spent request budget")
 			}

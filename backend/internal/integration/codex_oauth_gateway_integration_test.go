@@ -86,6 +86,12 @@ func TestCodexOAuthQuotaFailoverIntegration(t *testing.T) {
 			upstream := newCodexIntegrationUpstream(t)
 			f := newCodexIntegrationGateway(t, store, upstream, "ctx_pool", prewarm)
 			for n, marker := range []string{"quota-first", "quota-followup"} {
+				upstream.mu.Lock()
+				upstream.quotaWarmLabel = ""
+				if prewarm && n == 0 {
+					upstream.quotaWarmLabel = marker
+				}
+				upstream.mu.Unlock()
 				req, err := http.NewRequest(http.MethodPost, f.server.URL+"/v1/responses", bytes.NewReader(codexIntegrationPayload(marker, false)))
 				require.NoError(t, err)
 				req.Header = codexIntegrationHeaders(f.failoverKey.Key)
@@ -103,11 +109,19 @@ func TestCodexOAuthQuotaFailoverIntegration(t *testing.T) {
 				winner := f.rows(t, f.failoverKey.ID)[n]
 				require.Equal(t, 100, winner.input)
 				require.Equal(t, 20, winner.output)
-				failed, billable := 0, 0
+				failed, warmed, billable := 0, 0, 0
 				for _, a := range attempts {
 					require.True(t, a.websocket)
 					generate := gjson.GetBytes(a.body, "generate")
-					warm := generate.Exists() && !generate.Bool()
+					warm := generate.Type == gjson.False
+					if warm {
+						require.True(t, prewarm && n == 0)
+						require.JSONEq(t, `[]`, gjson.GetBytes(a.body, "input").Raw)
+						require.False(t, gjson.GetBytes(a.body, "previous_response_id").Exists())
+					} else {
+						require.False(t, generate.Exists())
+						require.Equal(t, marker, gjson.GetBytes(a.body, `input.#(role=="user").content.0.text`).String())
+					}
 					if a.accountID != winner.accountID {
 						failed++
 						require.Equal(t, prewarm, warm)
@@ -115,9 +129,17 @@ func TestCodexOAuthQuotaFailoverIntegration(t *testing.T) {
 						require.NoError(t, err)
 						require.NotNil(t, cooled.RateLimitResetAt)
 						require.Greater(t, time.Until(*cooled.RateLimitResetAt), time.Hour)
-					} else if !warm {
+					} else if warm {
+						require.Zero(t, billable)
+						warmed++
+					} else {
 						billable++
 					}
+				}
+				if prewarm {
+					require.Equal(t, 1-n, warmed, "each new healthy session warms once before sampling")
+				} else {
+					require.Zero(t, warmed)
 				}
 				require.Equal(t, 1-n, failed, "only the first request may reach the exhausted account")
 				require.Equal(t, 1, billable, "exactly one user turn executed on the healthy account")
@@ -439,7 +461,7 @@ func newCodexIntegrationGateway(t *testing.T, store *codexIntegrationStore, upst
 	require.NoError(t, err)
 	proxy := &service.Proxy{Name: "integration-loopback-" + mode, Protocol: "http", Host: proxyURL.Hostname(), Port: proxyPort, Status: service.StatusActive}
 	require.NoError(t, proxyRepo.Create(ctx, proxy))
-	accountService := service.NewAccountService(accounts, groups)
+	accountService := service.NewAccountService(accounts, groups, service.NewBillingService(cfg, nil))
 	for i := range 3 {
 		label := fmt.Sprintf("%s-account-%d", mode, i)
 		groupIDs := []int64{failoverGroup.ID}

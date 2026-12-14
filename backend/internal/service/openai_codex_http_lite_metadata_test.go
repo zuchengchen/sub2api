@@ -135,7 +135,7 @@ func TestCodexWSHTTPBridgeProjectsLiteDeclarationForActualHTTPRequest(t *testing
 	// Native clients declare Lite per frame. No upgrade/HTTP Lite header is needed.
 	payload := codexHTTPLiteBody(true)
 	var frames [][]byte
-	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "synthetic", payload, len(payload), "gpt-6-astra", "", "", "", "", 1, func(frame []byte) error { frames = append(frames, append([]byte(nil), frame...)); return nil })
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "synthetic", payload, len(payload), "gpt-6-astra", "", "", "", "", 1, nil, func(frame []byte) error { frames = append(frames, append([]byte(nil), frame...)); return nil })
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NotEmpty(t, frames)

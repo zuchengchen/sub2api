@@ -17,7 +17,10 @@ func (s *adminServiceImpl) SetOpenAIAutoResetCreditEnabled(ctx context.Context, 
 	if enabled {
 		// Enabling uses the same validation as the edit form. Disabling must
 		// remain possible even if an old stored threshold is malformed.
-		for _, key := range []string{OpenAIAutoResetCredit5hThresholdExtraKey, OpenAIAutoResetCredit7dThresholdExtraKey} {
+		for _, key := range []string{
+			OpenAIAutoResetCredit5hThresholdExtraKey, OpenAIAutoResetCredit7dThresholdExtraKey,
+			OpenAIAutoResetCredit5hDisabledExtraKey, OpenAIAutoResetCredit7dDisabledExtraKey,
+		} {
 			if value, ok := account.Extra[key]; ok {
 				config[key] = value
 			}

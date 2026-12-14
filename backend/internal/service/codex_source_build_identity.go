@@ -71,7 +71,21 @@ func codexSourceBuildIdentity(userAgent, originator string) (codexOutboundIdenti
 }
 
 func codexSourceBuildIdentityFromHeaders(headers http.Header, account *Account) (codexOutboundIdentity, bool) {
-	if !isCodexOAuthAccount(account) || len(headers.Values("User-Agent")) != 1 || len(headers.Values("Originator")) != 1 {
+	if !isCodexOAuthAccount(account) {
+		return codexOutboundIdentity{}, false
+	}
+	return codexSourceBuildHeaderIdentity(headers)
+}
+
+// IsCodexSourceBuildHTTPIdentity checks the final outbound identity for
+// transport defaults. Account authorization remains with the caller.
+func IsCodexSourceBuildHTTPIdentity(headers http.Header) bool {
+	_, ok := codexSourceBuildHeaderIdentity(headers)
+	return ok
+}
+
+func codexSourceBuildHeaderIdentity(headers http.Header) (codexOutboundIdentity, bool) {
+	if len(headers.Values("User-Agent")) != 1 || len(headers.Values("Originator")) != 1 {
 		return codexOutboundIdentity{}, false
 	}
 	versions := headers.Values("Version")

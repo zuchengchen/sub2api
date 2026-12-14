@@ -353,7 +353,7 @@ func TestOpenAIImageOutputWebSocketHTTPBridge(t *testing.T) {
 	c, _ := newOpenAIImagesTestContext(t, nil)
 	payload := []byte(`{"type":"response.create","model":"gpt-5.4","input":"draw","tools":[{"type":"image_generation","model":"gpt-image-2.6-flare","size":"32x32"}]}`)
 	var output gjson.Result
-	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, directImagesTestAccount(), "test-token", payload, len(payload), "gpt-5.4", "gpt-image-2.6-flare", "1K", "32x32", "", 1, func(data []byte) error {
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, directImagesTestAccount(), "test-token", payload, len(payload), "gpt-5.4", "gpt-image-2.6-flare", "1K", "32x32", "", 1, nil, func(data []byte) error {
 		if gjson.GetBytes(data, "type").String() == "response.completed" {
 			output = gjson.GetBytes(data, "response.output.0")
 		}

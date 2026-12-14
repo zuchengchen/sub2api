@@ -1,8 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -71,6 +73,11 @@ func shouldStripOpenAIResponsesNonPairCallID(itemType string) bool {
 	}
 }
 
+var (
+	openAIResponsesIDFieldBytes     = []byte(`"id"`)
+	openAIResponsesCallIDFieldBytes = []byte(`"call_id"`)
+)
+
 func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 	return sanitizeOpenAIResponsesInputItemIDsForAccount(body, nil)
 }
@@ -78,9 +85,23 @@ func sanitizeOpenAIResponsesInputItemIDs(body []byte) ([]byte, bool, error) {
 // The Codex backend uses the client's prefix_suffix identity contract. Native
 // API-key relays also preserve each output ID in a Codex exec notification chain.
 func sanitizeOpenAIResponsesInputItemIDsForAccount(body []byte, account *Account) ([]byte, bool, error) {
-	codexNative := isCodexOAuthAccount(account)
 	input := parseRawJSONView(body).Get("input")
 	if !input.IsArray() {
+		return body, false, nil
+	}
+	return sanitizeOpenAIResponsesInputItemIDsWithAccountInput(body, input, account)
+}
+
+func sanitizeOpenAIResponsesInputItemIDsWithInput(body []byte, input gjson.Result) ([]byte, bool, error) {
+	return sanitizeOpenAIResponsesInputItemIDsWithAccountInput(body, input, nil)
+}
+func sanitizeOpenAIResponsesInputItemIDsWithAccountInput(body []byte, input gjson.Result, account *Account) ([]byte, bool, error) {
+	codexNative := isCodexOAuthAccount(account)
+	if !input.IsArray() {
+		return body, false, nil
+	}
+	inputBytes := unsafe.Slice(unsafe.StringData(input.Raw), len(input.Raw))
+	if !bytes.Contains(inputBytes, openAIResponsesIDFieldBytes) && !bytes.Contains(inputBytes, openAIResponsesCallIDFieldBytes) && !JSONMayEscapePlainASCII(inputBytes) {
 		return body, false, nil
 	}
 
@@ -97,8 +118,27 @@ func sanitizeOpenAIResponsesInputItemIDsForAccount(body []byte, account *Account
 	input.ForEach(func(_, item gjson.Result) bool {
 		parsed := inputItem{raw: item.Raw}
 		if item.IsObject() {
-			itemType := item.Get("type")
-			id := item.Get("id")
+			var itemType, id gjson.Result
+			var seenType, seenID, seenCallID bool
+			item.ForEach(func(k, v gjson.Result) bool {
+				switch k.Str {
+				case "type":
+					if !seenType {
+						itemType = v
+						seenType = true
+					}
+				case "id":
+					if !seenID {
+						id = v
+						seenID = true
+					}
+				case "call_id":
+					if !seenCallID {
+						seenCallID = true
+					}
+				}
+				return !seenType || !seenID || !seenCallID
+			})
 			trimmedItemType := strings.TrimSpace(itemType.String())
 			parsed.stripCallID = item.Get("call_id").Exists() && shouldStripOpenAIResponsesNonPairCallID(trimmedItemType)
 			if id.Type == gjson.String {

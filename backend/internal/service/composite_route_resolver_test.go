@@ -481,3 +481,27 @@ func TestCompositeRouteResolverExplicitRoutesCoverBucketTwoProviders(t *testing.
 		})
 	}
 }
+
+func TestCompositeRouteResolverRetiredRoutesDoNotShadowActiveModels(t *testing.T) {
+	ctx := context.Background()
+	for _, platform := range []string{PlatformGemini, PlatformAntigravity, PlatformTypeSafe} {
+		t.Run(platform, func(t *testing.T) {
+			routes := []CompositeModelRoute{
+				{Enabled: true, GroupID: 7, PublicModel: "old", TargetPlatform: platform, MatchType: CompositeRouteMatchExact},
+				{Enabled: true, GroupID: 7, PublicModel: "active-", TargetPlatform: platform, MatchType: CompositeRouteMatchPrefix},
+			}
+			require.False(t, codexCompositeRouteMatchesModel(routes, "old"))
+			require.False(t, codexCompositeRouteMatchesModel(routes, "active-alias"))
+			routes = append(routes, CompositeModelRoute{
+				Enabled: true, GroupID: 7, PublicModel: "active-alias", TargetPlatform: PlatformOpenAI, MatchType: CompositeRouteMatchExact,
+			})
+			require.True(t, codexCompositeRouteMatchesModel(routes, "active-alias"))
+			resolver := NewCompositeRouteResolver(compositeRouteRepoStub{routes: routes})
+			for _, endpoint := range []string{"", CompositeRouteEndpointResponses} {
+				got, err := resolver.ListExactPublicModels(ctx, 7, endpoint, false)
+				require.NoError(t, err)
+				require.Equal(t, []string{"active-alias"}, got)
+			}
+		})
+	}
+}
