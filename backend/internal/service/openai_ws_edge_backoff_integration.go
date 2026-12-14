@@ -20,6 +20,7 @@ import (
 // This view exists only during the actual fresh dial, after HeadersFactory.
 // It must never be stored in the registry or in a delayed prewarm snapshot.
 type openAIWSFreshDialInfo struct {
+	native  bool
 	Request openAIWSAcquireRequest
 	Headers http.Header
 	Config  *config.Config
@@ -40,11 +41,10 @@ func (s *OpenAIGatewayService) getOpenAIWSEdgeBackoff() *openAIWSEdgeBackoff {
 	return s.openaiWSEdgeBackoff
 }
 
-// openAIWSEdgeDialHook is opt-in only for a request that the existing forwarder
-// has already determined can fall back to HTTP without replaying progress. The
-// caller must not attach it to native sessions, cookie warmups or requests that
-// require their current connection. Capture only authenticated numeric scope
-// and the resolved model, never gin.Context, a body, or client-supplied IDs.
+// HTTP-originated requests must already permit a safe fallback. Native callers
+// must check bridge eligibility after the dial and return a retry hint otherwise.
+// Capture only authenticated numeric scope and the resolved model, never
+// gin.Context, a body, or client-supplied IDs.
 func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel string, eligibleHTTPFallback bool) openAIWSFreshDialHook {
 	if s == nil || !eligibleHTTPFallback || apiKey == nil || apiKey.ID <= 0 || apiKey.UserID <= 0 || strings.TrimSpace(finalModel) == "" {
 		return nil
@@ -73,13 +73,35 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		if !ok {
 			return nil, nil
 		}
-		lease, bypass := s.getOpenAIWSEdgeBackoff().Acquire(ctx, key, time.Now())
+		registry := s.getOpenAIWSEdgeBackoff()
+		lease, bypass, wait := registry.acquire(ctx, key, time.Now(), info.native)
+		if wait != nil {
+			// Bound the wait once per acquire. A timeout or a still-pending
+			// confirmation never authorizes fallback on a single strike.
+			timer := time.NewTimer(250 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-timer.C:
+			case <-wait:
+				lease, bypass, wait = registry.acquire(ctx, key, time.Now(), info.native)
+			}
+			if wait != nil {
+				recordOpenAIWSRecoveryEvent("backoff")
+				return nil, openAIWSNativeEdgeBackoffError()
+			}
+		}
 		if err := ctx.Err(); err != nil {
 			lease.Finish(err, time.Now())
 			return nil, err
 		}
 		if bypass {
+			recordOpenAIWSRecoveryEvent("backoff")
 			return nil, errOpenAIWSEdgeBackoff
+		}
+		if lease != nil && lease.probe {
+			recordOpenAIWSRecoveryEvent("probe")
 		}
 		return lease, nil
 	}
@@ -171,7 +193,9 @@ func openAIWSEdgeTransportFingerprint(ctx context.Context, info openAIWSFreshDia
 	}
 	return hashOpenAIWSEdgeDialParts(lane, profileID, strconv.FormatBool(openAIWSCompressionDisabled(ctx)),
 		info.Headers.Get("User-Agent"), info.Headers.Get("OpenAI-Beta"), normalizeOpenAIWSBetaFeatures(info.Headers),
-		info.Headers.Get("Originator"), info.Headers.Get("Origin"), info.Headers.Get("Accept-Language")), true
+		info.Headers.Get("Originator"), info.Headers.Get("Origin"), info.Headers.Get("Accept-Language"),
+		codexExclusionKey(info.Headers.Values(codexExcludeStreamFields)), codexExclusionKey(info.Headers.Values(codexExcludeResponse)),
+		req.Account.headerOverrideReportedIdentity(info.Headers), strconv.FormatUint(req.sessionGeneration, 10)), true
 }
 
 func hashOpenAIWSEdgeDialParts(parts ...string) string {

@@ -148,9 +148,13 @@ func isOpenAIModelUnavailableTerminalEvent(payload []byte) bool {
 
 // The client copy gets a fixed error object. Upstream payloads, usage, output,
 // account side effects and retry classification continue to use the original.
-func normalizeOpenAIModelUnavailableClientEvent(payload []byte) ([]byte, bool) {
-	if !isOpenAIModelUnavailableTerminalEvent(payload) {
+func normalizeOpenAIParameterErrorClientEvent(payload []byte) ([]byte, bool) {
+	event := gjson.GetBytes(payload, "type").Str
+	if event != "error" && event != "response.failed" {
 		return payload, false
+	}
+	if !isOpenAIModelUnavailableError(http.StatusBadRequest, payload) {
+		return sanitizeOpenAIRejectedInputArray(http.StatusBadRequest, payload)
 	}
 	path := "error"
 	if gjson.GetBytes(payload, "response.error").IsObject() {

@@ -638,3 +638,31 @@ func TestNativeReasoningReplayWSInterruptHTTPDrainAndReuse(t *testing.T) {
 		})
 	}
 }
+
+func TestBillingNativeWSRejectInvalidInterruptKeepsMeteredProgress(t *testing.T) {
+	h := newNativeInterruptHarness(t)
+	h.begin(t)
+	h.upstream.events <- []byte(`{"type":"response.in_progress","response":{"id":"resp_interrupt","model":"gpt-5.5","usage":{"input_tokens":41,"output_tokens":0}}}`)
+	require.Equal(t, "response.in_progress", gjson.GetBytes(h.read(t), "type").String())
+	h.write(t, `{"type":"response.interrupt","response_id":"resp_expired","mode":"discard_partial_items"}`)
+	out := h.outcome(t)
+	var rejected *OpenAIWSClientCloseError
+	require.ErrorAs(t, out.err, &rejected)
+	require.Equal(t, coderws.StatusPolicyViolation, rejected.StatusCode())
+	require.NotNil(t, out.result)
+	require.Equal(t, 41, out.result.Usage.InputTokens)
+	require.Zero(t, out.result.Usage.OutputTokens)
+	require.False(t, out.result.ProviderOverloaded)
+}
+
+func TestBillingNativeWSOverloadNeutralTurn(t *testing.T) {
+	h := newNativeInterruptHarness(t)
+	h.begin(t)
+	h.upstream.events <- []byte(`{"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."},"usage":{"input_tokens":31,"output_tokens":0}}}`)
+	require.Equal(t, "response.failed", gjson.GetBytes(h.read(t), "type").String())
+	out := h.outcome(t)
+	require.NotNil(t, out.result)
+	require.Equal(t, 31, out.result.Usage.InputTokens)
+	require.True(t, out.result.ProviderOverloaded)
+	require.False(t, out.result.SucceededForScheduling())
+}

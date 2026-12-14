@@ -1,0 +1,120 @@
+//go:build unit
+
+package handler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenAIWSEdgeFailureAttribution(t *testing.T) {
+	for _, tc := range []struct {
+		reason         service.GatewayFailureReason
+		status         int
+		closeCode      coderws.StatusCode
+		accountFailure bool
+		errorType      string
+	}{
+		{"edge_forbidden", 403, coderws.StatusTryAgainLater, false, "upstream_error"},
+		{"edge_forbidden", 503, coderws.StatusTryAgainLater, false, "upstream_error"},
+		{"unknown_forbidden", 403, coderws.StatusTryAgainLater, false, "upstream_error"},
+		{"account_forbidden", 403, coderws.StatusPolicyViolation, true, "authentication_error"},
+		{"auth_failed", 401, coderws.StatusPolicyViolation, true, "authentication_error"},
+	} {
+		t.Run(string(tc.reason), func(t *testing.T) {
+			f := &service.UpstreamFailoverError{StatusCode: tc.status, Reason: tc.reason, Scope: service.GatewayFailureScopeRequest, ResponseBody: []byte("private-body"), ClientMessage: "private-cause"}
+			if tc.accountFailure {
+				f.Scope = service.GatewayFailureScopeAccount
+			}
+			recorded := make(chan service.OpsStreamError, 1)
+			router := gin.New()
+			router.GET("/", func(c *gin.Context) {
+				ws, err := coderws.Accept(c.Writer, c.Request, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				closeOpenAIWSFailoverExhausted(c, ws, f)
+				event, _ := service.GetOpsStreamError(c)
+				recorded <- event
+			})
+			srv := httptest.NewServer(router)
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			_, _, err = conn.Read(ctx)
+			var closed coderws.CloseError
+			require.ErrorAs(t, err, &closed)
+			require.Equal(t, tc.closeCode, closed.Code)
+			require.NotContains(t, closed.Reason, "private")
+			require.Equal(t, tc.accountFailure, f.ShouldReportAccountScheduleFailure())
+			require.Equal(t, tc.accountFailure, shouldReportOpenAIWSProxyAccountFailure(f))
+			if !tc.accountFailure {
+				require.Contains(t, closed.Reason, "retry")
+				require.NotContains(t, closed.Reason, "authentication")
+			}
+			select {
+			case e := <-recorded:
+				require.Equal(t, tc.status, e.IntendedStatus)
+				require.True(t, e.CountTowardsSLA)
+				require.Equal(t, tc.errorType, e.ErrType)
+				require.Equal(t, string(tc.reason), e.Code)
+				require.Equal(t, closed.Reason, e.Message)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}
+
+func TestOpenAIOverloadDoesNotPenalizeAccount(t *testing.T) {
+	capacity := &service.UpstreamFailoverError{
+		StatusCode: http.StatusServiceUnavailable, RequestScopedTransient: true,
+		ResponseBody: []byte(`{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+	}
+	require.True(t, capacity.IsOpenAICapacityShed())
+	require.False(t, capacity.ShouldReportAccountScheduleFailure())
+	require.False(t, shouldReportOpenAIWSProxyAccountFailure(capacity))
+	require.True(t, (&service.UpstreamFailoverError{StatusCode: 503}).ShouldReportAccountScheduleFailure())
+}
+
+func TestOpenAIOverloadWaitBudget(t *testing.T) {
+	ctx := t.Context()
+	f := &service.UpstreamFailoverError{
+		StatusCode: 503, RequestScopedTransient: true, RetryableOnSameAccount: true,
+		ResponseBody:          []byte(`{"error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded."}}`),
+		SameAccountRetryDelay: 8 * time.Second, UpstreamRetryAfter: 315 * time.Second,
+	}
+	var budget openAIOverloadWaitBudget
+	require.False(t, budget.reserve(ctx, f, 1), "do not shorten provider hints in pool mode")
+	f.UpstreamRetryAfter = 8 * time.Second
+	short, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	require.False(t, budget.reserve(short, f, 1))
+	f.SameAccountRetryDeadline = time.Now().Add(time.Second)
+	require.False(t, budget.reserve(ctx, f, 1))
+	f.SameAccountRetryDeadline = time.Time{}
+	require.True(t, budget.reserve(ctx, f, 1))
+	f.UpstreamRetryAfter, f.SameAccountRetryDelay = time.Millisecond, time.Millisecond
+	require.False(t, budget.reserve(ctx, f, 1), "a new selection does not reset total delay")
+	budget = openAIOverloadWaitBudget{}
+	cancel()
+	require.False(t, budget.reserve(short, f, 1))
+	require.True(t, budget.reserve(ctx, f, 1))
+	require.True(t, budget.reserve(ctx, f, 2))
+	require.False(t, budget.reserve(ctx, f, 1), "bound rapid retries even across accounts")
+	f.RequestScopedTransient = false
+	require.True(t, budget.reserve(ctx, f, 1), "ordinary 429 and credential budgets are independent")
+}

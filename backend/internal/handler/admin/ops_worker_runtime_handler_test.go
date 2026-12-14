@@ -5,8 +5,10 @@ package admin
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -102,13 +104,16 @@ func TestOpsHandlerWorkerRuntimeStatusReturnsProcessLocalSnapshots(t *testing.T)
 	var body struct {
 		Code int `json:"code"`
 		Data struct {
-			Scope   string            `json:"scope"`
-			Workers []json.RawMessage `json:"workers"`
+			OpenAIWS map[string]uint64 `json:"openai_ws"`
+			Scope    string            `json:"scope"`
+			Workers  []json.RawMessage `json:"workers"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
 	require.Equal(t, 0, body.Code)
 	require.Equal(t, "process", body.Data.Scope)
+	require.ElementsMatch(t, []string{"dial", "reused", "forbidden", "backoff", "probe",
+		"bridge_attempt", "bridge_success", "bridge_failure", "terminal_edge", "output_turns", "first_output_ms"}, slices.Collect(maps.Keys(body.Data.OpenAIWS)))
 	require.Len(t, body.Data.Workers, 1)
 
 	var worker struct {

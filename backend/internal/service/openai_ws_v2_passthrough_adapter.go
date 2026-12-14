@@ -655,7 +655,7 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		ctx = context.Background()
 	}
 	if msgType == coderws.MessageText {
-		if normalized, changed := normalizeOpenAIModelUnavailableClientEvent(payload); changed {
+		if normalized, changed := normalizeOpenAIParameterErrorClientEvent(payload); changed {
 			payload = normalized
 		}
 		if normalized, changed := normalizeCompletedImageGenerationStatus(payload); changed {
@@ -772,7 +772,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
-	if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
+	if next, policyErr := normalizeOpenAIWSEffort(account, firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
 		return s.handleOpenAIWSEffortError(ctx, c, clientConn, hooks, policyErr)
 	} else {
 		firstClientMessage = next
@@ -916,6 +916,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	} else {
 		dialResult, err = s.dialOpenAIWSPassthrough(ctx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
 		if err != nil {
+			if errors.Is(err, errOpenAIWSEdgeBackoff) || (dialResult.dialErr != nil && dialResult.dialErr.edgeBackoffActivated) {
+				if s.canBridgeNativeOpenAIWSEdge(ctx, c, account, hooks, originalFirstClientMessage, firstClientMessage) {
+					return &openAIWSPassthroughEdgeBridge{payload: firstClientMessage, originalModel: initialRequestModel, requestedReasoningEffort: usageMeta.requestedReasoningEffort.Load()}
+				}
+				if errors.Is(err, errOpenAIWSEdgeBackoff) {
+					return openAIWSNativeEdgeBackoffError()
+				}
+			}
 			return err
 		}
 	}
@@ -1182,7 +1190,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				payload = s.ReplaceModelInBody(payload, model)
 			}
 			if isResponseCreate {
-				if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks); policyErr != nil {
+				if next, policyErr := normalizeOpenAIWSEffort(account, payload, model, hooks); policyErr != nil {
 					return payload, nil, s.handleOpenAIWSEffortError(ctx, c, clientConn, hooks, policyErr)
 				} else {
 					payload = next
@@ -1300,6 +1308,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if account.Platform == PlatformOpenAI {
 		upstreamFrames = missingContext
 	}
+	turnBilling := newOpenAIOverloadBilling(account)
 	relayInput := openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1309,6 +1318,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			WriteTimeout:       s.openAIWSWriteTimeout(),
 			FirstTurnStartedAt: firstTurnStartedAt,
 			IsFirstTokenEvent:  openAIWSFirstTokenEventFunc(s.openAITTFTMode(ctx)),
+			ObserveFirstOutput: observeOpenAIWSFirstOutput,
 			TakeNextTurnStartedAt: func() time.Time {
 				startedAt := acceptedTurnStartedAt.Swap(nil)
 				if startedAt == nil {
@@ -1328,12 +1338,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			FirstMessageSent:                upstreamFirstMessageSent,
 			StartClientAfterFirstDownstream: true,
 			ReadClientFrame:                 readNextClientFrame,
-			OnUsageParseFailure: func(eventType string, usageRaw string) {
-				logOpenAIWSV2Passthrough(
-					"usage_parse_failed event_type=%s usage_raw=%s",
-					truncateOpenAIWSLogValue(eventType, openAIWSLogValueMaxLen),
-					truncateOpenAIWSLogValue(usageRaw, openAIWSLogValueMaxLen),
-				)
+			OnUsageParseFailure: func(eventType string, _ string) {
+				logOpenAIWSV2Passthrough("usage_parse_failed event_type=%s", truncateOpenAIWSLogValue(eventType, openAIWSLogValueMaxLen))
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 				turnNo := int(completedTurns.Add(1))
@@ -1368,6 +1374,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,
 				}
+				turnResult.ProviderOverloaded = turnBilling.overloaded && !turnResult.SucceededForScheduling()
+				if turnResult.ProviderOverloaded {
+					turnBilling.recordWS(c, account, handshakeHeaders.Get("x-request-id"), &turnResult.Usage)
+				}
+				turnBilling = newOpenAIOverloadBilling(account)
 				// A successful terminal supersedes a held error. Keep the real
 				// usage even if that terminal itself omitted the counters.
 				if missingContext.pending.seen && openAIUsageHasTokens(&missingContext.heldUsage) && !openAIUsageHasTokens(&turnResult.Usage) {
@@ -1493,6 +1504,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+				turnBilling.observe(payload, eventType)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}
@@ -1788,6 +1800,10 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 	var modelAttempt openAIWSModelAttempt
 	statusCode := 0
 	var handshakeHeaders http.Header
+	var beforeFreshDial openAIWSFreshDialHook
+	if originalFirstClientMessage != nil && account.IsOpenAIOAuth() {
+		beforeFreshDial = s.nativeOpenAIWSEdgeDialHook(c, initialUpstreamModel, OpenAIWSIngressModePassthrough, headers)
+	}
 	for {
 		var dialCredentialOwner *Account
 		headers, dialCredentialOwner, err = s.refreshOpenAIWSAuthHeaders(ctx, account, headers)
@@ -1795,13 +1811,26 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 			return result, fmt.Errorf("refresh ws authentication headers: %w", err)
 		}
 		dialCtx, cancelDial := context.WithTimeout(ctx, s.openAIWSDialTimeout())
+		var edgeLease *openAIWSEdgeDialLease
+		if beforeFreshDial != nil {
+			edgeLease, err = beforeFreshDial(dialCtx, openAIWSFreshDialInfo{
+				Request: openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
+				Headers: headers, Config: s.cfg, Dialer: dialer,
+			})
+			if err != nil {
+				cancelDial()
+				return result, err
+			}
+			if edgeLease != nil {
+				dialCtx = edgeLease.Context()
+			}
+		}
 		sentHeaders := cloneHeader(headers)
 		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
 		modelAttempt = openAIWSModelAttemptForDial(account, attempted, sentHeaders)
 		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
 			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
 		}, headers, dialer)
-		cancelDial()
 		modelAttempt = modelAttempt.verified(upstreamConn, err)
 		result = openAIWSPassthroughDialResult{
 			conn:             upstreamConn,
@@ -1810,6 +1839,8 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 			modelAttempt:     modelAttempt,
 		}
 		if err == nil {
+			edgeLease.Finish(nil, time.Now())
+			cancelDial()
 			if originalFirstClientMessage == nil {
 				result.handshakeDigest = sourceHandshakeDigest(sentHeaders, wsURL, proxyURL, dialCredentialOwner)
 			}
@@ -1822,6 +1853,9 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 			responseBody = handshakeErr.Body
 		}
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
+		edgeLease.Finish(dialErr, time.Now())
+		dialErr.edgeBackoffActivated = edgeLease != nil && edgeLease.tripped
+		cancelDial()
 		result.dialErr = dialErr
 		if isOpenAIRequestScopedModelError(statusCode, responseBody) {
 			s.cooldownOpenAIWSModelUnavailable(ctx, account, modelAttempt, initialUpstreamModel)

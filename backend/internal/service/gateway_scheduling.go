@@ -99,7 +99,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 		if err != nil {
 			return nil, err
 		}
-		return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, account)
+		return s.hydrateGatewaySelection(ctx, groupID, account)
 	}
 
 	// 强制平台模式或无分组使用单平台选择
@@ -108,7 +108,7 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	return s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, account)
+	return s.hydrateGatewaySelection(ctx, groupID, account)
 }
 
 // SelectAccountWithLoadAwareness selects account with load-awareness and wait plan.
@@ -1199,7 +1199,7 @@ func (s *GatewayService) listSchedulableAccountsForCompositePool(ctx context.Con
 			if _, duplicate := seen[bucket[i].ID]; duplicate {
 				continue
 			}
-			// 与 sticky / 负载感知路径同一池成员门；legacy 选号循环不逐账号复检池成员资格，在取号时统一过滤。
+			// 与 sticky、负载感知和 legacy 选号共用同一池成员门。
 			if !genericCompositePoolAllowsAccount(ctx, &bucket[i]) {
 				continue
 			}
@@ -1705,8 +1705,19 @@ func (s *GatewayService) isAccountBlockedBySchedulingThreshold(ctx context.Conte
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
 }
 
-func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
+// Selection validates a specific account platform, including explicit pool
+// membership and model claims. A different platform at hydration needs a new
+// selection, even if it is also a member of the same pool.
+func (s *GatewayService) hydrateGatewaySelection(ctx context.Context, groupID *int64, account *Account) (*Account, error) {
 	hydrated, err := s.schedulerSnapshot.hydrateSelectedAccount(ctx, groupID, account)
+	if err == nil && hydrated != nil && hydrated.Platform != account.Platform {
+		return nil, ErrNoAvailableAccounts
+	}
+	return hydrated, err
+}
+
+func (s *GatewayService) newSelectionResult(ctx context.Context, groupID *int64, account *Account, acquired bool, release func(), waitPlan *AccountWaitPlan) (*AccountSelectionResult, error) {
+	hydrated, err := s.hydrateGatewaySelection(ctx, groupID, account)
 	if err != nil {
 		// release 只在成功结果里返回给调用方；hydrate 失败时这里不释放的话，
 		// 已从 Redis 占用的槽位会一直泄漏到 TTL 到期。
@@ -2114,7 +2125,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
+			if !s.isAccountSchedulableForSelection(acc) || !s.gatewaySchedulingPlatformMatchesAccount(ctx, acc, platform) {
 				continue
 			}
 			if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -2232,7 +2243,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 		}
 		// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 		// avoid selecting accounts that were recently rate-limited/overloaded.
-		if !s.isAccountSchedulableForSelection(acc) {
+		if !s.isAccountSchedulableForSelection(acc) || !s.gatewaySchedulingPlatformMatchesAccount(ctx, acc, platform) {
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -2385,7 +2396,7 @@ func (s *GatewayService) selectAccountWithModelRouting(ctx context.Context, grou
 			}
 			// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 			// avoid selecting accounts that were recently rate-limited/overloaded.
-			if !s.isAccountSchedulableForSelection(acc) {
+			if !s.isAccountSchedulableForSelection(acc) || !s.isAccountAllowedForPlatform(acc, nativePlatform) {
 				continue
 			}
 			if !s.isGatewayAccountProfitEligible(ctx, acc) {
@@ -2481,7 +2492,7 @@ func (s *GatewayService) selectAccountWithModelRouting(ctx context.Context, grou
 	ctx = s.withWindowCostPrefetch(ctx, accounts)
 	ctx = s.withRPMPrefetch(ctx, accounts)
 
-	// 3. 按优先级+最久未用选择（考虑模型支持和混合调度）
+	// 3. 按优先级+最久未用选择（复核平台和模型支持）
 	// needsUpstreamCheck 仅在主选择循环中使用；粘性会话命中时跳过此检查。
 	needsUpstreamCheck := s.needsUpstreamChannelRestrictionCheck(ctx, groupID)
 	var selected *Account
@@ -2492,7 +2503,7 @@ func (s *GatewayService) selectAccountWithModelRouting(ctx context.Context, grou
 		}
 		// Scheduler snapshots can be temporarily stale; re-check schedulability here to
 		// avoid selecting accounts that were recently rate-limited/overloaded.
-		if !s.isAccountSchedulableForSelection(acc) {
+		if !s.isAccountSchedulableForSelection(acc) || !s.isAccountAllowedForPlatform(acc, nativePlatform) {
 			continue
 		}
 		if !s.isGatewayAccountProfitEligible(ctx, acc) {

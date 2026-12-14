@@ -251,6 +251,9 @@ func (s *OpenAIGatewayService) writeOpenAIProtocolValidationWS(ctx context.Conte
 // Preserve the caller's bytes on failure; an explicit declaration is never
 // dropped to make a Lite attempt acceptable.
 func prepareOpenAIFinalWSProtocol(c *gin.Context, account *Account, model string, body []byte, webSearchHistory bool) ([]byte, error) {
+	if err := validateOpenAIReasoningReplay(body, account); err != nil {
+		return body, err
+	}
 	if webSearchHistory || openAIResponsesMustUseStandard(account, model, body) {
 		out, err := removeOpenAIResponsesLiteMetadata(body)
 		if err != nil {

@@ -223,7 +223,7 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 		p.binding.digest = p.dial.handshakeDigest
 	case OpenAIWSIngressModeCtxPool:
 		proxy := resolveAccountProxyURL(account)
-		req := openAIWSAcquireRequest{preconnect: true, ForceNewConn: true, Account: account, WSURL: url, ProxyURL: proxy, Headers: h,
+		req := openAIWSAcquireRequest{oauthReuseScope: openAIWSOAuthReuseScope(c, account, url, proxy), preconnect: true, ForceNewConn: true, Account: account, WSURL: url, ProxyURL: proxy, Headers: h,
 			captureUnauthorizedAttempt: &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount},
 			HeadersFactory: func(ctx context.Context, headers http.Header) (http.Header, *Account, error) {
 				sent, owner, e := s.refreshOpenAIWSAuthHeaders(ctx, account, headers)

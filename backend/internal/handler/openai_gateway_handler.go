@@ -74,6 +74,7 @@ func advanceOpenAIWSCyberBlockState(blocked, pending, marked bool, turnErr error
 	return blocked, pending
 }
 
+var errOpenAIWSUserAdmission = errors.New("local websocket user or API key admission failed")
 var errOpenAIWSUnsupportedModelSwitch = errors.New("selected account does not support websocket model switch")
 
 func newOpenAIWSUnsupportedModelSwitchError(model string) error {
@@ -82,7 +83,11 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 }
 
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
-	return err != nil && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
+	var failure *service.UpstreamFailoverError
+	if errors.As(err, &failure) && !failure.ShouldReportAccountScheduleFailure() {
+		return false
+	}
+	return err != nil && !errors.Is(err, errOpenAIWSUserAdmission) && !errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
 		!errors.Is(err, service.ErrResponsesWSBridgeHistoryLimit) && !service.IsOpenAIWSSessionPreemptedError(err)
 }
 
@@ -749,6 +754,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	var passthroughFailoverState openAIPassthroughFailoverState
@@ -1049,6 +1055,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		forwardStart := time.Now()
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
+		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		// 跨 passthrough 边界的 failover：从 Kiro 等透传账号切到 Bedrock 等非透传账号前，
 		// 从不可变的 canonical forwardBody 派生本次尝试 body 并整块剔除上游私有的加密
@@ -1069,7 +1076,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.String("normalization", "call_output_to_user_message"),
 			)
 		}
-		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, attemptSource, account, &passthroughFailoverState)
+		attemptBody, replayErr := h.deriveOpenAIForwardAttemptBody(reqLog, attemptSource, account, &passthroughFailoverState)
+		if replayErr != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.rejectOpenAICrossModeReasoning(c, replayErr, streamStarted)
+			return
+		}
 		if cacheObserver != nil {
 			model := service.ResolveOpenAIAccountUpstreamModelForRequest(account, attemptForwardModel, requireCompact)
 			if cacheSample == nil && model != lastDiagnosticModel {
@@ -1232,7 +1246,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					// 池模式：同账号重试
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
-						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
+							overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -1298,7 +1313,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				if schedulingSucceeded && result != nil {
 					schedulingFirstToken = result.FirstTokenMs
 				}
-				if !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
+				if !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, attemptForwardModel, requireCompact, result), schedulingSucceeded, schedulingFirstToken, err)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -1640,6 +1655,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	effectiveMappedModel := preferredMappedModel
@@ -1817,6 +1833,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// 应用渠道模型映射到请求体；池请求按选中平台的渠道映射从 canonical body
 		// 派生本次 attempt 的 body：公开模型 → 选中平台渠道映射 → 账号 model_mapping。
 		forwardBody := mappedBodyForMessages(attemptPolicyMsg.Mapping.Mapped, attemptPolicyMsg.Mapping.MappedModel)
+		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		queueReselection.enabled = false
 		result, err := func() (*service.OpenAIForwardResult, error) {
@@ -1937,7 +1954,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					// 池模式：同账号重试
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
-						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) {
+						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
+							overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -1988,7 +2006,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					submitMessagesUsage(result)
 					return
 				}
-				if !service.OpenAIRequestModelRejected(c) {
+				if !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && !service.OpenAIRequestModelRejected(c) {
 					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
 				}
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
@@ -3473,33 +3491,29 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 必须尽早注册，确保任何 early return 都能释放已获取的并发槽位。
 	defer releaseTurnSlots()
 
-	userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
-	if err != nil {
-		reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
-		closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
-		return
-	}
-	if !userAcquired {
-		closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests)
-		return
-	}
-	currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 	ensureUserSlotHeld := func() bool {
 		if currentUserRelease != nil {
 			return true
 		}
-		userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+		userReleaseFunc, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey)
 		if err != nil {
-			reqLog.Warn("openai.websocket_user_slot_reacquire_failed", zap.Error(err))
-			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
-			return false
-		}
-		if !userAcquired {
-			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests)
+			var rejection *service.OpenAIWSClientCloseError
+			if errors.As(err, &rejection) {
+				if rejection.StatusCode() == coderws.StatusInternalError {
+					reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
+				}
+				closeOpenAIClientWS(wsConn, rejection.StatusCode(), rejection.Reason())
+			} else {
+				reqLog.Warn("openai.websocket_user_slot_acquire_failed", zap.Error(err))
+				closeOpenAIClientWS(wsConn, coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot)
+			}
 			return false
 		}
 		currentUserRelease = wrapReleaseOnDone(ctx, userReleaseFunc)
 		return true
+	}
+	if !ensureUserSlotHeld() {
+		return
 	}
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
@@ -3553,11 +3567,16 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var overloadWait openAIOverloadWaitBudget
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
+	// Keep this latch outside both retry loops. A later turn can have its
+	// previous_response_id removed when the history is reconstructed.
+	skipInitialEdgeBridge := releasePreconnectSlots != nil || previousResponseID != ""
 	waitForWSSameAccountRetry := func(account *service.Account, failoverErr *service.UpstreamFailoverError) bool {
-		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) {
+		if account == nil || !wsSameAccountRetryAllowed(account, failoverErr, sameAccountRetryCount[account.ID]) ||
+			!overloadWait.reserve(ctx, failoverErr, sameAccountRetryCount[account.ID]+1) {
 			return false
 		}
 		sameAccountRetryCount[account.ID]++
@@ -3868,6 +3887,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		// Passthrough rejects overlapping response.create frames, so one immutable
 		// turn-tagged slot preserves the exact mapping used for the in-flight request.
 		var turnChannelMapping atomic.Pointer[openAIWSTurnChannelMappingSnapshot]
+		var overloadedTurnFailed atomic.Bool
 		turnChannelMapping.Store(&openAIWSTurnChannelMappingSnapshot{turn: 1, mapping: wsAttemptMapping})
 		// turn 级定价：首轮回退到 TurnStarted 的所属 turn 时刻；后续 turn 由
 		// BeforeTurn 重新冻结 pricingAt 并按最新门复核当前账号。
@@ -4026,12 +4046,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
 				// 非首轮 turn 需要重新抢占并发槽位，避免长连接空闲占槽。
-				userReleaseFunc, userAcquired, err := h.acquireOpenAIWSUserSlot(ctx, subject, apiKey.ID)
+				userReleaseFunc, err := h.acquireOpenAIWSUserSlot(ctx, subject, turnBillingAPIKeys.forTurn(turn, apiKey))
 				if err != nil {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot, err)
-				}
-				if !userAcquired {
-					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests, nil)
+					return err
 				}
 				accountReleaseFunc, accountAcquired, err := h.concurrencyHelper.TryAcquireAccountSlot(ctx, account.ID, accountMaxConcurrency)
 				if err != nil {
@@ -4051,6 +4068,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return checkSimpleModeTurnBilling(wsAttemptCtx)
 			},
 			AfterTurn: func(turn int, result *service.OpenAIForwardResult, turnErr error) {
+				overloadedTurnFailed.Store(turnErr != nil && result != nil && result.ProviderOverloaded)
 				if cacheTurns != nil {
 					cacheTurns.finishTurn(turn, result, turnErr)
 				}
@@ -4199,6 +4217,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			if cacheTurns != nil {
 				cacheTurns.startAttempt(account.ID)
 			}
+			hooks.SkipInitialEdgeBridge = skipInitialEdgeBridge
+			skipInitialEdgeBridge = true
+			overloadedTurnFailed.Store(false)
+			attemptStart := service.OpenAIAttemptEvents(c)
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if cacheTurns != nil {
 				cacheTurns.lastErr = err
@@ -4304,6 +4326,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 			var closeErr *service.OpenAIWSClientCloseError
 			hasClientCloseErr := errors.As(err, &closeErr)
+			if hasClientCloseErr && errors.Is(err, errOpenAIWSUserAdmission) {
+				// A later turn was refused locally, before any upstream write.
+				reqLog.Info("openai.websocket_user_slot_rejected", zap.Error(err))
+				closeOpenAIClientWS(wsConn, closeErr.StatusCode(), closeErr.Reason())
+				return
+			}
 			if openAIWSIngressEndedByClient(err) {
 				closedFields := []zap.Field{zap.Int64("account_id", account.ID)}
 				if hasClientCloseErr {
@@ -4323,7 +4351,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				return
 			}
 
-			if shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
+			if !overloadedTurnFailed.Load() && !service.OpenAIAttemptOverloaded(c, attemptStart, account.ID) && shouldReportOpenAIWSProxyAccountFailure(err) && !service.OpenAIRequestModelRejected(c) && !service.IsOpenAIMissingReasoningError(err) {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, wsAttemptModel, false, nil), false, nil, err)
 			}
 			closeStatus, closeReason := summarizeWSCloseErrorForLog(err)
@@ -5151,20 +5179,23 @@ var openAIWSUserSlotWait = 60 * time.Second
 // switch the session to HTTP after repeated rejections, which then resends the
 // whole context on every turn.
 //
-// acquired is false without an error when the wait timed out, the wait queue
-// is full or the connection context ended; callers close the connection with
-// StatusTryAgainLater as before.
-func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, apiKeyID int64) (func(), bool, error) {
-	releaseFunc, err := h.concurrencyHelper.AcquireUserSlotForAPIKeyWithWait(ctx, subject.UserID, subject.Concurrency, apiKeyID, openAIWSUserSlotWait)
+// Keep a local cause through the relay so this rejection never becomes
+// an account health sample. A matching upstream close code is not enough.
+func (h *OpenAIGatewayHandler) acquireOpenAIWSUserSlot(ctx context.Context, subject middleware2.AuthSubject, key *service.APIKey) (func(), error) {
+	release, err := h.concurrencyHelper.AcquireUserSlotForAPIKeyWithWait(ctx, subject.UserID, subject.Concurrency, key, openAIWSUserSlotWait)
 	if err == nil {
-		return releaseFunc, true, nil
+		return release, nil
 	}
+	status, reason := coderws.StatusInternalError, userfacing.FailedToAcquireUserSlot
 	var concurrencyErr *ConcurrencyError
 	var queueFullErr *WaitQueueFullError
 	if errors.As(err, &concurrencyErr) || errors.As(err, &queueFullErr) || ctx.Err() != nil {
-		return nil, false, nil
+		status, reason = coderws.StatusTryAgainLater, userfacing.TooManyConcurrentRequests
+		if concurrencyErr != nil && concurrencyErr.SlotType == "api_key" {
+			reason = userfacing.ZHEN("API Key 并发已达上限，请稍后重试", "API key concurrency limit reached, please retry later")
+		}
 	}
-	return nil, false, err
+	return nil, service.NewOpenAIWSClientCloseError(status, reason, fmt.Errorf("%w: %w", errOpenAIWSUserAdmission, err))
 }
 
 func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason string) {
@@ -5205,6 +5236,14 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 			intendedStatus, message = credentialFailoverClientResponse(failoverErr)
 			errorType = "api_error"
 			closeStatus = coderws.StatusTryAgainLater
+		} else if failoverErr.IsOpenAIWSHandshakeRejection() {
+			intendedStatus = failoverErr.StatusCode
+			closeStatus = coderws.StatusTryAgainLater
+			message = "upstream websocket handshake rejected, please retry later"
+			if failoverErr.Reason == service.OpenAIWSEdgeForbiddenReason {
+				service.RecordOpenAIWSTerminalEdge()
+				message = "upstream edge rejected the websocket handshake, please retry later"
+			}
 		} else {
 			switch failoverErr.StatusCode {
 			case http.StatusTooManyRequests:

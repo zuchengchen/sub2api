@@ -186,7 +186,7 @@ func TestOAuthReliabilityFinalWSPreflightRejectsWithoutDial(t *testing.T) {
 		for _, tc := range []struct{ name, fields, param string }{
 			{"additional_hosted", `"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}]`, "input[0].tools[0].type"},
 			{"implicit_tool_search", `"tools":[{"type":"tool_search"}]`, "tools[0].execution"},
-			{"astra_none", `"reasoning":{"effort":"none"}`, "reasoning.effort"},
+			{"explicit_image", `"tools":[{"type":"image_generation"}]`, "tools[0].type"},
 			{"astra_minimal", `"reasoning":{"effort":"minimal"}`, "reasoning.effort"},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
@@ -233,6 +233,17 @@ func TestOAuthReliabilityFinalWSPreflightRejectsWithoutDial(t *testing.T) {
 }
 
 func TestOAuthReliabilityFinalWSValidThenInvalidTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		mappings   []ReasoningEffortMapping
+	}{
+		{"explicit", "high", []ReasoningEffortMapping{{From: "none", To: "high", MatchType: "exact", Model: "gpt-6-astra"}}},
+		{"compatibility", "low", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkOAuthWSValidThenInvalid(t, tc.mappings, tc.want) })
+	}
+}
+func checkOAuthWSValidThenInvalid(t *testing.T, mappings []ReasoningEffortMapping, want string) {
 	for _, mode := range []string{OpenAIWSIngressModeCtxPool, OpenAIWSIngressModePassthrough} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := newOpenAIWSExecutionScopeTestConfig()
@@ -251,7 +262,7 @@ func TestOAuthReliabilityFinalWSValidThenInvalidTurn(t *testing.T) {
 			turnDone := make(chan *OpenAIForwardResult, 2)
 			server, serverErr := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(*gin.Context) *OpenAIWSIngressHooks {
 				return &OpenAIWSIngressHooks{
-					ReasoningEffortMappings: []ReasoningEffortMapping{{From: "none", To: "low", MatchType: "exact", Model: "gpt-6-astra"}},
+					ReasoningEffortMappings: mappings,
 					AfterTurn:               func(_ int, result *OpenAIForwardResult, _ error) { turnDone <- result },
 				}
 			})
@@ -263,7 +274,7 @@ func TestOAuthReliabilityFinalWSValidThenInvalidTurn(t *testing.T) {
 			require.NoError(t, client.Write(ctx, coderws.MessageText, first))
 			select {
 			case sent := <-upstream.writes:
-				require.Equal(t, "low", gjson.GetBytes(sent, "reasoning.effort").String())
+				require.Equal(t, want, gjson.GetBytes(sent, "reasoning.effort").String())
 			case <-ctx.Done():
 				t.Fatal("valid first turn was not sent")
 			}
@@ -276,7 +287,7 @@ func TestOAuthReliabilityFinalWSValidThenInvalidTurn(t *testing.T) {
 				require.NotNil(t, result)
 				require.NotNil(t, result.ReasoningEffort)
 				require.NotNil(t, result.RequestedReasoningEffort)
-				require.Equal(t, "low", *result.ReasoningEffort)
+				require.Equal(t, want, *result.ReasoningEffort)
 				require.Equal(t, "none", *result.RequestedReasoningEffort)
 			case <-ctx.Done():
 				t.Fatal("valid turn did not settle")

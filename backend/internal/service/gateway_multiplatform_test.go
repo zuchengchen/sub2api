@@ -2612,3 +2612,62 @@ func TestGatewayService_SelectAccountForModelWithPlatform_RoutedOpenAIGroup(t *t
 	require.NotNil(t, acc)
 	require.Equal(t, int64(2), acc.ID, "routed account must win over the higher-priority unrouted one")
 }
+
+// Legacy scheduling reads a single platform bucket unless a composite pool
+// was explicitly resolved. An older snapshot can still contain another
+// platform, even for a model routed by account ID.
+func TestGatewayLegacySchedulingRejectsStalePlatformSnapshot(t *testing.T) {
+	const model = "claude-sonnet-4-5"
+	for _, tc := range []struct {
+		name           string
+		forced, routed bool
+	}{
+		{"default", false, false},
+		{"routed", false, true},
+		{"forced", true, false},
+		{"forced_routed", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := &Group{ID: 421, Platform: PlatformAnthropic, Hydrated: true, Status: StatusActive, ModelRoutingEnabled: tc.routed}
+			group.ModelRouting = map[string][]int64{model: {1}}
+			stale := &Account{
+				ID: 1, Platform: PlatformGrok, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true, Priority: 1,
+				GroupIDs: []int64{group.ID}, Credentials: map[string]any{"model_mapping": map[string]any{model: "grok-4.6"}},
+			}
+			allowed := &Account{
+				ID: 2, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true, Priority: 2,
+				GroupIDs: []int64{group.ID},
+			}
+			cache := &snapshotHydrationCache{snapshot: []*Account{stale, allowed}, accounts: map[int64]*Account{1: stale, 2: allowed}}
+			svc := &GatewayService{schedulerSnapshot: NewSchedulerSnapshotService(cache, nil, nil, nil, nil), cfg: testConfig()}
+			ctx := context.WithValue(t.Context(), ctxkey.Group, group)
+			if tc.forced {
+				ctx = context.WithValue(ctx, ctxkey.ForcePlatform, PlatformAnthropic)
+			}
+			require.True(t, stale.IsModelSupported(model))
+			if tc.routed {
+				require.Equal(t, []int64{1}, svc.routingAccountIDsForRequest(ctx, &group.ID, model, PlatformAnthropic))
+			}
+			selected, err := svc.SelectAccountForModelWithExclusions(ctx, &group.ID, "", model, nil)
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			require.Equal(t, allowed.ID, selected.ID)
+			_, err = svc.SelectAccountForModelWithExclusions(ctx, &group.ID, "", model, map[int64]struct{}{allowed.ID: {}})
+			require.ErrorIs(t, err, ErrNoAvailableAccounts)
+		})
+	}
+}
+
+func TestGatewaySchedulingRejectsPlatformChangeOnHydration(t *testing.T) {
+	candidate := &Account{ID: 15, Platform: PlatformAnthropic, Type: AccountTypeAPIKey, Status: StatusActive, Schedulable: true}
+	cache := &snapshotHydrationCache{snapshot: []*Account{candidate}, accounts: map[int64]*Account{candidate.ID: {ID: candidate.ID, Platform: PlatformGrok, Status: StatusActive, Schedulable: true}}}
+	svc := &GatewayService{schedulerSnapshot: NewSchedulerSnapshotService(cache, nil, nil, nil, nil), cfg: testConfig()}
+	selected, err := svc.SelectAccount(t.Context(), nil, "")
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, selected)
+	released := 0
+	result, err := svc.newSelectionResult(t.Context(), nil, candidate, true, func() { released++ }, nil)
+	require.ErrorIs(t, err, ErrNoAvailableAccounts)
+	require.Nil(t, result)
+	require.Equal(t, 1, released)
+}

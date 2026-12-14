@@ -39,7 +39,7 @@ func TestPrepareOpenAIInputTokensCountRequestValidatesAndOmitsOutputEffort(t *te
 		{preference: `"output_config":{"effort":"high"}`},
 		{preference: `"output_config":{"effort":"max"}`},
 		{preference: `"thinking":{"type":"disabled"}`, rejected: "none"},
-		{preference: `"output_config":{"effort":"none"}`, rejected: "none"},
+		{preference: `"output_config":{"effort":"none"}`},
 		{preference: `"output_config":{"effort":"minimal"}`, rejected: "minimal"},
 	} {
 		t.Run(tc.preference, func(t *testing.T) {

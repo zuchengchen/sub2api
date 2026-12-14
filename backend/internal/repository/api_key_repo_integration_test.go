@@ -4,15 +4,20 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"github.com/tidwall/gjson"
 )
 
 type APIKeyRepoSuite struct {
@@ -31,6 +36,115 @@ func (s *APIKeyRepoSuite) SetupTest() {
 
 func TestAPIKeyRepoSuite(t *testing.T) {
 	suite.Run(t, new(APIKeyRepoSuite))
+}
+
+func TestAPIKeySchedulingConcurrencyAuthCachePostgresRedis(t *testing.T) {
+	ctx := t.Context()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newAPIKeyRepositoryWithSQL(client, tx)
+	user := mustCreateUser(t, client, &service.User{Concurrency: 7})
+	group := mustCreateGroup(t, client, &service.Group{
+		Name: fmt.Sprintf("key-limit-%d", user.ID), Platform: service.PlatformOpenAI, RateMultiplier: 1,
+	})
+	key := &service.APIKey{
+		UserID: user.ID, GroupID: &group.ID, Key: fmt.Sprintf("synthetic-key-limit-%d", user.ID),
+		Name: "key-limit", Status: service.StatusActive, Concurrency: 1, Quota: 17,
+	}
+	require.NoError(t, repo.Create(ctx, key))
+	projected, err := repo.GetByKeyForAuth(ctx, key.Key)
+	require.NoError(t, err)
+	require.Equal(t, 1, projected.Concurrency)
+	require.Equal(t, 7, projected.User.Concurrency)
+
+	rdb := testRedis(t)
+	cache := NewAPIKeyCache(rdb)
+	cacheKey := fmt.Sprintf("%x", sha256.Sum256([]byte(key.Key)))
+	redisKey := apiKeyAuthCacheKey(cacheKey)
+	// Independent services with L1 disabled exercise the serialized Redis snapshot.
+	newService := func() *service.APIKeyService {
+		return service.NewAPIKeyService(repo, nil, nil, nil, nil, cache, &config.Config{
+			APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 60, Singleflight: true},
+		})
+	}
+	read := func(svc *service.APIKeyService, wantLimit int, wantLookups uint64) *service.APIKey {
+		t.Helper()
+		got, err := svc.GetByKey(ctx, key.Key)
+		require.NoError(t, err)
+		require.Equal(t, key.ID, got.ID)
+		require.Equal(t, key.GroupID, got.GroupID)
+		require.Equal(t, key.Quota, got.Quota)
+		require.Equal(t, service.StatusActive, got.Status)
+		require.Equal(t, wantLimit, got.Concurrency)
+		require.Equal(t, user.Concurrency, got.User.Concurrency)
+		require.Zero(t, got.CurrentConcurrency)
+		require.Equal(t, wantLookups, svc.AuthLookupMetrics().Total)
+		return got
+	}
+	assertSnapshot := func(wantLimit int64) {
+		t.Helper()
+		raw, err := rdb.Get(ctx, redisKey).Result()
+		require.NoError(t, err)
+		require.NotContains(t, raw, key.Key)
+		require.Greater(t, gjson.Get(raw, "snapshot.version").Int(), int64(29))
+		require.True(t, gjson.Get(raw, "snapshot.concurrency").Exists())
+		require.Equal(t, wantLimit, gjson.Get(raw, "snapshot.concurrency").Int())
+		require.EqualValues(t, 7, gjson.Get(raw, "snapshot.user.concurrency").Int())
+	}
+	slots := service.NewConcurrencyService(NewConcurrencyCache(rdb, 1, 60))
+	assertSlots := func(got *service.APIKey, wantActive int64) {
+		t.Helper()
+		for i := int64(0); i < 2; i++ {
+			slot, err := slots.AcquireAPIKeySlot(ctx, got.ID, got.Concurrency)
+			require.NoError(t, err)
+			require.Equal(t, i < wantActive, slot.Acquired)
+			if slot.Acquired {
+				defer slot.ReleaseFunc()
+			}
+		}
+		count, err := rdb.ZCard(ctx, apiKeySlotKey(got.ID)).Result()
+		require.NoError(t, err)
+		require.Equal(t, wantActive, count)
+	}
+
+	writer, reader := newService(), newService()
+	read(writer, 1, 1)
+	assertSnapshot(1)
+	assertSlots(read(reader, 1, 0), 1)
+
+	// A v29 entry lacks key concurrency. Refill from PostgreSQL, then hit Redis.
+	legacy := fmt.Sprintf(`{"snapshot":{"version":29,"api_key_id":%d,"user_id":%d,"status":"active","user":{"id":%d,"concurrency":11}}}`, key.ID, user.ID, user.ID)
+	require.NoError(t, rdb.Set(ctx, redisKey, legacy, time.Minute).Err())
+	read(reader, 1, 1)
+	assertSnapshot(1)
+	read(reader, 1, 1)
+
+	zero := 0
+	update := service.UpdateAPIKeyRequest{Concurrency: &zero}
+	_, err = writer.Update(ctx, key.ID, user.ID+1, update)
+	require.ErrorIs(t, err, service.ErrInsufficientPerms)
+	read(reader, 1, 1)
+	_, err = writer.Update(ctx, key.ID, user.ID, update)
+	require.NoError(t, err)
+	_, err = cache.GetAuthCache(ctx, cacheKey)
+	require.ErrorIs(t, err, redis.Nil)
+	read(reader, 0, 2)
+	assertSnapshot(0)
+	assertSlots(read(reader, 0, 2), 2)
+	writer.InvalidateAuthCacheByGroupID(ctx, group.ID)
+	read(reader, 0, 3)
+	writer.InvalidateAuthCacheByUserID(ctx, user.ID)
+	read(reader, 0, 4)
+
+	// The existing trigger also queues a durable invalidation for the limit change.
+	rows, err := tx.QueryContext(ctx, "SELECT count(*) FROM auth_cache_invalidation_outbox WHERE cache_key = $1", cacheKey)
+	require.NoError(t, err)
+	defer rows.Close()
+	require.True(t, rows.Next())
+	var queued int
+	require.NoError(t, rows.Scan(&queued))
+	require.Equal(t, 1, queued)
+	require.NoError(t, rows.Err())
 }
 
 // --- Create / GetByID / GetByKey ---

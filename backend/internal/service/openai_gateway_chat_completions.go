@@ -271,6 +271,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 
 	startTime := time.Now()
 
+	if isResponsesShape {
+		if validationErr := validateOpenAIReasoningReplay(body, account); validationErr != nil {
+			writeOpenAIProtocolValidationError(c, validationErr, false)
+			return nil, validationErr
+		}
+	}
 	// 1. Parse Chat Completions request
 	var chatReq apicompat.ChatCompletionsRequest
 	if err := parseChatRequestForBridge(body, account.Platform, &chatReq); err != nil {
@@ -286,6 +292,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// derive a stable seed from the final upstream model family.
 	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if normalized, changed, err := normalizeOpenAIExplicitNoneFromContext(ctx, account, upstreamModel, body); err != nil {
+		writeOpenAIProtocolValidationError(c, err, false)
+		return nil, err
+	} else if changed {
+		body = normalized
+		chatReq.ReasoningEffort = gjson.GetBytes(body, "reasoning_effort").String()
+	}
 	if err := validateGPT61CompatRequest(body, upstreamModel); err != nil {
 		writeOpenAIProtocolValidationError(c, err, false)
 		return nil, err
@@ -786,6 +799,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			diagnosticBody = nativeChat.searchReplay.body
 		}
 		appendOpenAIResponsesValidationDiagnostic(c, account, diagnosticBody, respBody, resp, diagnosticUpstreamAttempt)
+		if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorChat); partial != nil {
+			_ = resp.Body.Close()
+			stampOpenAIModelErrorPartialResult(c, partial, responsesBody, originalModel, billingModel, upstreamModel, clientStream, startTime)
+			return partial, err
+		}
 		if nativeChat.rejectedFallback(ctx, c, resp.StatusCode, respBody, completeErrorBody) {
 			_ = resp.Body.Close()
 			continue
@@ -1086,6 +1104,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	var replayGuard openAIResponseReplayGuard
 	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, &replayGuard)
+	if priorModels.billing.overloaded {
+		usage = priorModels.billing.metered
+	}
 	partialResult := func() *OpenAIForwardResult {
 		responseID := ""
 		if finalResponse != nil {
@@ -1158,7 +1179,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		if replayGuard.CanReplay(c) && shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+		message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payload, message, priorModels.billing.diagnostic(false))
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
 			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorChat)
 			return partialResult(), fmt.Errorf("upstream model unavailable")
@@ -1299,9 +1320,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 	var usage OpenAIUsage
 	usageSource := OpsReplayUsageAbsent
+	billing := newOpenAIOverloadBilling(account)
 	var streamedBilling strings.Builder
 	var firstTokenMs *int
-	firstChunk := true
 	lastVisibleAt := time.Now()
 	grokDeadlineWarned := false
 	lastGrokProgressMinute := 0
@@ -1319,8 +1340,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	var streamNonFailoverErr error
 	terminalEventType := ""
 	responseID := ""
-	var pendingBareParameterError []byte
-	settlingBareParameterError := false
+	var pendingBareError []byte
+	var overloadTimer *time.Timer
+	var overloadClosed chan struct{}
+	defer func() {
+		if overloadTimer != nil && !overloadTimer.Stop() {
+			<-overloadClosed
+		}
+	}()
+	settlingBareError := false
 	oauthStream := isCodexOAuthAccount(account)
 	streamReadFailureCode := ""
 	streamReadRetryRequested := false
@@ -1360,7 +1388,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		observer = beginUpstreamResponseModelObservation(c)
 	}
 
-	scanner := s.newUpstreamSSEScanner(resp.Body)
+	scanner := s.newUpstreamSSEScanner(resp.Body, resp.Header)
 
 	streamInterval := s.codexStreamIdleTimeout(account)
 	grokStream := account != nil && account.IsGrok()
@@ -1393,11 +1421,28 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		intervalCh = intervalTicker.C
 	}
 
-	resultWithUsage := func() *OpenAIForwardResult {
+	prepareUsage := func() {
+		if billing.overloaded {
+			if usageSource == OpsReplayUsageEstimated {
+				return
+			}
+			usage = billing.metered
+			if billing.skipEstimate() {
+				return
+			}
+		}
 		hadTokens := openAIUsageHasTokens(&usage)
 		applyEstimatedOpenAIUsageIfMissing(&usage, originalModel, requestBody, streamedBilling.String())
 		if !hadTokens && openAIUsageHasTokens(&usage) {
 			usageSource = OpsReplayUsageEstimated
+		}
+	}
+	resultWithUsage := func() *OpenAIForwardResult {
+		prepareUsage()
+		if billing.skipEstimate() {
+			// Every settlement path, including asynchronous retries, requires
+			// a result. Do not enqueue a per-request fee for an empty overload.
+			return nil
 		}
 		out := &OpenAIForwardResult{
 			RequestID:                     requestID,
@@ -1421,6 +1466,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 	observeReplayState := func(payload []byte, eventType string) {
 		replayGuard.Observe(payload, eventType)
+		if !settlingBareError {
+			billing.observe(payload, eventType)
+		}
 		s.parseSSEUsageBytesWithType(payload, eventType, &usage)
 		if strings.Contains(string(payload), `"usage"`) {
 			if _, ok := extractOpenAIUsageFromJSONBytes(payload); ok {
@@ -1435,12 +1483,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	processDataLine := func(payload string) bool {
 		rawPayload := []byte(payload)
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
-		if firstChunk {
-			firstChunk = false
-			if !grokStream {
-				ms := int(time.Since(startTime).Milliseconds())
-				firstTokenMs = &ms
-			}
+		if !billing.enabled && !grokStream && firstTokenMs == nil {
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
 		}
 		if countSearch {
 			searchCount += countGrokNativeSearchCallsInSSEDataDedup([]byte(payload), streamSearchSeen)
@@ -1449,19 +1494,33 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 
 		var event apicompat.ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			if oauthStream {
-				// A typed decoder failure cannot erase valid raw evidence of work.
-				observeReplayState([]byte(payload), effectiveOpenAISSEEventType([]byte(payload), ""))
+			eventType := effectiveOpenAISSEEventType(rawPayload, "")
+			if billing.enabled && (eventType == "error" || eventType == "response.failed") && isOpenAIUpstreamCapacityShedEvent(rawPayload) {
+				// Invalid counters must not turn a valid overload envelope into
+				// an ordinary interrupted stream eligible for estimation.
+				event = apicompat.ResponsesStreamEvent{Type: eventType}
+			} else {
+				if oauthStream {
+					// A typed decoder failure cannot erase valid raw evidence of work.
+					observeReplayState(rawPayload, eventType)
+				}
+				logger.L().Warn("openai chat_completions stream: failed to parse event",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+				return false
 			}
-			logger.L().Warn("openai chat_completions stream: failed to parse event",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			return false
+		}
+		if billing.enabled && event.Type == "" && gjson.GetBytes(rawPayload, "error").IsObject() && isOpenAIUpstreamCapacityShedEvent(rawPayload) {
+			event.Type = "error"
 		}
 		grokProgress.ObserveEvent(event.Type, []byte(payload))
 		observer.ObserveOpenAI([]byte(payload), event.Type)
 		observeReplayState([]byte(payload), event.Type)
+		if firstTokenMs == nil && billing.effectiveOutput && event.Type != "error" && event.Type != "response.failed" {
+			ms := int(time.Since(startTime).Milliseconds())
+			firstTokenMs = &ms
+		}
 		refusalDetector.ObservePayload([]byte(payload))
 		if grokStream && grokAbortErr == nil && grokChatWindowFuseExceeded(usage, []byte(payload)) {
 			grokAbortErr = fmt.Errorf("%s: %s", grokChatReasoningWindowCode, grokChatReasoningWindowMsg)
@@ -1471,12 +1530,26 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			_, _ = streamedBilling.WriteString(event.Delta)
 		}
 
-		if !settlingBareParameterError && shouldStageOpenAICompatParameterError(account, rawPayload) {
-			pendingBareParameterError = append(pendingBareParameterError[:0], rawPayload...)
+		// A bare overload can be paired with a metered response.failed.
+		// Reuse the bounded staging and EOF/timeout handling for that pair.
+		stageOverload := billing.overloaded && event.Type == "error" && len(rawPayload) <= 64*1024
+		if !settlingBareError && (stageOverload || shouldStageOpenAICompatParameterError(account, rawPayload)) {
+			pendingBareError = append(pendingBareError[:0], rawPayload...)
+			if stageOverload && overloadTimer == nil {
+				// The provider may keep sending heartbeats instead of closing the
+				// stream. Bound the wait for a paired terminal even with idle checks
+				// disabled. Join the closer before returning ownership to the caller.
+				stream := resp.Body
+				overloadClosed = make(chan struct{})
+				overloadTimer = time.AfterFunc(openAIWSErrorSettlementTimeout, func() {
+					defer close(overloadClosed)
+					_ = stream.Close()
+				})
+			}
 			return false
 		}
 		if strings.TrimSpace(event.Type) != "error" && isOpenAICompatResponsesTerminalEvent(event.Type) {
-			pendingBareParameterError = nil
+			pendingBareError = nil
 		}
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
@@ -1541,7 +1614,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return true
 			}
 			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
-			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+			if billing.overloaded {
+				prepareUsage()
+			}
+			message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payloadBytes, message, billing.diagnostic(usageSource == OpsReplayUsageEstimated))
 			if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 				if !clientDisconnected {
 					s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorChat)
@@ -1834,22 +1910,22 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		return nil
 	}
-	settleBareParameterError := func() bool {
-		if len(pendingBareParameterError) == 0 {
+	settleBareError := func() bool {
+		if len(pendingBareError) == 0 {
 			return false
 		}
-		payload := pendingBareParameterError
-		pendingBareParameterError = nil
-		settlingBareParameterError = true
+		payload := pendingBareError
+		pendingBareError = nil
+		settlingBareError = true
 		if c.Request.Context().Err() != nil {
 			clientDisconnected = true
 		}
-		defer func() { settlingBareParameterError = false }()
+		defer func() { settlingBareError = false }()
 		processDataLine(string(payload))
 		return true
 	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
-		if settleBareParameterError() {
+		if settleBareError() {
 			return finalizeStream()
 		}
 		streamReadFailureCode = OpenAIUpstreamStreamTruncatedCode
@@ -1874,7 +1950,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				observeReplayState(payload, effectiveOpenAISSEEventType(payload, frame.EventType))
 			}
 		}
-		if settleBareParameterError() {
+		if settleBareError() {
 			return finalizeStream()
 		}
 		handleScanErr(err)
@@ -2118,7 +2194,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}
-			if settleBareParameterError() {
+			if settleBareError() {
 				return finalizeStream()
 			}
 			logger.L().Warn("openai chat_completions stream: data interval timeout",

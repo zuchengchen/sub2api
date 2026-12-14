@@ -90,6 +90,34 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 	return delay
 }
 
+// Share the overload sleep budget across account selections. Pool retries
+// and OAuth windows can otherwise restart a full backoff for each account.
+// A longer provider hint is never shortened to fit the remaining budget.
+type openAIOverloadWaitBudget struct {
+	waited  time.Duration
+	retries int
+}
+
+func (b *openAIOverloadWaitBudget) reserve(ctx context.Context, failure *service.UpstreamFailoverError, attempt int) bool {
+	if !failure.IsOpenAICapacityShed() {
+		return true
+	}
+	delay := sameAccountRetryDelayFor(failure, attempt)
+	if ctx.Err() != nil || b.retries >= 2 || delay < failure.UpstreamRetryAfter || delay > maxRequestScopedRetryDelay-b.waited {
+		return false
+	}
+	next := time.Now().Add(delay)
+	if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
+		return false
+	}
+	if deadline := failure.SameAccountRetryDeadline; !deadline.IsZero() && !next.Before(deadline) {
+		return false
+	}
+	b.retries++
+	b.waited += delay
+	return true
+}
+
 // wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth
 // 429 deadline or a request-scoped transient failure may use the existing
 // retry budget. The caller checks that the current turn can be replayed.

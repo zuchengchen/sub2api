@@ -2884,6 +2884,14 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	if account == nil {
 		return false
 	}
+	// Some streaming adapters report the wrapped failure after writing to
+	// the client. Apply the same attribution rule as the failover loop.
+	if !success && len(observedErr) > 0 {
+		var failure *UpstreamFailoverError
+		if errors.As(observedErr[0], &failure) && !failure.ShouldReportAccountScheduleFailure() {
+			return false
+		}
+	}
 	accountID := account.ID
 	healthTripped := false
 	if s != nil && s.rateLimitService != nil {

@@ -1942,6 +1942,9 @@ func TestGPT61SolRejectsDisabledReasoningBeforeForwarding(t *testing.T) {
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
 		account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
+		if gjson.GetBytes(body, "reasoning_effort").Str == "none" {
+			account.Credentials["base_url"] = "https://compat.example"
+		}
 		svc := &OpenAIGatewayService{cfg: &config.Config{}}
 		_, err := svc.forwardAsRawChatCompletions(context.Background(), c, account, body, "")
 		require.Error(t, err)
@@ -1994,6 +1997,9 @@ func TestGPT61SolOnlyChatFallbackRejectsToolsAndDisabledReasoning(t *testing.T) 
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
 			account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Credentials: map[string]any{"model_mapping": map[string]any{"public": "gpt-6.1-sol"}}}
+			if gjson.Get(body, "reasoning.effort").Str == "none" {
+				account.Credentials["base_url"] = "https://compat.example"
+			}
 			svc := &OpenAIGatewayService{cfg: &config.Config{}}
 			var err error
 			if responses {
@@ -2004,6 +2010,57 @@ func TestGPT61SolOnlyChatFallbackRejectsToolsAndDisabledReasoning(t *testing.T) 
 			require.Error(t, err)
 			require.Equal(t, http.StatusBadRequest, rec.Code)
 			require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
+		}
+	}
+}
+
+func TestGPT61SolAPIKeyExplicitReasoningEffortNone(t *testing.T) {
+	for _, tc := range []struct{ protocol, body string }{
+		{"chat/completions", `{"model":"public","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`},
+		{"responses", `{"model":"public","reasoning":{"effort":"none"},"input":"hi"}`},
+		{"messages", `{"model":"public","output_config":{"effort":"none"},"messages":[{"role":"user","content":"hi"}],"max_tokens":100}`},
+	} {
+		for _, provider := range []string{"official", "compatible"} {
+			t.Run(tc.protocol+"/"+provider, func(t *testing.T) {
+				body := []byte(tc.body)
+				rec := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(rec)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+tc.protocol, bytes.NewReader(body))
+				account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1, Credentials: map[string]any{
+					"api_key": "fixture-key", "model_mapping": map[string]any{"public": "gpt-6.1-sol"},
+				}}
+				if provider == "compatible" {
+					account.Credentials["base_url"] = "https://compat.example"
+				}
+				upstream := &httpUpstreamRecorder{resp: newOpenAIRejectedFieldTestResponse(http.StatusOK, `{"id":"chat_1","model":"gpt-6.1-sol","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":1}}`)}
+				svc := newOpenAIRejectedFieldTestService(upstream)
+				var result *OpenAIForwardResult
+				var err error
+				switch tc.protocol {
+				case "chat/completions":
+					result, err = svc.forwardAsRawChatCompletions(c.Request.Context(), c, account, body, "")
+				case "responses":
+					result, err = svc.forwardResponsesViaRawChatCompletions(c.Request.Context(), c, account, body, time.Now())
+				case "messages":
+					result, err = svc.forwardAnthropicViaRawChatCompletions(c.Request.Context(), c, account, body, "")
+				}
+				require.Equal(t, tc.body, string(body))
+				if provider == "compatible" {
+					require.ErrorContains(t, err, "does not support reasoning effort")
+					require.Nil(t, result)
+					require.Equal(t, http.StatusBadRequest, rec.Code)
+					require.Empty(t, upstream.requests)
+					return
+				}
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Len(t, upstream.requests, 1)
+				require.Equal(t, "api.openai.com", upstream.lastReq.URL.Hostname())
+				require.Equal(t, "gpt-6.1-sol", gjson.GetBytes(upstream.lastBody, "model").Str)
+				require.Equal(t, "low", gjson.GetBytes(upstream.lastBody, "reasoning_effort").Str)
+				require.NotNil(t, result.ReasoningEffort)
+				require.Equal(t, "low", *result.ReasoningEffort)
+			})
 		}
 	}
 }

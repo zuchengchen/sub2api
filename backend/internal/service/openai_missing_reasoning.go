@@ -276,7 +276,7 @@ func openAIResponsesJSONFailureSplit(header http.Header, maxLine int, next bufio
 				if !atEOF {
 					return 0, nil, nil
 				}
-				if openAIMissingReasoningItemID(body) != "" {
+				if openAIMissingReasoningItemID(body) != "" || isOpenAIUpstreamCapacityShedEvent(body) {
 					if gjson.GetBytes(body, "type").Str != "response.failed" {
 						body, _ = sjson.SetBytes(body, "type", "error")
 					}

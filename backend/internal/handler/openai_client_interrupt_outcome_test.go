@@ -38,3 +38,12 @@ func TestNativeReasoningReplayWSClientInterruptedIsInternalOnly(t *testing.T) {
 	require.NotContains(t, string(raw), "ClientInterrupted")
 	require.NotContains(t, string(raw), "client_interrupted")
 }
+
+func TestSchedulingOverloadIsNeutralWithRealUsage(t *testing.T) {
+	result := &service.OpenAIForwardResult{OpenAIWSMode: true, ProviderOverloaded: true, UpstreamTerminalEvent: "response.failed", Usage: service.OpenAIUsage{InputTokens: 37}}
+	require.False(t, openAIForwardHasSchedulingSample(result))
+	require.False(t, openAIForwardSucceededForScheduling(result))
+	require.Equal(t, 37, result.Usage.InputTokens)
+	result.ProviderOverloaded = false
+	require.True(t, openAIForwardHasSchedulingSample(result))
+}

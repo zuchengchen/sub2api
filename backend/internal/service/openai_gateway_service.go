@@ -295,7 +295,10 @@ type OpenAIForwardResult struct {
 	// matching accepted ACK plus valid terminal, with no protocol failure.
 	// It is an internal attribution marker, never a client-provided field.
 	ClientInterrupted bool `json:"-"`
-	ImageCount        int
+	// ProviderOverloaded identifies a capacity failure on this turn. It is
+	// neutral for account health even when the provider billed the attempt.
+	ProviderOverloaded bool `json:"-"`
+	ImageCount         int
 	// ImageEndpoint 标记请求来自专用图片端点；分组 image_count_billing 开关
 	// 只对这类请求生效，混合 Responses/Chat/WS 请求仍按 token 计费。
 	ImageEndpoint      bool

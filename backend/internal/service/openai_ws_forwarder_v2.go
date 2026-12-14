@@ -437,6 +437,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		ForceNewConn:       forceNewConn,
 		ProxyURL:           proxyURL,
 	}
+	if !cookieWS {
+		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL)
+	}
 	if !cookieWS && len(unauthorizedAttempt) != 0 {
 		acquireRequest.captureUnauthorizedAttempt = unauthorizedAttempt[0]
 	}
@@ -820,6 +823,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// output_item.done / delta 事件里。与 HTTP SSE 路径共用同一套补全逻辑。
 	terminalOutput := newResponsesTerminalOutputCollector()
 	var firstTokenMs *int
+	var observedFirstOutput bool
 	upstreamOutputStarted := false
 	responseID := ""
 	boundHTTPResponseID := ""
@@ -1313,6 +1317,9 @@ readLoop:
 			responseID = eventResponseID
 		}
 
+		if !observedFirstOutput {
+			observedFirstOutput = observeOpenAIWSFirstOutput(eventType, message, time.Since(startTime))
+		}
 		isTokenEvent := isOpenAIWSTokenEvent(eventType)
 		if isTokenEvent {
 			tokenEventCount++
@@ -1378,7 +1385,7 @@ readLoop:
 		} else {
 			observeOpenAIImageOutputModel(c, message)
 		}
-		if normalized, changed := normalizeOpenAIModelUnavailableClientEvent(clientMessage); changed {
+		if normalized, changed := normalizeOpenAIParameterErrorClientEvent(clientMessage); changed {
 			clientMessage = normalized
 		}
 		if eventType == "error" || eventType == "response.failed" {

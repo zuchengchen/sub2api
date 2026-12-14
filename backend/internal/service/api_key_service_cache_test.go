@@ -496,6 +496,58 @@ func TestAPIKeyService_GetByKey_UsesL1Cache(t *testing.T) {
 	require.Equal(t, int32(1), atomic.LoadInt32(&calls))
 }
 
+func TestAPIKeySchedulingConcurrencyAuthCacheL1(t *testing.T) {
+	ctx := t.Context()
+	const key = "synthetic-key-limit"
+	limit := 2
+	repo := &authRepoStub{getByKeyForAuth: func(context.Context, string) (*APIKey, error) {
+		return &APIKey{
+			ID: 31, UserID: 2, Status: StatusActive, Concurrency: limit, CurrentConcurrency: 9,
+			User: &User{ID: 2, Status: StatusActive, Concurrency: 8},
+		}, nil
+	}}
+	svc := NewAPIKeyService(repo, nil, nil, nil, nil, nil, &config.Config{
+		APIKeyAuth: config.APIKeyAuthCacheConfig{L1Size: 1000, L1TTLSeconds: 60},
+	})
+	require.NotNil(t, svc.authCacheL1)
+	t.Cleanup(svc.authCacheL1.Close)
+	cacheKey := svc.authCacheKey(key)
+	// v29 stored only the user's limit. Its missing key limit cannot mean unlimited.
+	svc.setAuthCacheL1(cacheKey, &APIKeyAuthCacheEntry{Snapshot: &APIKeyAuthSnapshot{
+		Version: 29, APIKeyID: 31, UserID: 2, User: APIKeyAuthUserSnapshot{ID: 2, Concurrency: 99},
+	}})
+	svc.authCacheL1.Wait()
+	_, ok := svc.authCacheL1.Get(cacheKey)
+	require.True(t, ok)
+
+	read := func(wantLimit int, wantLookups uint64) {
+		t.Helper()
+		got, err := svc.GetByKey(ctx, key)
+		require.NoError(t, err)
+		require.Equal(t, wantLimit, got.Concurrency)
+		require.Equal(t, 8, got.User.Concurrency)
+		require.Zero(t, got.CurrentConcurrency)
+		require.Equal(t, wantLookups, svc.AuthLookupMetrics().Total)
+	}
+	read(2, 1)
+	svc.authCacheL1.Wait()
+	limit = 0
+	read(2, 1)
+	svc.InvalidateAuthCacheByKey(ctx, key)
+	svc.authCacheL1.Wait()
+	read(0, 2)
+	svc.authCacheL1.Wait()
+	read(0, 2)
+
+	// On a rollback, newer versions must also miss rather than be partially applied.
+	got, used, err := svc.applyAuthCacheEntry(key, &APIKeyAuthCacheEntry{Snapshot: &APIKeyAuthSnapshot{
+		Version: apiKeyAuthSnapshotVersion + 1, APIKeyID: 31,
+	}})
+	require.NoError(t, err)
+	require.False(t, used)
+	require.Nil(t, got)
+}
+
 func TestAPIKeyService_InvalidateAuthCacheByUserID(t *testing.T) {
 	cache := &authCacheStub{}
 	repo := &authRepoStub{

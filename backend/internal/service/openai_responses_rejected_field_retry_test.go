@@ -270,17 +270,18 @@ func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyNormalizesExactNullConten
 	}
 }
 
-func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRemovesExactReasoningContentAboveMaximumZero(t *testing.T) {
+func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsLossyReasoningRetry(t *testing.T) {
 	body := []byte(`{"input":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"remove"}],"summary":[]},{"type":"message","content":[{"type":"input_text","text":"keep"}]}]}`)
 	responseBody := []byte(`{"error":{"code":"array_above_max_length","message":"Invalid 'input[0].content': array too long. Expected an array with maximum length 0, but got an array with length 1 instead.","param":"input[0].content","type":"invalid_request_error"}}`)
 
 	retryBody, reason, changed, err := normalizeOpenAIResponsesRejectedFieldRetryBody(http.StatusBadRequest, body, responseBody)
 
 	require.NoError(t, err)
-	require.True(t, changed)
-	require.Equal(t, "indexed reasoning content maximum-length rejection", reason)
-	require.False(t, gjson.GetBytes(retryBody, "input.0.content").Exists())
-	require.Equal(t, "keep", gjson.GetBytes(retryBody, "input.1.content.0.text").String())
+	require.False(t, changed)
+	require.Empty(t, reason)
+	require.Nil(t, retryBody)
+	require.Equal(t, "remove", gjson.GetBytes(body, "input.0.content.0.text").String())
+	require.Equal(t, "keep", gjson.GetBytes(body, "input.1.content.0.text").String())
 }
 
 func TestNormalizeOpenAIResponsesRejectedFieldRetryBodyRejectsUnsafeReasoningMaximumZeroMutations(t *testing.T) {
@@ -718,7 +719,7 @@ func TestOpenAIGatewayService_APIKeyPreservesIndexedNamespacesBeforeFirstForward
 	require.Equal(t, "remove-second", gjson.GetBytes(upstream.bodies[0], "input.1.namespace").String())
 }
 
-func TestOpenAIGatewayServiceProactivelyStripsCrossProviderReasoningContent(t *testing.T) {
+func TestOpenAIGatewayServicePreservesCompatibleProviderReasoningContent(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","stream":false,"store":true,"input":[` +
 		`{"type":"message","role":"user","content":"one"},` +
 		`{"type":"message","role":"assistant","content":"two"},` +
@@ -740,9 +741,9 @@ func TestOpenAIGatewayServiceProactivelyStripsCrossProviderReasoningContent(t *t
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Len(t, upstream.bodies, 1, "reasoning content should be normalized before the first upstream request")
+	require.Len(t, upstream.bodies, 1)
 	require.Equal(t, "reasoning", gjson.GetBytes(upstream.bodies[0], "input.5.type").String())
-	require.False(t, gjson.GetBytes(upstream.bodies[0], "input.5.content").Exists())
+	require.Equal(t, "remove", gjson.GetBytes(upstream.bodies[0], "input.5.content.0.text").String())
 	require.Equal(t, "keep", gjson.GetBytes(upstream.bodies[0], "input.5.summary.0.text").String())
 }
 
