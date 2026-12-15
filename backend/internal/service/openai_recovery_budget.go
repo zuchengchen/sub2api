@@ -168,6 +168,7 @@ func beginOpenAIRecoverySend(ctx context.Context) error {
 		return &stopped
 	}
 	b.sends++
+	recordOpenAIBusinessSend(b.sends, b.failure != nil)
 	return nil
 }
 

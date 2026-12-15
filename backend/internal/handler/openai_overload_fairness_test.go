@@ -142,3 +142,36 @@ func TestOpenAIOverloadFairnessRenewalRequiresRecentIndependentAccounts(t *testi
 		require.True(t, g.lanes[hot].until.After(time.Now()), "fresh independent overload can reopen the lane")
 	})
 }
+
+func TestOpenAIOverloadFairnessReportsQueueWithoutInfoLogs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &OpenAIGatewayHandler{}
+		hot := overloadRoute{37, "gpt-a", "chat"}
+		budget := &openAIOverloadWaitBudget{}
+		before := service.SnapshotGatewayRecovery()
+		released, ok := h.admitOverload(t.Context(), hot, 1, budget, nil, nil)
+		require.False(t, released)
+		require.True(t, ok)
+		a, b := pressureAccount(1, "synthetic-one"), pressureAccount(2, "synthetic-two")
+		for _, account := range []*service.Account{a, b, a, b} {
+			h.pressure.observe(hot, account, true, false)
+		}
+		released, ok = h.admitOverload(t.Context(), hot, 1, budget, nil, nil)
+		require.True(t, released)
+		require.True(t, ok)
+		budget.ChargeQueue(budget.QueueAllowance(time.Now()))
+		released, ok = h.admitOverload(t.Context(), hot, 1, budget, nil, nil)
+		require.True(t, released)
+		require.False(t, ok)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		released, ok = h.admitOverload(ctx, hot, 1, budget, nil, nil)
+		require.True(t, released)
+		require.False(t, ok)
+		after := service.SnapshotGatewayRecovery()
+		for _, key := range []string{"queue_admitted", "queue_denied", "queue_canceled"} {
+			require.Equal(t, uint64(1), after[key]-before[key], key)
+		}
+		require.Equal(t, uint64(overloadProbeInterval.Microseconds()), after["queue_wait_us"]-before["queue_wait_us"])
+	})
+}

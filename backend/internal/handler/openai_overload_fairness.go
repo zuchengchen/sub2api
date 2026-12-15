@@ -309,11 +309,13 @@ func (h *OpenAIGatewayHandler) admitOverload(ctx context.Context, route overload
 	start := time.Now()
 	released, ok := h.pressure.wait(ctx, route, user, b, release)
 	if released {
+		elapsed := time.Since(start)
+		service.RecordOpenAIOverloadQueue(elapsed, ok, ctx.Err() != nil)
 		if ok && release != nil {
 			b.permit = route
 		}
 		if log != nil {
-			log.Info("openai.overload_queue", zap.Int64("group_id", route.group), zap.String("protocol", route.protocol), zap.Duration("wait", time.Since(start)), zap.Bool("admitted", ok))
+			log.Info("openai.overload_queue", zap.Int64("group_id", route.group), zap.String("protocol", route.protocol), zap.Duration("wait", elapsed), zap.Bool("admitted", ok))
 		}
 	}
 	return released, ok

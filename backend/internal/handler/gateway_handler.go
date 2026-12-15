@@ -1674,6 +1674,7 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 	balance, err := h.userService.UsageBalance(ctx, subject.UserID)
 	if err != nil {
 		status, kind := usageBalanceFailure(ctx, err)
+		service.RecordUsageBalanceFailure(kind)
 		logger.FromContext(ctx).Warn("gateway.usage_balance_read_failed", zap.String("stage", "user_balance"), zap.String("cause", kind), zap.Int("status", status))
 		if status == http.StatusUnauthorized {
 			h.errorResponse(c, status, "authentication_error", userfacing.InvalidAPIKey)
