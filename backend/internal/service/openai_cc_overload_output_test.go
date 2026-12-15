@@ -5,7 +5,6 @@ package service
 import (
 	"errors"
 	"io"
-	"net/http"
 	"strings"
 	"testing"
 
