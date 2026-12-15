@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 
 import AccountsView from '../AccountsView.vue'
 
@@ -163,8 +163,10 @@ describe('admin AccountsView select all filtered results', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
   })
+  enableAutoUnmount(afterEach)
 
   it.each([
     { name: 'keeps only failed accounts selected', result: { total: 3, success: 2, failed: 1, errors: [{ account_id: 2, error: 'no refresh token available' }] }, expectedIds: [2] },
@@ -191,10 +193,10 @@ describe('admin AccountsView select all filtered results', () => {
       await flushPromises()
       expect(batchRefresh).toHaveBeenLastCalledWith(expectedIds)
     }
-    wrapper.unmount()
   })
 
   it('selects all matching IDs in one commit and clears the selection when filters change', async () => {
+    vi.useFakeTimers()
     const allAccounts = makeAccounts(45)
     listAccounts.mockImplementation(async (_page: number, pageSize: number) => {
       if (pageSize === 1000) {
@@ -233,6 +235,16 @@ describe('admin AccountsView select all filtered results', () => {
 
     expect(wrapper.get('[data-test="selected-count"]').text()).toBe('0')
     expect(wrapper.get('[data-test="all-results-selected"]').text()).toBe('false')
+
+    // Selection clears immediately. Complete the debounced table reload
+    // while this test still owns the list mock.
+    expect(listAccounts).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(300)
+    await flushPromises()
+    expect(listAccounts).toHaveBeenCalledTimes(3)
+    expect(listAccounts).toHaveBeenLastCalledWith(1, 50,
+      expect.objectContaining({ lite: '1', include_scheduler_score: '0' }), expect.any(Object))
+    expect(wrapper.get('[data-test="selected-count"]').text()).toBe('0')
   })
 
   it('keeps the original page selection when loading all results fails', async () => {
