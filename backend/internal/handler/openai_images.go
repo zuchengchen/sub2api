@@ -18,6 +18,11 @@ import (
 	"go.uber.org/zap"
 )
 
+func imagesOverloadTarget(group *int64, account *service.Account, model, channelMappedModel string) overloadRoute {
+	target := service.ResolveOpenAIImagesUpstreamModel(account, model, channelMappedModel)
+	return overloadResolvedTarget(group, account, target, "images")
+}
+
 // Images handles OpenAI Images API requests.
 // POST /v1/images/generations
 // POST /v1/images/edits
@@ -271,7 +276,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			return
 		}
 
-		pressureRoute := overloadTarget(apiKey.GroupID, account, routingModel, "images", false)
+		pressureRoute := imagesOverloadTarget(apiKey.GroupID, account, parsed.Model, channelMapping.MappedModel)
 		if reselect, ok := h.admitOverload(c.Request.Context(), pressureRoute, apiKey.UserID, &overloadWait, accountReleaseFunc, reqLog); !ok {
 			h.overloadTimeout(c, streamStarted, false)
 			return
