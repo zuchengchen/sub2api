@@ -81,3 +81,36 @@ func TestOpenAIRecoveryRetryHintCannotWrap(t *testing.T) {
 		require.Equal(t, time.Nanosecond, delay)
 	}
 }
+
+func TestOpenAIRecoveryAuthResendAndPrewarm(t *testing.T) {
+	require.True(t, openAIWSNonGeneratingPrewarm([]byte(`{"generate":false,"input":[]}`)))
+	for _, frame := range []string{
+		`{"generate":true,"input":"billable","request_kind":"prewarm"}`,
+		`{"generate":"false","input":[]}`,
+		`{"generate":false,"generate":true,"input":[]}`,
+		`{"generate":false,"input":[{"type":"function_call_output"}]}`,
+		`{"generate":false,"input":[],"previous_response_id":"resp_synthetic"}`,
+		`{"client_metadata":{"request_kind":"prewarm"},"input":[]}`,
+	} {
+		require.False(t, openAIWSNonGeneratingPrewarm([]byte(frame)), frame)
+	}
+	original, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b := &OpenAIRecoveryBudget{}
+	ctx := context.WithoutCancel(b.Bind(original))
+	f := &UpstreamFailoverError{StatusCode: 429}
+	require.NoError(t, beginOpenAIRecoverySend(ctx))
+	for range 2 {
+		require.True(t, b.ReserveRetry(ctx, f, 0))
+		require.NoError(t, beginOpenAIRecoverySend(ctx))
+	}
+	require.NoError(t, checkOpenAIAuthResend(ctx))
+	require.Equal(t, 3, OpenAIRecoveryAttempt(ctx))
+	b.deadline = time.Now()
+	var denial *UpstreamFailoverError
+	require.ErrorAs(t, checkOpenAIAuthResend(ctx), &denial)
+	require.True(t, denial.RecoveryDenied)
+	require.False(t, denial.ShouldRetryNextAccount())
+	cancel()
+	require.ErrorIs(t, checkOpenAIAuthResend(ctx), context.Canceled)
+}

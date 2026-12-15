@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -271,11 +272,15 @@ type OpsStreamError struct {
 }
 
 const maxOpsStreamErrorsPerRequest = 64
+const opsWSErrorLockKey = "ops_ws_error_mutex"
 
 // BeginOpsStreamTurn scopes first-wins deduplication to one WebSocket turn.
 func BeginOpsStreamTurn(c *gin.Context, turn int) {
 	if c == nil || turn <= 0 {
 		return
+	}
+	if turn == 1 {
+		c.Set(opsWSErrorLockKey, new(sync.Mutex))
 	}
 	c.Set(OpsStreamTurnKey, turn)
 	c.Set(openAIClientCancelBillingKey, nil)
@@ -321,7 +326,20 @@ func MarkOpsStreamErrorValue(c *gin.Context, streamErr OpsStreamError) {
 	markOpsStreamError(c, streamErr)
 }
 
+// MarkOpsRejectedWSFrame records a pre-admission failure independently from
+// the in-flight response. A concurrent control frame is never a new billable turn.
+func MarkOpsRejectedWSFrame(c *gin.Context, turn int, streamErr OpsStreamError) {
+	if turn <= 0 || !streamErr.RequestScoped {
+		return
+	}
+	markOpsStreamErrorAt(c, streamErr, turn)
+}
+
 func markOpsStreamError(c *gin.Context, streamErr OpsStreamError) {
+	markOpsStreamErrorAt(c, streamErr, 0)
+}
+
+func markOpsStreamErrorAt(c *gin.Context, streamErr OpsStreamError, rejectedTurn int) {
 	if c == nil {
 		return
 	}
@@ -333,15 +351,24 @@ func markOpsStreamError(c *gin.Context, streamErr OpsStreamError) {
 	}
 	snapshotOpsStreamErrorContext(c, &streamErr)
 	if GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
-		if value, ok := c.Get(OpsStreamTurnKey); ok {
-			streamErr.Turn, _ = value.(int)
+		if v, ok := c.Get(opsWSErrorLockKey); ok {
+			if mu, ok := v.(*sync.Mutex); ok {
+				mu.Lock()
+				defer mu.Unlock()
+			}
+		}
+		streamErr.Turn = c.GetInt(OpsStreamTurnKey)
+		if rejectedTurn > 0 {
+			streamErr.Turn = rejectedTurn
 		}
 		var errorsForRequest []OpsStreamError
 		if value, ok := c.Get(OpsStreamErrorsKey); ok {
 			errorsForRequest, _ = value.([]OpsStreamError)
 		}
-		if len(errorsForRequest) > 0 && errorsForRequest[len(errorsForRequest)-1].Turn == streamErr.Turn {
-			return
+		for i := len(errorsForRequest) - 1; i >= 0; i-- {
+			if errorsForRequest[i].Turn == streamErr.Turn {
+				return
+			}
 		}
 		errorsForRequest = append(errorsForRequest, streamErr)
 		if len(errorsForRequest) > maxOpsStreamErrorsPerRequest {

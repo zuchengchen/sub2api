@@ -1514,7 +1514,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
-		if !openAIWSBridgePrewarm(upstreamPayload, true) {
+		if !openAIWSNonGeneratingPrewarm(upstreamPayload) {
 			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
 				return nil, blocked
 			}

@@ -138,6 +138,14 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 			attemptedAccount = snapshotOpenAIInferenceAttemptAccount(reloadedOwner)
 		}
 	}
+	if !cooldownProbe && (inference || modelRequest) {
+		if blocked := checkOpenAIAuthResend(retry.Context()); blocked != nil {
+			if retry.Body != nil {
+				_ = retry.Body.Close()
+			}
+			return nil, blocked
+		}
+	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
 	if err != nil || !isOpenAIHTTPAuthRejection(response) {
 		return response, err
@@ -187,6 +195,14 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 			_ = retry.Body.Close()
 		}
 		return nil, fmt.Errorf("OpenAI cooldown auth probe proxy changed during recovery")
+	}
+	if !cooldownProbe && (inference || modelRequest) {
+		if blocked := checkOpenAIAuthResend(retry.Context()); blocked != nil {
+			if retry.Body != nil {
+				_ = retry.Body.Close()
+			}
+			return nil, blocked
+		}
 	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
 	if err == nil && responses && isOpenAIHTTPAuthRejection(response) && sameOpenAIResponsesAuthAttempt(retry, response.Request, "Bearer "+token) {

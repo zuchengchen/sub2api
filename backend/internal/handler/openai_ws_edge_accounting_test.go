@@ -187,3 +187,27 @@ func TestOpenAIWSEdgeAuditContinuationAcrossRetries(t *testing.T) {
 		require.Equal(t, i+1, e.Turn)
 	}
 }
+
+func TestOpenAIWSEdgeRejectedFrameDoesNotAdvanceActiveTurn(t *testing.T) {
+	c, _ := newOpenAIResponsesFailoverTestContext(t, t.Context())
+	service.SetOpenAIClientTransport(c, service.OpenAIClientTransportWS)
+	service.BeginOpsStreamTurn(c, 1)
+	var turns openAIWSAuditTurns
+	turns.resume()
+	turns.begin(c, 2)
+	turns.resume()
+	require.Equal(t, 2, turns.frame(c, 1))
+	require.Equal(t, 3, turns.frame(c, 2))
+	service.SetOpsUpstreamError(c, 503, "overload", "")
+	key := &service.APIKey{Group: &service.Group{Platform: service.PlatformOpenAI}}
+	err := rejectOpenAIGroupClaudeWS(c, nil, key, turns.frame(c, 2), []string{"anthropic/claude-opus-5.5"})
+	require.Error(t, err)
+	require.Equal(t, 2, c.GetInt(service.OpsStreamTurnKey))
+	service.MarkOpsStreamFailure(c, "upstream_error", "server_is_overloaded", "overload", 503)
+	events := service.GetOpsStreamErrors(c)
+	require.Len(t, events, 2)
+	require.Equal(t, 3, events[0].Turn)
+	require.True(t, events[0].RequestScoped)
+	require.Equal(t, 2, events[1].Turn)
+	require.Equal(t, 503, events[1].UpstreamStatus)
+}

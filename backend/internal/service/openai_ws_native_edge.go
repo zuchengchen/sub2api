@@ -197,3 +197,15 @@ func (s *OpenAIGatewayService) nativeOpenAIWSBridgeDenied(ctx context.Context, c
 	}
 	return ""
 }
+
+// A bridge denial is intentionally conservative. A business-attempt
+// exemption requires positive evidence, independent of client metadata.
+func openAIWSNonGeneratingPrewarm(body []byte) bool {
+	root := parseRawJSONView(body)
+	if root.Get("generate").Type != gjson.False {
+		return false
+	}
+	input := root.Get("input")
+	return input.IsArray() && !input.Get("0").Exists() && !root.Get("previous_response_id").Exists() &&
+		!root.Get("conversation").Exists() && openAIUnambiguousJSONObject(body)
+}

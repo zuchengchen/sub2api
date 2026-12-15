@@ -469,8 +469,8 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) WriteFrame(ctx context.Context
 		return errOpenAIWSConnClosed
 	}
 	generation := uint64(0)
-	if msgType == coderws.MessageText && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
-		if !openAIWSBridgePrewarm(payload, true) {
+	if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
+		if !openAIWSNonGeneratingPrewarm(payload) {
 			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
 				return blocked
 			}

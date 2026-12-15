@@ -62,6 +62,14 @@ type OpenAIGatewayHandler struct {
 type openAIWSAuditTurns struct{ local int }
 
 func (a *openAIWSAuditTurns) resume() { a.local = 1 }
+func (a *openAIWSAuditTurns) frame(c *gin.Context, local int) int {
+	current := c.GetInt(service.OpsStreamTurnKey)
+	if local > a.local {
+		return current + 1
+	}
+	return current
+}
+
 func (a *openAIWSAuditTurns) begin(c *gin.Context, local int) {
 	if local <= a.local {
 		return
@@ -4050,7 +4058,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					route = "/v1/live"
 				}
 				candidates := requestmodel.FromBodyCandidates(route, "application/json", payload)
-				return rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, candidates)
+				return rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, auditTurns.frame(c, turn), candidates)
 			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
 				c.Set(contentModerationWSTurnContextKey, turn)
@@ -4076,7 +4084,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = reqModel
 				}
 				candidates := append([]string{model}, requestmodel.FromBodyCandidates("", "application/json", payload)...)
-				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, candidates); err != nil {
+				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, auditTurns.frame(c, turn), candidates); err != nil {
 					return err
 				}
 				if blocked := blockedModelAllowlistCandidate(apiKey.Group, candidates); blocked != "" {
@@ -4094,6 +4102,17 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					writeContentModerationGateWSError(ctx, wsConn, decision)
 					return service.NewOpenAIWSClientCloseError(contentModerationWSCloseStatus(decision), contentModerationWSCloseReason(decision), nil)
 				}
+				// The first frame of a replay is always turn 1 in the new proxy.
+				// Only an actual new business frame starts a fresh allowance.
+				if turn > lastAdmittedTurn {
+					overloadWait.NewTurn()
+					lastAdmittedTurn = turn
+					clear(sameAccountRetryCount)
+					clear(failedAccountIDs)
+					switchCount = 0
+					oauth429FailoverState = service.OpenAIOAuth429FailoverState{}
+					lastFailoverErr = nil
+				}
 				return nil
 			},
 			MapRequestModel: func(turn int, originalModel string) (string, error) {
@@ -4103,7 +4122,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				setOpsRequestContext(c, model, true)
 				// Native ingress resolves the next frame before its BeforeRequest hook.
-				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, turn, []string{model}); err != nil {
+				if err := rejectOpenAIGroupClaudeWS(c, wsConn, apiKey, auditTurns.frame(c, turn), []string{model}); err != nil {
 					return "", err
 				}
 				routeModel := model
@@ -4179,17 +4198,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				// 防御式清理：避免异常路径下旧槽位覆盖导致泄漏。
 				releaseTurnSlots()
-				// The first frame of a replay is always turn 1 in the new proxy.
-				// Only an actual new business frame starts a fresh allowance.
-				if turn > lastAdmittedTurn {
-					overloadWait.NewTurn()
-					lastAdmittedTurn = turn
-					clear(sameAccountRetryCount)
-					clear(failedAccountIDs)
-					switchCount = 0
-					oauth429FailoverState = service.OpenAIOAuth429FailoverState{}
-					lastFailoverErr = nil
-				}
 				route := turnRoute(turn)
 				if _, ok := h.admitOverload(ctx, route, subject.UserID, &overloadWait, nil, reqLog); !ok {
 					return service.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, overloadQueueMessage, errOpenAIWSUserAdmission)

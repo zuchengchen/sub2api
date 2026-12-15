@@ -185,3 +185,32 @@ func OpenAIRecoveryAttempt(ctx context.Context) int {
 	defer b.mu.Unlock()
 	return b.sends
 }
+
+// A rejected bearer did not execute the inference. Rechecking the deadline
+// after reloading/refreshing it must neither count a second execution nor
+// prevent the last allowed attempt from finishing authentication.
+func checkOpenAIAuthResend(ctx context.Context) error {
+	b, _ := ctx.Value(openAIRecoveryKey{}).(*OpenAIRecoveryBudget)
+	if b == nil {
+		return ctx.Err()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.client != nil {
+		if err := b.client.Err(); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	if b.failure != nil && (!b.beforeDeadline(ctx, now) || (b.client != nil && !b.beforeDeadline(b.client, now))) {
+		stopped := *b.failure
+		stopped.RecoveryDenied = true
+		stopped.NextAccountAction = NextAccountStop
+		stopped.RetryableOnSameAccount = false
+		return &stopped
+	}
+	return nil
+}

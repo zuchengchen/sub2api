@@ -92,6 +92,9 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 				t.Run(tc.marker, func(t *testing.T) {
 					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
+					if tc.marker == "interrupted-metered" {
+						f.armBillingRecoveryRestart(t)
+					}
 					var resp *http.Response
 					var err error
 					if tc.decision == "cancel" {
@@ -132,6 +135,9 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 					require.Empty(t, upstream.errorsSnapshot())
 					attempts := upstream.requestsFor(tc.marker)
 					require.Len(t, attempts, 1, "progress forbids retries independently of billing")
+					if tc.marker == "interrupted-metered" {
+						f.restartWithPendingBilling(t, requestID, subscription, cost)
+					}
 					if tc.decision != "success" && tc.decision != "cancel" {
 						terminal := "upstream_truncated"
 						if tc.marker == "interrupted-late" {
@@ -191,6 +197,7 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 						cost += total * 2
 					}
 					if tc.marker == "interrupted-metered" {
+						f.assertBillingRecoveryRestart(t, requestID)
 						upstream.faults.restart()
 						f.assertBillingRecoveryReplay(t, requestID)
 						require.Len(t, f.rows(t, key.ID), paid)
@@ -204,6 +211,7 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 			}
 		})
 	}
+	t.Run("ws_duplicate_terminal", testBillingRecoveryDuplicateTerminal)
 }
 
 // Restart before concurrently submitting the same durable command and the
