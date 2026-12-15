@@ -363,6 +363,7 @@ type APIKeyService struct {
 	authNegativeCacheL1       *ristretto.Cache
 	authCfg                   apiKeyAuthCacheConfig
 	authGroup                 singleflight.Group
+	authEpoch                 [4096]atomic.Uint64
 	authLookupSlots           chan struct{}
 	authLookupTotal           atomic.Uint64
 	authLookupRejected        atomic.Uint64
@@ -877,7 +878,9 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 	}
 	cacheKey := s.authCacheKey(key)
 
-	if entry, ok := s.getAuthCacheEntry(ctx, cacheKey); ok {
+	epoch := s.authCacheEpoch(cacheKey).Load()
+	entry, revision := s.getAuthCacheEntry(ctx, cacheKey, epoch)
+	if s.authCacheEpoch(cacheKey).Load() == epoch {
 		if apiKey, used, err := s.applyAuthCacheEntry(key, entry); used {
 			if err != nil {
 				return nil, fmt.Errorf("get api key: %w", err)
@@ -885,37 +888,35 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 			s.compileAPIKeyIPRules(apiKey)
 			return apiKey, nil
 		}
-	}
 
-	if s.authCfg.singleflight {
-		value, err, _ := s.authGroup.Do(cacheKey, func() (any, error) {
-			return s.loadAuthCacheEntry(ctx, key, cacheKey)
-		})
+		var err error
+		if s.authCfg.singleflight {
+			// A request after invalidation must not join an old binding lookup.
+			flight := cacheKey + ":" + strconv.FormatUint(epoch, 10) + ":" + revision
+			var value any
+			value, err, _ = s.authGroup.Do(flight, func() (any, error) {
+				return s.loadAuthCacheEntry(ctx, key, cacheKey, epoch, revision)
+			})
+			entry, _ = value.(*APIKeyAuthCacheEntry)
+		} else {
+			entry, err = s.loadAuthCacheEntry(ctx, key, cacheKey, epoch, revision)
+		}
 		if err != nil {
 			return nil, err
 		}
-		entry, _ := value.(*APIKeyAuthCacheEntry)
-		if apiKey, used, err := s.applyAuthCacheEntry(key, entry); used {
-			if err != nil {
-				return nil, fmt.Errorf("get api key: %w", err)
+		if s.authCacheEpoch(cacheKey).Load() == epoch {
+			if apiKey, used, err := s.applyAuthCacheEntry(key, entry); used {
+				if err != nil {
+					return nil, fmt.Errorf("get api key: %w", err)
+				}
+				s.compileAPIKeyIPRules(apiKey)
+				return apiKey, nil
 			}
-			s.compileAPIKeyIPRules(apiKey)
-			return apiKey, nil
-		}
-	} else {
-		entry, err := s.loadAuthCacheEntry(ctx, key, cacheKey)
-		if err != nil {
-			return nil, err
-		}
-		if apiKey, used, err := s.applyAuthCacheEntry(key, entry); used {
-			if err != nil {
-				return nil, fmt.Errorf("get api key: %w", err)
-			}
-			s.compileAPIKeyIPRules(apiKey)
-			return apiKey, nil
 		}
 	}
 
+	// A racing mutation gets one uncached read under the usual admission
+	// limit. Never loop on a busy key or authorize from the stale snapshot.
 	apiKey, err := s.lookupAPIKeyForAuth(ctx, key)
 	if err != nil {
 		return nil, fmt.Errorf("get api key: %w", err)

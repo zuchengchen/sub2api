@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -157,6 +159,7 @@ func (s *APIKeyService) invalidateLocalAuthCache(cacheKey string) {
 	if s == nil {
 		return
 	}
+	s.authCacheEpoch(cacheKey).Add(1)
 	if s.authCacheL1 != nil {
 		s.authCacheL1.Del(cacheKey)
 	}
@@ -197,39 +200,68 @@ func (s *APIKeyService) authCacheKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string) (*APIKeyAuthCacheEntry, bool) {
-	if s.authCacheL1 != nil {
-		if val, ok := s.authCacheL1.Get(cacheKey); ok {
-			if entry, ok := val.(*APIKeyAuthCacheEntry); ok {
-				return entry, true
-			}
+// Only a bounded array of generations is needed for arbitrarily many keys.
+// A hash prefix collision causes a cache miss, never a shared credential.
+func (s *APIKeyService) authCacheEpoch(cacheKey string) *atomic.Uint64 {
+	bucket, _ := strconv.ParseUint(cacheKey[:min(3, len(cacheKey))], 16, 12)
+	return &s.authEpoch[bucket]
+}
+
+type versionedAuthCache interface {
+	GetAuthCacheForFill(context.Context, string) (*APIKeyAuthCacheEntry, string, error)
+	SetAuthCacheIfCurrent(context.Context, string, *APIKeyAuthCacheEntry, time.Duration, string) (bool, error)
+}
+
+// Ristretto enqueues writes asynchronously. Keep the generation on the
+// local value even after Del, without altering the Redis snapshot format.
+type localAuthCacheEntry struct {
+	entry *APIKeyAuthCacheEntry
+	epoch uint64
+}
+
+func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string, epoch uint64) (*APIKeyAuthCacheEntry, string) {
+	for _, cache := range []*ristretto.Cache{s.authCacheL1, s.authNegativeCacheL1} {
+		if cache == nil {
+			continue
 		}
-	}
-	if s.authNegativeCacheL1 != nil {
-		if val, ok := s.authNegativeCacheL1.Get(cacheKey); ok {
-			if entry, ok := val.(*APIKeyAuthCacheEntry); ok && entry.NotFound {
-				return entry, true
+		if val, ok := cache.Get(cacheKey); ok {
+			if e, ok := val.(localAuthCacheEntry); ok && e.epoch == epoch && e.entry != nil &&
+				(e.entry.NotFound || e.entry.Snapshot != nil && e.entry.Snapshot.Version == apiKeyAuthSnapshotVersion) {
+				return e.entry, ""
 			}
 		}
 	}
 	if s.cache == nil || !s.authCfg.l2Enabled() {
-		return nil, false
+		return nil, ""
 	}
-	entry, err := s.cache.GetAuthCache(ctx, cacheKey)
+	var entry *APIKeyAuthCacheEntry
+	var revision string
+	var err error
+	if cache, ok := s.cache.(versionedAuthCache); ok {
+		entry, revision, err = cache.GetAuthCacheForFill(ctx, cacheKey)
+	} else {
+		entry, err = s.cache.GetAuthCache(ctx, cacheKey)
+	}
 	if err != nil {
-		return nil, false
+		return nil, ""
 	}
-	s.setAuthCacheL1(cacheKey, entry)
-	return entry, true
+	if entry != nil && s.authCacheEpoch(cacheKey).Load() == epoch {
+		s.setAuthCacheL1At(cacheKey, entry, epoch)
+	}
+	return entry, revision
 }
 
 func (s *APIKeyService) setAuthCacheL1(cacheKey string, entry *APIKeyAuthCacheEntry) {
+	s.setAuthCacheL1At(cacheKey, entry, s.authCacheEpoch(cacheKey).Load())
+}
+
+func (s *APIKeyService) setAuthCacheL1At(cacheKey string, entry *APIKeyAuthCacheEntry, epoch uint64) {
 	if entry == nil {
 		return
 	}
 	if entry.NotFound {
 		if s.authNegativeCacheL1 != nil && s.authCfg.negativeTTL > 0 {
-			_ = s.authNegativeCacheL1.SetWithTTL(cacheKey, entry, 1, s.authCfg.jitterTTL(s.authCfg.negativeTTL))
+			_ = s.authNegativeCacheL1.SetWithTTL(cacheKey, localAuthCacheEntry{entry, epoch}, 1, s.authCfg.jitterTTL(s.authCfg.negativeTTL))
 		}
 		return
 	}
@@ -238,36 +270,22 @@ func (s *APIKeyService) setAuthCacheL1(cacheKey string, entry *APIKeyAuthCacheEn
 	}
 	ttl := s.authCfg.l1TTL
 	ttl = s.authCfg.jitterTTL(ttl)
-	_ = s.authCacheL1.SetWithTTL(cacheKey, entry, 1, ttl)
-}
-
-func (s *APIKeyService) setAuthCacheEntry(ctx context.Context, cacheKey string, entry *APIKeyAuthCacheEntry, ttl time.Duration) {
-	if entry == nil {
-		return
-	}
-	s.setAuthCacheL1(cacheKey, entry)
-	if s.cache == nil || !s.authCfg.l2Enabled() {
-		return
-	}
-	_ = s.cache.SetAuthCache(ctx, cacheKey, entry, s.authCfg.jitterTTL(ttl))
+	_ = s.authCacheL1.SetWithTTL(cacheKey, localAuthCacheEntry{entry, epoch}, 1, ttl)
 }
 
 func (s *APIKeyService) deleteAuthCache(ctx context.Context, cacheKey string) {
-	if s.authCacheL1 != nil {
-		s.authCacheL1.Del(cacheKey)
-	}
-	if s.authNegativeCacheL1 != nil {
-		s.authNegativeCacheL1.Del(cacheKey)
-	}
+	s.invalidateLocalAuthCache(cacheKey)
 	if s.cache == nil {
 		return
 	}
 	_ = s.cache.DeleteAuthCache(ctx, cacheKey)
+	// A concurrent L2 read may have observed the old entry during DEL.
+	s.invalidateLocalAuthCache(cacheKey)
 	// Publish invalidation message to other instances
 	_ = s.cache.PublishAuthCacheInvalidation(ctx, cacheKey)
 }
 
-func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey string) (*APIKeyAuthCacheEntry, error) {
+func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey string, epoch uint64, revision string) (*APIKeyAuthCacheEntry, error) {
 	apiKey, err := s.lookupAPIKeyForAuth(ctx, key)
 	if err != nil {
 		if errors.Is(err, ErrAPIKeyNotFound) {
@@ -276,7 +294,7 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 				// Invalid keys are attacker-controlled and high-cardinality. Keep their
 				// negative entries in the bounded process-local cache; do not amplify
 				// random-key scans into Redis writes on every instance.
-				s.setAuthCacheL1(cacheKey, entry)
+				s.setAuthCacheL1At(cacheKey, entry, epoch)
 			}
 			return entry, nil
 		}
@@ -288,7 +306,29 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 		return nil, fmt.Errorf("get api key: %w", ErrAPIKeyNotFound)
 	}
 	entry := &APIKeyAuthCacheEntry{Snapshot: snapshot}
-	s.setAuthCacheEntry(ctx, cacheKey, entry, s.authCfg.l2TTL)
+	if s.authCacheEpoch(cacheKey).Load() != epoch {
+		return nil, nil
+	}
+	if s.cache != nil && s.authCfg.l2Enabled() {
+		ttl := s.authCfg.jitterTTL(s.authCfg.l2TTL)
+		if cache, ok := s.cache.(versionedAuthCache); ok {
+			// A failed Redis read has no version. Use authoritative data
+			// for this request but do not publish an unguarded replacement.
+			if revision == "" {
+				return entry, nil
+			}
+			stored, err := cache.SetAuthCacheIfCurrent(ctx, cacheKey, entry, ttl, revision)
+			if err != nil {
+				return entry, nil
+			}
+			if !stored {
+				return nil, nil
+			}
+		} else {
+			_ = s.cache.SetAuthCache(ctx, cacheKey, entry, ttl)
+		}
+	}
+	s.setAuthCacheL1At(cacheKey, entry, epoch)
 	return entry, nil
 }
 
