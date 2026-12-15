@@ -112,22 +112,7 @@ func (b *openAIOverloadWaitBudget) switchAllowed(ctx context.Context, account *s
 	if account.Platform != service.PlatformOpenAI {
 		return true
 	}
-	other := *failure
-	other.SameAccountRetryDeadline = time.Time{}
-	delay := other.UpstreamRetryAfter
-	if !b.ReserveRetry(ctx, &other, delay) {
-		return false
-	}
-	if delay > 0 {
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		select {
-		case <-ctx.Done():
-			return false
-		case <-timer.C:
-		}
-	}
-	return ctx.Err() == nil && b.Denied(ctx) == nil
+	return b.WaitForAccountSwitch(ctx, failure)
 }
 
 // wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth

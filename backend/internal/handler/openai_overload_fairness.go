@@ -33,8 +33,12 @@ func overloadTarget(group *int64, account *service.Account, model, protocol stri
 	if group == nil || *group <= 0 || account == nil || account.Platform != service.PlatformOpenAI {
 		return overloadRoute{}
 	}
-	target := service.ResolveOpenAIAccountUpstreamModelForRequest(account, model, compact)
-	if target == "" || len(target) > 256 {
+	return overloadResolvedTarget(group, account, service.ResolveOpenAIAccountUpstreamModelForRequest(account, model, compact), protocol)
+}
+
+// Some endpoints resolve aliases independently of the text-model mapping.
+func overloadResolvedTarget(group *int64, account *service.Account, target, protocol string) overloadRoute {
+	if group == nil || *group <= 0 || account == nil || account.Platform != service.PlatformOpenAI || target == "" || len(target) > 256 {
 		return overloadRoute{}
 	}
 	return overloadRoute{*group, target, protocol}

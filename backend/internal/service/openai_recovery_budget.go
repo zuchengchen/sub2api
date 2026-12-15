@@ -215,3 +215,27 @@ func checkOpenAIAuthResend(ctx context.Context) error {
 	}
 	return nil
 }
+
+// WaitForAccountSwitch accounts for a provider hint even when the next
+// attempt will use a different credential. Call after releasing the old slot.
+func (b *OpenAIRecoveryBudget) WaitForAccountSwitch(ctx context.Context, failure *UpstreamFailoverError) bool {
+	if !failure.ShouldRetryNextAccount() || ctx.Err() != nil {
+		return false
+	}
+	other := *failure
+	other.SameAccountRetryDeadline = time.Time{}
+	delay := other.UpstreamRetryAfter
+	if !b.ReserveRetry(ctx, &other, delay) {
+		return false
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
+	}
+	return ctx.Err() == nil && b.Denied(ctx) == nil
+}
