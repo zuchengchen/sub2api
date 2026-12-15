@@ -889,18 +889,28 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 	}
 	// err 为 dbent.ErrTxStarted 时，复用当前 client 参与同一事务。
 
-	// Lock the group row to avoid concurrent writes while we cascade.
-	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, platform FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	// Take every group lock in the same ID order as lockLiveGroups, before
+	// locking subscriptions or keys. A key moving to a fallback referrer can
+	// already hold that group FOR SHARE while waiting for the key itself.
+	rows, err := exec.QueryContext(ctx, `SELECT id, platform FROM groups
+		WHERE deleted_at IS NULL AND (id = $1 OR fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+		ORDER BY id FOR UPDATE`, id)
 	if err != nil {
 		return nil, err
 	}
-	var lockedID int64
+	var lockedIDs []int64
 	var platform string
-	if rows.Next() {
-		if err := rows.Scan(&lockedID, &platform); err != nil {
+	var found bool
+	for rows.Next() {
+		var lockedID int64
+		var lockedPlatform string
+		if err := rows.Scan(&lockedID, &lockedPlatform); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		lockedIDs = append(lockedIDs, lockedID)
+		if lockedID == id {
+			platform, found = lockedPlatform, true
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -909,7 +919,7 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if lockedID == 0 {
+	if !found {
 		return nil, service.ErrGroupNotFound
 	}
 	if requireEmpty {
@@ -945,6 +955,20 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 		return &service.GroupDeletion{Impact: result.Impact}, err
 	}
 
+	// READ COMMITTED can reveal a fallback assignment committed while the
+	// first SELECT waited. Never take another group lock after a key lock,
+	// or silently accept a different scope on the caller's behalf.
+	var newReferrer bool
+	if err := scanSingleRow(ctx, exec, `SELECT EXISTS (
+		SELECT 1 FROM groups WHERE deleted_at IS NULL AND id <> ALL($2)
+			AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+	)`, []any{id, pq.Array(lockedIDs)}, &newReferrer); err != nil {
+		return nil, err
+	}
+	if newReferrer {
+		return &service.GroupDeletion{Impact: result.Impact}, service.ErrGroupDeleteImpactChanged
+	}
+
 	// Ent implements Delete as a soft delete, so PostgreSQL ON DELETE SET NULL
 	// does not fire. Clear both fallback references while the target is locked
 	// and retain the affected IDs for scheduler invalidation in this transaction.
@@ -956,10 +980,10 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 				ELSE fallback_group_id_on_invalid_request
 			END,
 			updated_at = NOW()
-		WHERE id <> $1
+		WHERE id <> $1 AND id = ANY($2)
 		  AND deleted_at IS NULL
 		  AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
-		RETURNING id`, id)
+		RETURNING id`, id, pq.Array(lockedIDs))
 	if err != nil {
 		return nil, err
 	}

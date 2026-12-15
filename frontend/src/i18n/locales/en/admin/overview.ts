@@ -1072,9 +1072,9 @@ export default {
         users: 'Users affected',
         keys: 'Non-deleted keys',
         subscriptions: 'Active subscriptions',
-        consequences: 'Linked keys will stop working until each user chooses a new group. Deleting a subscription group also deletes its subscription records. This cannot be undone.',
+        consequences: 'Linked keys will stop working until each user chooses a new group. All subscription records for this group will also be deleted, including expired subscriptions and those from before a switch to a standard group. This cannot be undone.',
         confirm: 'I have reviewed the impact and confirm deletion of “{name}” (#{id}).',
-        changed: 'The group or its members changed. Review the updated counts and confirm again.',
+        changed: 'The group, its members or fallback settings changed. Review the impact again before confirming, even if the counts stayed the same.',
         notEmpty: 'Remove the upstream accounts from this group before deleting it in simple mode.',
         unavailable: 'Unable to check the impact. Check your admin permissions and try again.'
       },
