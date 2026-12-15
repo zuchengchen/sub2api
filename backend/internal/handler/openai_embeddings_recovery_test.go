@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -249,6 +250,39 @@ func TestOpenAIEmbeddingsRecoveryQueueReleasesAccount(t *testing.T) {
 				require.Len(t, f.usage.created, 1)
 				require.NotContains(t, gate.lanes, f.route)
 			}
+		})
+	}
+}
+
+func TestOpenAIEmbeddingsFailoverStopsOnExecutionEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       int
+		body, source string
+		output       bool
+	}{
+		{"input reported", 429, `{"error":{"message":"rate limited"},"usage":{"prompt_tokens":5}}`, "upstream", false},
+		{"total reported", 503, `{"error":{"code":"server_is_overloaded"},"usage":{"total_tokens":5}}`, "upstream", false},
+		{"encoded vector", 429, `{"error":{"message":"rate limited"},"data":[{"embedding":"YQ=="}]}`, "absent", true},
+		{"second vector", 503, `{"error":{"code":"server_is_overloaded"},"data":[{},{"embedding":[0.1,0]}]}`, "absent", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEmbeddingsRecoveryFixture(t, embeddingsReply(tc.status, tc.body), embeddingsSuccess())
+			f.c.Request = f.c.Request.WithContext(context.WithValue(f.c.Request.Context(), ctxkey.RequestID, "test-vector-request"))
+			f.h.Embeddings(f.c)
+			require.Equal(t, tc.status, f.rec.Code)
+			require.Equal(t, []int{1}, f.upstream.attempts)
+			f.slots.checkReleased(t, 1)
+			require.Empty(t, f.usage.created)
+			events := f.c.MustGet(service.OpsUpstreamErrorsKey).([]*service.OpsUpstreamErrorEvent)
+			require.Len(t, events, 1)
+			d := events[0].Billing
+			require.NotNil(t, d)
+			require.Equal(t, tc.source, d.UsageSource)
+			require.Equal(t, tc.output, d.EffectiveOutput)
+			require.True(t, d.ReviewRequired)
+			require.Equal(t, "not_submitted", d.Outcome)
+			require.Empty(t, d.UsageRequestIDSHA256)
 		})
 	}
 }

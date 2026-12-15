@@ -141,6 +141,19 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 				}
 				upstreamDetail = truncateString(string(respBody), maxBytes)
 			}
+			shouldDisable := s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, upstreamModel)
+			var failure *UpstreamFailoverError
+			var billing *OpsOverloadBilling
+			if account.Platform == PlatformOpenAI && (resp.StatusCode == http.StatusTooManyRequests || isOpenAIRequestScopedCapacityShed(upstreamMsg, respBody)) {
+				failure, billing = s.newOpenAIToolFailoverError(account, resp, respBody, upstreamMsg, shouldDisable, openAIToolEmbedding)
+			} else {
+				poolRetry := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+				if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
+					failure = newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, poolRetry)
+				} else {
+					failure = &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: poolRetry}
+				}
+			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
@@ -152,22 +165,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
+				Billing:            billing,
 			})
-			shouldDisable := s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, upstreamModel)
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.Platform == PlatformOpenAI && (resp.StatusCode == http.StatusTooManyRequests || isOpenAIRequestScopedCapacityShed(upstreamMsg, respBody)) {
-				failure := s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
-				// Keep the legacy header-free shape for unclassified API-key
-				// throttles with no provider hint.
-				if account.Type == AccountTypeAPIKey && failure.Reason == "" && !failure.RequestScopedTransient && failure.UpstreamRetryAfter == 0 {
-					failure.ResponseHeaders = nil
-				}
-				return nil, failure
-			}
-			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, retryableOnSameAccount)
-			}
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+			return nil, failure
 		}
 		if openAIErrorHasFixedModelMessage(resp.StatusCode, respBody) {
 			s.cooldownOpenAIHTTPModelUnavailable(resp)

@@ -149,7 +149,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 func (s *OpenAIGatewayService) alphaSearchHTTPFailover(
 	c *gin.Context, account *Account, resp *http.Response, body []byte, message string, shouldDisable bool,
 ) *UpstreamFailoverError {
-	failure, billing := s.newOpenAIToolFailoverError(account, resp, body, message, shouldDisable, false)
+	failure, billing := s.newOpenAIToolFailoverError(account, resp, body, message, shouldDisable, openAIToolSearch)
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 		ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,

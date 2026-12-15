@@ -858,49 +858,6 @@ func ResolveOpenAIImagesUpstreamModel(account *Account, requestedModel, channelM
 	return resolveOpenAIImageModelAlias(account.GetMappedModel(model))
 }
 
-// Images and standalone searches use the same request budget as inference.
-// Classification must not enable a retry that the tool did not already allow.
-func (s *OpenAIGatewayService) newOpenAIToolFailoverError(
-	account *Account, resp *http.Response, body []byte, message string, shouldDisable, images bool,
-) (*UpstreamFailoverError, *OpsOverloadBilling) {
-	poolRetry := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-	oauth429 := account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests
-	failure := s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, body, message, shouldDisable, poolRetry)
-	if !oauth429 && !poolRetry {
-		failure.RetryableOnSameAccount = false
-	}
-	// Preserve the legacy header-free response on unclassified errors.
-	if !oauth429 && failure.Reason == "" && !failure.RequestScopedTransient && failure.UpstreamRetryAfter == 0 {
-		failure.ResponseHeaders = nil
-	}
-	overloaded := failure.IsOpenAICapacityShed()
-	if !overloaded && (failure.StatusCode != http.StatusTooManyRequests || failure.Reason != "") {
-		return failure, nil
-	}
-	evidence := newOpenAIOverloadBilling(account)
-	evidence.overloaded = overloaded
-	evidence.observeUsage(body, "response.failed")
-	evidence.observeOutput(body, "response.failed")
-	if images {
-		evidence.effectiveOutput = evidence.effectiveOutput || extractOpenAIImagesBillableCountFromJSONBytes(body) > 0
-	} else if gjson.ValidBytes(body) {
-		// Standalone alpha responses use a string and a list of search results.
-		evidence.effectiveOutput = evidence.effectiveOutput || strings.TrimSpace(gjson.GetBytes(body, "output").Str) != "" ||
-			len(gjson.GetBytes(body, "results").Array()) > 0
-	}
-	diagnostic := evidence.diagnostic(false)
-	// Only successful tool calls are billed here. An error that also
-	// proves execution must never replay or claim a new usage submission.
-	if evidence.source == "upstream" || evidence.effectiveOutput {
-		failure.RetryableOnSameAccount = false
-		failure.NextAccountAction = NextAccountStop
-		if diagnostic != nil {
-			diagnostic.ReviewRequired = true
-		}
-	}
-	return failure, diagnostic
-}
-
 func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	ctx context.Context,
 	c *gin.Context,
@@ -1003,7 +960,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
 			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
-			failure, billing := s.newOpenAIToolFailoverError(account, resp, respBody, upstreamMsg, shouldDisable, true)
+			failure, billing := s.newOpenAIToolFailoverError(account, resp, respBody, upstreamMsg, shouldDisable, openAIToolImage)
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
