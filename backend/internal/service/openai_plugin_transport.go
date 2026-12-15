@@ -80,7 +80,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		}
 	}
 	response, err = s.doOpenAIUpstreamOnce(request, proxyURL, account)
-	if err != nil || s.openAITokenProvider == nil || !isOpenAIHTTPAuthRejection(response) {
+	if err != nil || s.openAITokenProvider == nil || !isOpenAIHTTPAuthRejectionForRequest(request, response) {
 		return response, err
 	}
 	// A Responses 401 invalidates any proof for this bearer even if the body
@@ -147,7 +147,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 		}
 	}
 	response, err = s.doOpenAIUpstreamOnce(retry, proxyURL, account)
-	if err != nil || !isOpenAIHTTPAuthRejection(response) {
+	if err != nil || !isOpenAIHTTPAuthRejectionForRequest(retry, response) {
 		return response, err
 	}
 	if responses {
@@ -214,18 +214,34 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 // Some upstreams use 401 for a model permission error. Inspect that response
 // before rejecting or refreshing a credential, and preserve it for the caller.
 func isOpenAIHTTPAuthRejection(response *http.Response) bool {
+	return isOpenAIHTTPAuthRejectionForRequest(nil, response)
+}
+
+func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.Response) bool {
 	if response == nil || response.StatusCode != http.StatusUnauthorized {
 		return false
 	}
+	live := request != nil && request.Context().Value(liveCreateRequestKey{}) == true
 	if response.Body == nil {
-		return true
+		return !live
+	}
+	limit := int64(maxOpenAIErrorNormalizationBytes)
+	if live {
+		limit = liveUpstreamBodyLimit
 	}
 	original := response.Body
-	body, err := io.ReadAll(io.LimitReader(original, maxOpenAIErrorNormalizationBytes+1))
+	body, err := io.ReadAll(io.LimitReader(original, limit+1))
+	if live && err != nil {
+		response.Body = liveCreateReadError{Closer: original, err: err}
+		return false
+	}
 	response.Body = struct {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(body), original), original}
+	if live && (len(body) > liveUpstreamBodyLimit || liveCreateHasExecutionEvidence(response.Header, body)) {
+		return false
+	}
 	return err == nil && isOpenAIUnauthorizedError(response.StatusCode, body)
 }
 
