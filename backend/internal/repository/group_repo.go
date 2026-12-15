@@ -11,6 +11,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/group"
+	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -926,6 +927,14 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 		if hasAccount {
 			return nil, service.ErrGroupNotEmpty
 		}
+	}
+
+	// Billing locks subscriptions by ID before touching API keys. A UNION
+	// plan cannot guarantee the order its CTEs execute. Lock the existing
+	// rows first, including expired subscriptions that could be renewed.
+	if _, err := txClient.UserSubscription.Query().Where(usersubscription.GroupIDEQ(id), usersubscription.DeletedAtIsNil()).
+		Order(dbent.Asc(usersubscription.FieldID)).ForUpdate().IDs(ctx); err != nil {
+		return nil, err
 	}
 
 	result, err := groupDeleteSnapshot(ctx, exec, id, true)

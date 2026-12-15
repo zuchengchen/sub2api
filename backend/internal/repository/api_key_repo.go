@@ -330,7 +330,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 		}
 		err := withLiveGroups(ctx, client, groupIDs, func(tx *dbent.Client) error {
 			if fields.UserBinding != nil {
-				if err := lockUserKeyBinding(ctx, tx, key, fields.UserBinding); err != nil {
+				if err := lockUserKeyBinding(ctx, tx, key, fields.UserBinding, groupIDs); err != nil {
 					return err
 				}
 			}

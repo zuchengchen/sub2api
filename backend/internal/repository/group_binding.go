@@ -55,8 +55,22 @@ func withLiveGroups(ctx context.Context, client *dbent.Client, groupIDs []int64,
 // Group rows are already locked. Recheck the key owner, previous binding,
 // and access to both groups in the same transaction as the write. Explicit
 // recovery can leave a deleted or inaccessible group, but never enter one.
-func lockUserKeyBinding(ctx context.Context, client *dbent.Client, key *service.APIKey, binding *service.UserKeyBinding) error {
+func lockUserKeyBinding(ctx context.Context, client *dbent.Client, key *service.APIKey, binding *service.UserKeyBinding, groupIDs []int64) error {
 	rowLocks := client.Driver().Dialect() != dialect.SQLite
+
+	// Match billing's lock order: subscriptions by ID, then user, then key.
+	// Reuse this snapshot below. A late subscription must not require taking
+	// a new subscription lock after acquiring the user or key.
+	eligible := client.UserSubscription.Query().Where(usersubscription.UserIDEQ(key.UserID), usersubscription.GroupIDIn(groupIDs...),
+		usersubscription.DeletedAtIsNil(), usersubscription.StatusEQ(service.SubscriptionStatusActive)).
+		Order(dbent.Asc(usersubscription.FieldID))
+	if rowLocks {
+		eligible.ForShare()
+	}
+	subs, err := eligible.Select(usersubscription.FieldGroupID, usersubscription.FieldExpiresAt).All(ctx)
+	if err != nil {
+		return err
+	}
 	users := client.User.Query().Where(user.IDEQ(key.UserID), user.StatusEQ(service.StatusActive), user.DeletedAtIsNil())
 	if rowLocks {
 		users.ForShare()
@@ -83,13 +97,13 @@ func lockUserKeyBinding(ctx context.Context, client *dbent.Client, key *service.
 		return err
 	}
 
-	targetExpiry, err := lockKeyGroupAccess(ctx, client, key.UserID, *key.GroupID, owner.RestrictPublicGroups)
+	targetExpiry, err := lockKeyGroupAccess(ctx, client, key.UserID, *key.GroupID, owner.RestrictPublicGroups, subs)
 	if err != nil {
 		return err
 	}
 	var sourceExpiry *time.Time
 	if !binding.Confirmed && binding.PreviousGroupID != nil && *binding.PreviousGroupID != *key.GroupID {
-		sourceExpiry, err = lockKeyGroupAccess(ctx, client, key.UserID, *binding.PreviousGroupID, owner.RestrictPublicGroups)
+		sourceExpiry, err = lockKeyGroupAccess(ctx, client, key.UserID, *binding.PreviousGroupID, owner.RestrictPublicGroups, subs)
 		if errors.Is(err, service.ErrGroupNotAllowed) {
 			return service.ErrKeyRebindRequired
 		}
@@ -115,7 +129,7 @@ func lockUserKeyBinding(ctx context.Context, client *dbent.Client, key *service.
 	return nil
 }
 
-func lockKeyGroupAccess(ctx context.Context, client *dbent.Client, userID, groupID int64, restricted bool) (*time.Time, error) {
+func lockKeyGroupAccess(ctx context.Context, client *dbent.Client, userID, groupID int64, restricted bool, subs []*dbent.UserSubscription) (*time.Time, error) {
 	g, err := client.Group.Query().Where(group.IDEQ(groupID), group.StatusEQ(service.StatusActive), group.DeletedAtIsNil()).
 		Select(group.FieldIsExclusive, group.FieldSubscriptionType).Only(ctx)
 	if dbent.IsNotFound(err) {
@@ -125,19 +139,12 @@ func lockKeyGroupAccess(ctx context.Context, client *dbent.Client, userID, group
 		return nil, err
 	}
 	if g.SubscriptionType == service.SubscriptionTypeSubscription {
-		subs := client.UserSubscription.Query().Where(usersubscription.UserIDEQ(userID), usersubscription.GroupIDEQ(groupID),
-			usersubscription.DeletedAtIsNil(), usersubscription.StatusEQ(service.SubscriptionStatusActive))
-		if client.Driver().Dialect() != dialect.SQLite {
-			subs.ForShare()
+		for _, sub := range subs {
+			if sub.GroupID == groupID {
+				return &sub.ExpiresAt, nil
+			}
 		}
-		sub, err := subs.Select(usersubscription.FieldExpiresAt).Only(ctx)
-		if dbent.IsNotFound(err) {
-			return nil, service.ErrGroupNotAllowed
-		}
-		if err != nil {
-			return nil, err
-		}
-		return &sub.ExpiresAt, nil
+		return nil, service.ErrGroupNotAllowed
 	}
 	if restricted || g.IsExclusive {
 		allowed := client.UserAllowedGroup.Query().Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDEQ(groupID))

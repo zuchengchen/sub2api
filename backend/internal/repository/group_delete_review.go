@@ -18,9 +18,9 @@ func (r *groupRepository) GroupDeleteImpact(ctx context.Context, id int64) (*ser
 }
 
 // The preview reads a single statement snapshot, without fetching key secrets.
-// On commit the caller already holds the group FOR UPDATE. Writers adding
-// members take lockLiveGroups first. Lock existing rows too, including expired
-// subscriptions which could be renewed, to serialize moves out and revocations.
+// On commit the caller holds the group and all subscription rows FOR UPDATE.
+// Writers adding members take lockLiveGroups first. Lock the keys last to
+// serialize concurrent moves without reversing billing's lock order.
 func groupDeleteSnapshot(ctx context.Context, exec sqlExecutor, id int64, lock bool) (*service.GroupDeletion, error) {
 	keyColumn, lockClause := "''::text", ""
 	if lock {
@@ -31,7 +31,7 @@ func groupDeleteSnapshot(ctx context.Context, exec sqlExecutor, id int64, lock b
         WHERE group_id=$1 AND deleted_at IS NULL ORDER BY id` + lockClause + `
     ), subscriptions AS (
         SELECT id,user_id,status,expires_at FROM user_subscriptions
-        WHERE group_id=$1 AND deleted_at IS NULL ORDER BY id` + lockClause + `
+        WHERE group_id=$1 AND deleted_at IS NULL ORDER BY id
     )
     SELECT 0 AS kind,id,0 AS user_id,name AS label,0::bigint AS expiry
         FROM groups WHERE id=$1 AND deleted_at IS NULL
