@@ -373,6 +373,7 @@ type APIKeyService struct {
 	authInvalidationStop      sync.Once
 	authInvalidationCancel    context.CancelFunc
 	authInvalidationWG        sync.WaitGroup
+	authInvalidationStarted   atomic.Bool
 	authInvalidationConnected atomic.Bool
 	authInvalidationFailures  atomic.Uint64
 	lastUsedTouchL1           sync.Map // keyID -> nextAllowedAt(time.Time)

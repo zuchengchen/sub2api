@@ -198,33 +198,47 @@ func (c *apiKeyCache) PublishAuthCacheInvalidation(ctx context.Context, cacheKey
 
 // SubscribeAuthCacheInvalidation subscribes to cache invalidation messages
 func (c *apiKeyCache) SubscribeAuthCacheInvalidation(ctx context.Context, handler func(cacheKey string)) error {
+	return c.subscribeAuthCacheInvalidation(ctx, handler, service.NotifyAuthCacheSubscriptionReady)
+}
+
+func (c *apiKeyCache) subscribeAuthCacheInvalidation(ctx context.Context, handler func(string), ready func(context.Context)) error {
 	pubsub := c.rdb.Subscribe(ctx, authCacheInvalidateChannel)
-
-	// Verify subscription is working
-	_, err := pubsub.Receive(ctx)
-	if err != nil {
-		_ = pubsub.Close()
-		return fmt.Errorf("subscribe to auth cache invalidation: %w", err)
-	}
-
 	defer func() {
 		if err := pubsub.Close(); err != nil {
 			log.Printf("Warning: failed to close auth cache invalidation pubsub: %v", err)
 		}
 	}()
-	service.NotifyAuthCacheSubscriptionReady(ctx)
+	// Preserve initial errors for the service's retry loop. go-redis also
+	// reconnects internally, without closing the channel on a lost connection.
+	first, err := pubsub.Receive(ctx)
+	if err != nil {
+		return fmt.Errorf("subscribe to auth cache invalidation: %w", err)
+	}
+	ack, ok := first.(*redis.Subscription)
+	if !ok || ack.Kind != "subscribe" || ack.Channel != authCacheInvalidateChannel {
+		return errors.New("auth cache subscription not acknowledged")
+	}
+	ready(ctx)
 
-	ch := pubsub.Channel()
+	ch := pubsub.ChannelWithSubscriptions()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg, ok := <-ch:
+		case event, ok := <-ch:
 			if !ok {
 				return errors.New("auth cache invalidation pubsub channel closed")
 			}
-			if msg != nil {
-				handler(msg.Payload)
+			switch msg := event.(type) {
+			case *redis.Subscription:
+				if msg.Kind != "subscribe" || msg.Channel != authCacheInvalidateChannel {
+					return errors.New("auth cache invalidation subscription lost")
+				}
+				ready(ctx)
+			case *redis.Message:
+				if msg.Channel == authCacheInvalidateChannel {
+					handler(msg.Payload)
+				}
 			}
 		}
 	}

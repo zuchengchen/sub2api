@@ -112,8 +112,15 @@ func (s *APIKeyService) StartAuthCacheInvalidationSubscriber(ctx context.Context
 		return
 	}
 	s.authInvalidationStart.Do(func() {
+		s.authInvalidationStarted.Store(true)
 		subscriberCtx, cancel := context.WithCancel(ctx)
 		subscriberCtx = withAuthCacheSubscriptionReady(subscriberCtx, func() {
+			// A second acknowledgement on a live channel means go-redis
+			// reconnected internally. Pub/Sub cannot replay missed events.
+			if s.authInvalidationConnected.Swap(false) {
+				s.authInvalidationFailures.Add(1)
+			}
+			s.invalidateAllLocalAuthEpochs()
 			s.authInvalidationConnected.Store(true)
 		})
 		s.authInvalidationCancel = cancel
@@ -126,11 +133,12 @@ func (s *APIKeyService) StartAuthCacheInvalidationSubscriber(ctx context.Context
 					s.invalidateLocalAuthCache(cacheKey)
 				})
 				wasConnected := s.authInvalidationConnected.Swap(false)
+				if wasConnected {
+					s.invalidateAllLocalAuthEpochs()
+					backoff = time.Second
+				}
 				if subscriberCtx.Err() != nil {
 					return
-				}
-				if wasConnected {
-					backoff = time.Second
 				}
 				s.authInvalidationFailures.Add(1)
 				if err == nil {
@@ -153,6 +161,18 @@ func (s *APIKeyService) StartAuthCacheInvalidationSubscriber(ctx context.Context
 			}
 		}()
 	})
+}
+
+// Fence both cached values and in-flight fills without racing Ristretto's
+// asynchronous writes. This is only needed when subscription state changes.
+func (s *APIKeyService) invalidateAllLocalAuthEpochs() {
+	for i := range s.authEpoch {
+		s.authEpoch[i].Add(1)
+	}
+}
+
+func (s *APIKeyService) authSubscriberOffline() bool {
+	return s.authInvalidationStarted.Load() && !s.authInvalidationConnected.Load()
 }
 
 func (s *APIKeyService) invalidateLocalAuthCache(cacheKey string) {
@@ -220,8 +240,11 @@ type localAuthCacheEntry struct {
 }
 
 func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string, epoch uint64) (*APIKeyAuthCacheEntry, string) {
+	// During known gaps, keep bounded negative caching for abuse control
+	// but require a database lookup before granting access.
+	offline := s.authSubscriberOffline()
 	for _, cache := range []*ristretto.Cache{s.authCacheL1, s.authNegativeCacheL1} {
-		if cache == nil {
+		if cache == nil || (offline && cache == s.authCacheL1) {
 			continue
 		}
 		if val, ok := cache.Get(cacheKey); ok {
@@ -231,7 +254,7 @@ func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string, 
 			}
 		}
 	}
-	if s.cache == nil || !s.authCfg.l2Enabled() {
+	if offline || s.cache == nil || !s.authCfg.l2Enabled() {
 		return nil, ""
 	}
 	var entry *APIKeyAuthCacheEntry
@@ -308,6 +331,9 @@ func (s *APIKeyService) loadAuthCacheEntry(ctx context.Context, key, cacheKey st
 	entry := &APIKeyAuthCacheEntry{Snapshot: snapshot}
 	if s.authCacheEpoch(cacheKey).Load() != epoch {
 		return nil, nil
+	}
+	if s.authSubscriberOffline() {
+		return entry, nil
 	}
 	if s.cache != nil && s.authCfg.l2Enabled() {
 		ttl := s.authCfg.jitterTTL(s.authCfg.l2TTL)
