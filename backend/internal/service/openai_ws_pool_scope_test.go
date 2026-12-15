@@ -169,3 +169,42 @@ func TestOpenAIWSPoolMissingCallerCannotShareAnonymousScope(t *testing.T) {
 		require.NotEqual(t, scope(), scope())
 	}
 }
+
+func TestOpenAIWSPoolUsesFactoryCredentialVersionWithUnchangedBearer(t *testing.T) {
+	pool := oauthReliabilityEdgePool(t)
+	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{&openAIWSCaptureConn{}}}
+	pool.setClientDialerForTest(dialer)
+	original := newOpenAIOAuthNamespaceTestAccount()
+	original.Credentials["chatgpt_user_id"] = "model-user"
+	current := snapshotOAuthRefreshAccount(original)
+	current.Credentials["refresh_token"] = "new-refresh-token"
+	req := openAIWSAcquireRequest{
+		Account: original, WSURL: "wss://fixture.invalid/responses", oauthReuseScope: "caller",
+		Headers: http.Header{"Authorization": {"Bearer " + original.GetOpenAIAccessToken()}},
+		HeadersFactory: func(_ context.Context, headers http.Header) (http.Header, *Account, error) {
+			return headers, current, nil
+		},
+		captureUnauthorizedAttempt: &openAIWSUnauthorizedAttemptCapture{resolve: func(context.Context, *Account, http.Header) *Account {
+			return snapshotOpenAIInferenceAttemptAccount(original)
+		}},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	first, err := pool.Acquire(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, openAIWSModelAttemptDigest(current), first.conn.modelAttempt)
+	req.PreferredConnID, req.ForcePreferredConn = first.ConnID(), true
+	first.Release()
+
+	req.HeadersFactory, req.captureUnauthorizedAttempt = nil, nil
+	stale, err := pool.Acquire(ctx, req)
+	require.ErrorIs(t, err, errOpenAIWSPreferredConnUnavailable)
+	require.Nil(t, stale)
+	req.Account = current
+	next, err := pool.Acquire(ctx, req)
+	require.NoError(t, err)
+	defer next.Release()
+	require.True(t, next.Reused())
+	require.Equal(t, req.PreferredConnID, next.ConnID())
+	require.Equal(t, 1, dialer.DialCount())
+}
