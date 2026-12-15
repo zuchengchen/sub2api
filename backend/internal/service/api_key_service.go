@@ -28,8 +28,10 @@ import (
 )
 
 var (
-	ErrAPIKeyNotFound  = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
-	ErrGroupNotAllowed = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
+	ErrAPIKeyNotFound    = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
+	ErrKeyBindingChanged = infraerrors.Conflict("KEY_GROUP_CHANGED", "The key or its group changed. Review the binding again")
+	ErrKeyRebindRequired = infraerrors.Conflict("KEY_REBIND_CONFIRMATION_REQUIRED", "Confirm the new group separately for this key")
+	ErrGroupNotAllowed   = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
 	// ErrAPIKeyExists is internal only: it may describe a unique-constraint race
 	// or an existing key owned by another user. It must never reach API clients,
 	// otherwise key creation becomes an API key existence oracle.
@@ -68,6 +70,13 @@ const (
 	apiKeyLastUsedFailBackoff = 5 * time.Second
 )
 
+// UserKeyBinding binds a user edit to the previously observed group. Nil
+// PreviousGroupID represents an unassigned key, not a wildcard.
+type UserKeyBinding struct {
+	PreviousGroupID *int64
+	Confirmed       bool
+}
+
 // APIKeyUpdateFields 声明 APIKeyRepository.Update 允许写回的列。
 //
 // 与 UserUpdateFields 同理：api_keys 的用量列由计费热路径原子递增
@@ -75,11 +84,12 @@ const (
 // 若编辑 Key 时无条件整行回写，并发累计的配额与限流计数就会被旧快照覆盖。
 // 因此调用方必须显式声明要改的列。
 type APIKeyUpdateFields struct {
-	Name      bool
-	Status    bool
-	Quota     bool
-	GroupID   bool
-	ExpiresAt bool
+	Name        bool
+	Status      bool
+	Quota       bool
+	GroupID     bool
+	UserBinding *UserKeyBinding
+	ExpiresAt   bool
 	// QuotaUsed 仅供"重置配额用量"路径声明；常规计费走 IncrementQuotaUsed。
 	QuotaUsed bool
 	// RateLimits 覆盖 rate_limit_5h / _1d / _7d 三个阈值。
@@ -258,12 +268,14 @@ type CreateAPIKeyRequest struct {
 
 // UpdateAPIKeyRequest 更新API Key请求
 type UpdateAPIKeyRequest struct {
-	Name        *string   `json:"name"`
-	GroupID     *int64    `json:"group_id"`
-	Status      *string   `json:"status"`
-	IPWhitelist *[]string `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
-	IPBlacklist *[]string `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
-	Concurrency *int      `json:"concurrency"`  // nil = no change, 0 = unlimited
+	ConfirmRebind bool      `json:"confirm_rebind"`
+	FromGroupID   *int64    `json:"from_group_id"`
+	Name          *string   `json:"name"`
+	GroupID       *int64    `json:"group_id"`
+	Status        *string   `json:"status"`
+	IPWhitelist   *[]string `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
+	IPBlacklist   *[]string `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
+	Concurrency   *int      `json:"concurrency"`  // nil = no change, 0 = unlimited
 
 	// Quota fields
 	Quota           *float64   `json:"quota"`       // Quota limit in USD (nil = no change, 0 = unlimited)
@@ -308,6 +320,14 @@ func validateCreateAPIKeyRequest(req CreateAPIKeyRequest) error {
 }
 
 func validateUpdateAPIKeyRequest(req UpdateAPIKeyRequest) error {
+	if req.ConfirmRebind || req.FromGroupID != nil {
+		// Recovery must never carry a stale key editor snapshot, reset flags,
+		// status, IP rules or a changed quota alongside the group update.
+		if !req.ConfirmRebind || req.FromGroupID == nil || *req.FromGroupID <= 0 || req.GroupID == nil || *req.GroupID <= 0 || *req.FromGroupID == *req.GroupID ||
+			req != (UpdateAPIKeyRequest{ConfirmRebind: true, FromGroupID: req.FromGroupID, GroupID: req.GroupID}) {
+			return infraerrors.BadRequest("INVALID_KEY_REBIND", "Confirm only the original and destination groups")
+		}
+	}
 	for _, v := range []*float64{req.Quota, req.RateLimit5h, req.RateLimit1d, req.RateLimit7d} {
 		if v != nil {
 			if err := validateAPIKeyLimit(*v); err != nil {
@@ -580,6 +600,9 @@ func (s *APIKeyService) incrementAPIKeyErrorCount(ctx context.Context, userID in
 // 对于订阅类型分组：检查用户是否有有效订阅
 // 对于标准类型分组：使用原有的 AllowedGroups 和 IsExclusive 逻辑
 func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group *Group) bool {
+	if group == nil || !group.IsActive() || (s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !IsGroupBindableInSimpleMode(group)) {
+		return false
+	}
 	// 订阅类型分组：需要有效订阅
 	if group.IsSubscriptionType() {
 		_, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, user.ID, group.ID)
@@ -960,7 +983,15 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 			return nil, ErrGroupNotAllowed
 		}
 
+		if req.ConfirmRebind && (apiKey.GroupID == nil || *apiKey.GroupID != *req.FromGroupID) {
+			return nil, ErrKeyBindingChanged
+		}
+		if !req.ConfirmRebind && apiKey.GroupID != nil && *apiKey.GroupID != group.ID && !s.canUserBindGroup(ctx, user, apiKey.Group) {
+			return nil, ErrKeyRebindRequired
+		}
+		fields.UserBinding = &UserKeyBinding{PreviousGroupID: apiKey.GroupID, Confirmed: req.ConfirmRebind}
 		apiKey.GroupID = req.GroupID
+		apiKey.Group = group
 		fields.GroupID = true
 	}
 
@@ -1049,7 +1080,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		return nil, fmt.Errorf("update api key: %w", err)
 	}
 
-	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	s.InvalidateAuthCacheByKey(cacheCtx, apiKey.Key)
 	s.compileAPIKeyIPRules(apiKey)
 
 	// Invalidate Redis rate limit cache so reset takes effect immediately
@@ -1206,6 +1239,9 @@ func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([
 	// 过滤出用户有权限的分组
 	availableGroups := make([]Group, 0)
 	for _, group := range allGroups {
+		if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple && !IsGroupBindableInSimpleMode(&group) {
+			continue
+		}
 		if s.canUserBindGroupInternal(user, &group, subscribedGroupIDs) {
 			availableGroups = append(availableGroups, group)
 		}

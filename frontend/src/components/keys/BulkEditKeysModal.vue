@@ -166,6 +166,7 @@ const props = defineProps<{
   show: boolean
   selectedKeys: SelectedKey[]
   groups: Group[]
+  requiresRecovery?: boolean
 }>()
 const emit = defineEmits<{
   close: []
@@ -213,6 +214,7 @@ const statusOptions = computed(() => [
 ])
 
 const validationError = computed(() => {
+  if (enabled.group_id && props.requiresRecovery) return t('keys.recovery.separate')
   if (enabled.group_id && !props.groups.some((group) => group.id === groupId.value)) {
     return t('keys.groupRequired')
   }

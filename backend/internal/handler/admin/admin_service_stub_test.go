@@ -32,6 +32,7 @@ type stubAdminService struct {
 	deletedGroupIDs                     []int64
 	guardedDeletedGroupIDs              []int64
 	deleteGroupIfEmptyErr               error
+	deleteImpact                        *service.GroupDeleteImpact
 	advancedGroupOperationCalls         int
 	lastListGroupsIsExclusive           *bool
 	createdProxies                      []*service.CreateProxyInput
@@ -400,6 +401,26 @@ func (s *stubAdminService) UpdateGroup(ctx context.Context, id int64, input *ser
 	s.updatedGroups = append(s.updatedGroups, input)
 	group := service.Group{ID: id, Name: input.Name, Status: service.StatusActive}
 	return &group, nil
+}
+
+func (s *stubAdminService) GetGroupDeleteImpact(ctx context.Context, id int64) (*service.GroupDeleteImpact, error) {
+	if s.deleteImpact != nil {
+		return s.deleteImpact, nil
+	}
+	return &service.GroupDeleteImpact{GroupID: id, ImpactToken: "empty"}, nil
+}
+func (s *stubAdminService) DeleteGroupReviewed(ctx context.Context, id int64, requireEmpty bool, confirmation *service.GroupDeleteConfirmation) (*service.GroupDeleteImpact, error) {
+	impact, err := s.GetGroupDeleteImpact(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := impact.Validate(confirmation); err != nil {
+		return impact, err
+	}
+	if requireEmpty {
+		return impact, s.DeleteGroupIfEmpty(ctx, id)
+	}
+	return impact, s.DeleteGroup(ctx, id)
 }
 
 func (s *stubAdminService) DeleteGroup(ctx context.Context, id int64) error {

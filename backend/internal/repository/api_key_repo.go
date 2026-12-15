@@ -45,6 +45,13 @@ func (r *apiKeyRepository) activeQuery() *dbent.APIKeyQuery {
 
 func (r *apiKeyRepository) Create(ctx context.Context, key *service.APIKey) error {
 	client := clientFromContext(ctx, r.client)
+	if key.GroupID == nil {
+		return createAPIKey(ctx, client, key)
+	}
+	return withLiveGroup(ctx, client, *key.GroupID, func(tx *dbent.Client) error { return createAPIKey(ctx, tx, key) })
+}
+
+func createAPIKey(ctx context.Context, client *dbent.Client, key *service.APIKey) error {
 	builder := client.APIKey.Create().
 		SetUserID(key.UserID).
 		SetKey(key.Key).
@@ -314,6 +321,20 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	// 这里选择 Update().Where()，确保只有未软删除记录能被更新。
 	// 同时显式设置 updated_at，避免二次查询带来的并发可见性问题。
 	client := clientFromContext(ctx, r.client)
+	if fields.GroupID && key.GroupID != nil {
+		return withLiveGroup(ctx, client, *key.GroupID, func(tx *dbent.Client) error {
+			if fields.UserBinding != nil {
+				if err := lockUserKeyBinding(ctx, tx, key, fields.UserBinding); err != nil {
+					return err
+				}
+			}
+			return updateAPIKey(ctx, tx, key, fields)
+		})
+	}
+	return updateAPIKey(ctx, client, key, fields)
+}
+
+func updateAPIKey(ctx context.Context, client *dbent.Client, key *service.APIKey, fields service.APIKeyUpdateFields) error {
 	now := time.Now()
 	builder := client.APIKey.Update().
 		Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
@@ -811,10 +832,15 @@ func (r *apiKeyRepository) ClearGroupIDByGroupID(ctx context.Context, groupID in
 // UpdateGroupIDByUserAndGroup 将用户下绑定 oldGroupID 的所有 Key 迁移到 newGroupID
 func (r *apiKeyRepository) UpdateGroupIDByUserAndGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (int64, error) {
 	client := clientFromContext(ctx, r.client)
-	n, err := client.APIKey.Update().
-		Where(apikey.UserIDEQ(userID), apikey.GroupIDEQ(oldGroupID), apikey.DeletedAtIsNil()).
-		SetGroupID(newGroupID).
-		Save(ctx)
+	var n int
+	err := withLiveGroup(ctx, client, newGroupID, func(tx *dbent.Client) error {
+		var writeErr error
+		n, writeErr = tx.APIKey.Update().
+			Where(apikey.UserIDEQ(userID), apikey.GroupIDEQ(oldGroupID), apikey.DeletedAtIsNil()).
+			SetGroupID(newGroupID).
+			Save(ctx)
+		return writeErr
+	})
 	return int64(n), err
 }
 

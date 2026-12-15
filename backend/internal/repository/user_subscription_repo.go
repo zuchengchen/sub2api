@@ -28,6 +28,10 @@ func (r *userSubscriptionRepository) Create(ctx context.Context, sub *service.Us
 	}
 
 	client := clientFromContext(ctx, r.client)
+	return withLiveGroup(ctx, client, sub.GroupID, func(tx *dbent.Client) error { return createUserSubscription(ctx, tx, sub) })
+}
+
+func createUserSubscription(ctx context.Context, client *dbent.Client, sub *service.UserSubscription) error {
 	builder := client.UserSubscription.Create().
 		SetUserID(sub.UserID).
 		SetGroupID(sub.GroupID).
@@ -137,7 +141,12 @@ func (r *userSubscriptionRepository) Update(ctx context.Context, sub *service.Us
 	}
 
 	client := clientFromContext(ctx, r.client)
+	return withLiveGroup(ctx, client, sub.GroupID, func(tx *dbent.Client) error { return updateUserSubscription(ctx, tx, sub) })
+}
+
+func updateUserSubscription(ctx context.Context, client *dbent.Client, sub *service.UserSubscription) error {
 	builder := client.UserSubscription.UpdateOneID(sub.ID).
+		Where(usersubscription.DeletedAtIsNil()).
 		SetUserID(sub.UserID).
 		SetGroupID(sub.GroupID).
 		SetStartsAt(sub.StartsAt).
@@ -171,11 +180,19 @@ func (r *userSubscriptionRepository) Delete(ctx context.Context, id int64) error
 func (r *userSubscriptionRepository) Restore(ctx context.Context, subscriptionID int64, restoredStatus string) (*service.UserSubscription, error) {
 	client := clientFromContext(ctx, r.client)
 	queryCtx := mixins.SkipSoftDelete(ctx)
-	_, err := client.UserSubscription.UpdateOneID(subscriptionID).
-		SetStatus(restoredStatus).
-		ClearDeletedAt().
-		SetUpdatedAt(time.Now()).
-		Save(queryCtx)
+	sub, err := client.UserSubscription.Query().Where(usersubscription.IDEQ(subscriptionID)).Select(usersubscription.FieldGroupID).Only(queryCtx)
+	if err != nil {
+		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
+	}
+	err = withLiveGroup(ctx, client, sub.GroupID, func(tx *dbent.Client) error {
+		_, writeErr := tx.UserSubscription.UpdateOneID(subscriptionID).
+			Where(usersubscription.GroupIDEQ(sub.GroupID)).
+			SetStatus(restoredStatus).
+			ClearDeletedAt().
+			SetUpdatedAt(time.Now()).
+			Save(queryCtx)
+		return writeErr
+	})
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrSubscriptionNotFound, service.ErrSubscriptionRestoreConflict)
 	}
@@ -347,6 +364,7 @@ func (r *userSubscriptionRepository) ExistsActiveByUserIDAndGroupID(ctx context.
 func (r *userSubscriptionRepository) ExtendExpiry(ctx context.Context, subscriptionID int64, newExpiresAt time.Time) error {
 	client := clientFromContext(ctx, r.client)
 	_, err := client.UserSubscription.UpdateOneID(subscriptionID).
+		Where(usersubscription.DeletedAtIsNil()).
 		SetExpiresAt(newExpiresAt).
 		Save(ctx)
 	return translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)
@@ -355,6 +373,7 @@ func (r *userSubscriptionRepository) ExtendExpiry(ctx context.Context, subscript
 func (r *userSubscriptionRepository) UpdateStatus(ctx context.Context, subscriptionID int64, status string) error {
 	client := clientFromContext(ctx, r.client)
 	_, err := client.UserSubscription.UpdateOneID(subscriptionID).
+		Where(usersubscription.DeletedAtIsNil()).
 		SetStatus(status).
 		Save(ctx)
 	return translatePersistenceError(err, service.ErrSubscriptionNotFound, nil)

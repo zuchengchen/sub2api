@@ -457,14 +457,8 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 }
 
 func (r *groupRepository) Delete(ctx context.Context, id int64) error {
-	_, err := r.client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx)
-	if err != nil {
-		return translatePersistenceError(err, service.ErrGroupNotFound, nil)
-	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
-		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group delete failed: group=%d err=%v", id, err)
-	}
-	return nil
+	_, err := r.DeleteCascade(ctx, id)
+	return err
 }
 
 func (r *groupRepository) List(ctx context.Context, params pagination.PaginationParams) ([]service.Group, *pagination.PaginationResult, error) {
@@ -871,6 +865,14 @@ func (r *groupRepository) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([
 }
 
 func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEmpty bool) ([]int64, error) {
+	result, err := r.DeleteCascadeReviewed(ctx, id, requireEmpty, nil)
+	if err != nil {
+		return nil, err
+	}
+	return result.SubscriptionUsers, nil
+}
+
+func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, requireEmpty bool, confirmation *service.GroupDeleteConfirmation) (*service.GroupDeletion, error) {
 	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
 	// 同时保证级联删除的原子性。
 	tx, err := r.client.Tx(ctx)
@@ -888,14 +890,14 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 
 	// Lock the group row to avoid concurrent writes while we cascade.
 	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type, platform FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
 	if err != nil {
 		return nil, err
 	}
 	var lockedID int64
-	var subscriptionType string
+	var subscriptionType, platform string
 	if rows.Next() {
-		if err := rows.Scan(&lockedID, &subscriptionType); err != nil {
+		if err := rows.Scan(&lockedID, &subscriptionType, &platform); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -910,6 +912,9 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		return nil, service.ErrGroupNotFound
 	}
 	if requireEmpty {
+		if !service.IsGroupBindableInSimpleMode(&service.Group{Platform: platform}) {
+			return nil, service.ErrGroupNotFound
+		}
 		var hasAccount bool
 		if err := scanSingleRow(ctx, exec, `SELECT EXISTS (
 			SELECT 1 FROM account_groups ag
@@ -921,6 +926,14 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		if hasAccount {
 			return nil, service.ErrGroupNotEmpty
 		}
+	}
+
+	result, err := groupDeleteSnapshot(ctx, exec, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := result.Impact.Validate(confirmation); err != nil {
+		return &service.GroupDeletion{Impact: result.Impact}, err
 	}
 
 	// Ent implements Delete as a soft delete, so PostgreSQL ON DELETE SET NULL
@@ -1047,7 +1060,8 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		}
 	}
 
-	return affectedUserIDs, nil
+	result.SubscriptionUsers = affectedUserIDs
+	return result, nil
 }
 
 type groupAccountCounts struct {

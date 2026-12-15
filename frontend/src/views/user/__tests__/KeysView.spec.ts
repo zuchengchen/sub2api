@@ -415,6 +415,25 @@ describe('user KeysView column settings', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    [undefined, 'deleted'],
+    [{ id: 4, status: 'inactive' }, 'disabled'],
+    [{ id: 4, status: 'active', subscription_type: 'subscription' }, 'subscription'],
+    [{ id: 4, status: 'active', subscription_type: 'standard' }, 'permission'],
+  ] as const)('explains a lost binding even with the group column hidden (%s)', async (group, reason) => {
+    localStorage.setItem('api-key-hidden-columns', JSON.stringify(['group']))
+    const key = { ...createApiKey(), group_id: 4, group }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = await mountView()
+    const button = wrapper.get('[data-test="recover-key"]')
+    expect(button.text()).toContain(`keys.recovery.${reason}`)
+    await button.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('keys.recovery.noEligible')
+    expect(updateKey).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('uses the default API key columns with low-frequency columns hidden', async () => {
     const wrapper = await mountView()
 

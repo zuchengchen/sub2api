@@ -875,9 +875,16 @@ export default {
       sortOrderHint: '拖拽分组调整显示顺序，排在前面的分组会优先显示',
       sortOrderUpdated: '排序已更新',
       failedToUpdateSortOrder: '更新排序失败',
-      deleteConfirm: "确定要删除分组 '{name}' 吗？所有关联的 API 密钥将不再属于任何分组。",
-      deleteConfirmSubscription:
-        "确定要删除订阅分组 '{name}' 吗？此操作会让所有绑定此订阅的用户的 API Key 失效，并删除所有相关的订阅记录。此操作无法撤销。",
+      deleteReview: {
+        users: '受影响用户',
+        keys: '未删除密钥',
+        subscriptions: '有效订阅',
+        consequences: '删除分组后，关联密钥将无法使用，用户需手动改绑。订阅分组的订阅记录也将被删除。此操作无法撤销。',
+        confirm: '我已核对以上影响，确认删除「{name}」(#{id})。',
+        changed: '分组或关联记录已变化。请重新核对最新数量并确认。',
+        notEmpty: '简易模式下请先移除分组中的上游账号。',
+        unavailable: '无法核对删除影响。请检查管理权限并重试。'
+      },
       columns: {
         name: '名称',
         id: 'ID',
