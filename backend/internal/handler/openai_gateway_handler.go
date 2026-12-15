@@ -1076,6 +1076,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		}
 		account = selection.Account
+		if failure := sameAccountRetry.RejectAfterAdmission(account, accountReleaseFunc); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		attemptForwardModel := openAIChannelForwardModel(attemptPolicy.Mapping, reqModel)
 		if !requireUserAccountModelAccess(c, apiKey, account, h.errorResponse, requireCompact, attemptForwardModel) {
 			if accountReleaseFunc != nil {
@@ -1901,6 +1907,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			return
 		}
 		account = selection.Account
+		if failure := sameAccountRetry.RejectAfterAdmission(account, accountReleaseFunc); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleAnthropicFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		accountInputModel := openAIChannelForwardModel(attemptPolicyMsg.Mapping, routingModel)
 		if isPoolAttemptMsg {
 			currentRoutingModel = accountInputModel

@@ -207,6 +207,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 		account = selection.Account
+		if failure := sameAccountRetry.RejectAfterAdmission(account, accountRelease); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, false)
+			}
+			return
+		}
 		if !requireUserAccountModelAccess(c, apiKey, account, h.errorResponse, false, forwardModel) {
 			if accountRelease != nil {
 				accountRelease()

@@ -51,14 +51,29 @@ func (r *OpenAISameAccountRetry) RejectSelection(selection *AccountSelectionResu
 	if r == nil {
 		return nil
 	}
-	if err == nil && selection != nil && selection.Account != nil && r.accountID == selection.Account.ID &&
-		r.owner != "" && r.owner == openAISameAccountRetryOwner(selection.Account) {
+	if err == nil && selection != nil && r.matches(selection.Account) {
 		// A slot wait cannot acquire an alternative under the same retry permit.
 		selection.TryAcquireAlternative = nil
 		return nil
 	}
 	if selection != nil && selection.Acquired && selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
+	}
+	return r.failure
+}
+
+func (r *OpenAISameAccountRetry) matches(a *Account) bool {
+	return a != nil && r.accountID == a.ID && r.owner != "" && r.owner == openAISameAccountRetryOwner(a)
+}
+
+// Slot admission can replace a stale scheduling snapshot during the profit
+// recheck. Check the actual owner and release only the admitted slot.
+func (r *OpenAISameAccountRetry) RejectAfterAdmission(a *Account, release func()) *UpstreamFailoverError {
+	if r == nil || r.matches(a) {
+		return nil
+	}
+	if release != nil {
+		release()
 	}
 	return r.failure
 }

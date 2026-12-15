@@ -40,6 +40,10 @@ func TestOpenAISameAccountRetryRequiresOriginalOwnerAndFreshAdmission(t *testing
 	require.Nil(t, retry.RejectSelection(selection, nil))
 	require.Nil(t, selection.TryAcquireAlternative)
 	require.Equal(t, 2, releases, "accepted owner keeps the slot for normal admission")
+	require.Nil(t, retry.RejectAfterAdmission(a, selection.ReleaseFunc))
+	require.Equal(t, 2, releases)
+	require.Same(t, f, retry.RejectAfterAdmission(&b, selection.ReleaseFunc))
+	require.Equal(t, 3, releases, "a changed snapshot releases only the final slot")
 }
 
 func TestOpenAISameAccountRetrySurvivesRefreshButNotReauthorization(t *testing.T) {

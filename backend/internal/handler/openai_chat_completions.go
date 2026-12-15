@@ -396,6 +396,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 		account = selection.Account
+		if failure := sameAccountRetry.RejectAfterAdmission(account, accountReleaseFunc); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		attemptForwardModel := openAIChannelForwardModel(attemptPolicy.Mapping, reqModel)
 		if !requireUserAccountModelAccess(c, apiKey, account, h.errorResponse, false, attemptForwardModel) {
 			if accountReleaseFunc != nil {
