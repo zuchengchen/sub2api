@@ -82,8 +82,8 @@ func TestOAuthReliabilityReplayBoundaryForwardOpsAtErrorLevel(t *testing.T) {
 		{name: "zero_usage_is_observed", wire: oauthReplayOpsZeroUsage, readErr: io.ErrUnexpectedEOF, source: "upstream", retry: true},
 		{name: "actual_usage_then_zero", wire: oauthReplayOpsUsage + oauthReplayOpsZeroUsage, readErr: io.ErrUnexpectedEOF, source: "upstream", progress: true},
 		{name: "text_estimate", wire: oauthReplayOpsCreated + oauthReplayOpsText, readErr: io.ErrUnexpectedEOF, source: "estimated", progress: true, output: true},
-		{name: "keepalive_estimate_without_progress", wire: oauthReplayOpsCreated, readErr: io.ErrUnexpectedEOF, source: "estimated", keepalive: true},
-		{name: "pending_terminal_before_read_error", wire: "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n", readErr: io.ErrUnexpectedEOF, source: "estimated", terminal: true},
+		{name: "keepalive_interrupted_without_progress", wire: oauthReplayOpsCreated, readErr: io.ErrUnexpectedEOF, source: "absent", keepalive: true},
+		{name: "pending_terminal_before_read_error", wire: "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n", readErr: io.ErrUnexpectedEOF, source: "absent", terminal: true},
 		{name: "candidate_not_executed_when_budget_exhausted", wire: oauthReplayOpsCreated, readErr: io.ErrUnexpectedEOF, source: "absent", retry: true, exhausted: true},
 		{name: "next_uninstrumented_account_stays_unknown", wire: oauthReplayOpsCreated, readErr: io.ErrUnexpectedEOF, source: "absent", retry: true, secondFails: true},
 	} {
@@ -171,8 +171,17 @@ func TestOAuthReliabilityReplayBoundaryForwardOpsAtErrorLevel(t *testing.T) {
 			require.NoError(t, ops.RecordErrorBatch(context.Background(), []*service.OpsInsertErrorLogInput{job.entry}))
 			require.Len(t, repo.entries, 1)
 			require.Equal(t, queued, *repo.entries[0].UpstreamErrorsJSON)
-			if recovered || tc.source == "upstream" || tc.source == "estimated" || tc.secondFails {
-				require.Len(t, usage.created, 1, "same pre-existing billing branch")
+			if tc.keepalive || tc.terminal || tc.secondFails {
+				// The final reader observed an unexpected EOF, with no output or
+				// counters. The replay guard and the billing decision are distinct.
+				billing := observed[len(observed)-1].Get("billing")
+				require.Equal(t, "upstream_truncated", billing.Get("terminal").String())
+				require.Equal(t, "absent", billing.Get("usage_source").String())
+				require.Equal(t, "skip_estimate", billing.Get("decision").String())
+				require.False(t, billing.Get("effective_output").Bool())
+				require.Empty(t, usage.created, "metadata without output cannot trigger estimation after a confirmed interruption")
+			} else if recovered || tc.source == "upstream" || tc.source == "estimated" {
+				require.Len(t, usage.created, 1, "successful, metered and partial results still settle once")
 				bill := <-usage.created
 				if recovered {
 					require.Equal(t, int64(2), bill.AccountID)

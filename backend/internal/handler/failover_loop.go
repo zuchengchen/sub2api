@@ -74,10 +74,12 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 		return sameAccountRetryDelay
 	}
 	if failoverErr.SameAccountRetryDelay > 0 {
-		return failoverErr.SameAccountRetryDelay
+		return max(failoverErr.SameAccountRetryDelay, failoverErr.UpstreamRetryAfter)
 	}
 	if !failoverErr.RequestScopedTransient {
-		return sameAccountRetryDelay
+		// Pool-mode API keys may supply only the provider delay. Reserve
+		// and sleep for exactly the same interval, even on the first retry.
+		return max(sameAccountRetryDelay, failoverErr.UpstreamRetryAfter)
 	}
 
 	delay := requestScopedRetryDelay

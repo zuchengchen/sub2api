@@ -132,3 +132,30 @@ func TestOpenAIRecoveryRetryHintSources(t *testing.T) {
 	_, ok = parseUpstreamRetryAfterDelay(nil, []byte(`{"retry_after":120,"response":{"metadata":{"headers":{"retry-after":300}}},"error":{"message":"retry-after: 315","retry_after":true,"headers":{"retry-after":["10"]}}}`))
 	require.False(t, ok)
 }
+
+func TestOpenAIRecoveryAPIKey429RequiresExplicitQuotaAndReset(t *testing.T) {
+	key := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	s := &OpenAIGatewayService{}
+	quota := `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`
+	headers := http.Header{"Retry-After": {"600"}}
+	now := time.Now()
+	f := s.newOpenAIAccountFailoverError(key, http.StatusTooManyRequests, headers, []byte(quota), "", false, true)
+	require.Equal(t, OpenAIQuotaExhaustedReason, f.Reason)
+	require.Equal(t, key.ID, f.QuotaAccountID)
+	require.WithinDuration(t, now.Add(600*time.Second), f.QuotaResetAt, 2*time.Second)
+	require.False(t, f.RetryableOnSameAccount)
+	require.Zero(t, f.UpstreamRetryAfter)
+	require.Nil(t, key.RateLimitResetAt, "no OAuth cooldown state")
+	f = s.newOpenAIAccountFailoverError(key, http.StatusTooManyRequests, nil, []byte(quota), "", false, false)
+	require.NotEqual(t, OpenAIQuotaExhaustedReason, f.Reason)
+	for _, body := range []string{
+		`{"error":{"type":"rate_limit_exceeded","message":"usage_limit_reached"}}`,
+		`{"error":{"type":"usage_limit_reached","type":"rate_limit_exceeded"}}`,
+		`{"error":{"type":"usage_limit_reached","message":"rate limit for limit gpt-image"}}`,
+	} {
+		f = s.newOpenAIAccountFailoverError(key, http.StatusTooManyRequests, headers, []byte(body), "", false, true)
+		require.NotEqual(t, OpenAIQuotaExhaustedReason, f.Reason)
+		require.Equal(t, 600*time.Second, f.UpstreamRetryAfter)
+		require.False(t, new(OpenAIRecoveryBudget).ReserveRetry(t.Context(), f, f.UpstreamRetryAfter))
+	}
+}

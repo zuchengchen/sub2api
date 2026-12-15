@@ -433,6 +433,17 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		return &UpstreamFailoverError{StatusCode: statusCode, ResponseBody: responseBody, ResponseHeaders: responseHeaders,
 			Reason: OpenAIQuotaExhaustedReason, Scope: GatewayFailureScopeAccount, QuotaAccountID: account.ID, QuotaResetAt: until}
 	}
+	if statusCode == http.StatusTooManyRequests && account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey {
+		if e, ok := openAIExplicitQuotaRejection(responseBody); ok {
+			// An explicit credential quota with a known reset is account-local.
+			// Never retry it on this key. Existing history guards still decide
+			// whether a different credential can service the turn.
+			if until, known := openAIQuotaDeadline(e, classificationHeaders, time.Now()); known {
+				return &UpstreamFailoverError{StatusCode: statusCode, ResponseBody: responseBody, ResponseHeaders: responseHeaders,
+					Reason: OpenAIQuotaExhaustedReason, Scope: GatewayFailureScopeAccount, QuotaAccountID: account.ID, QuotaResetAt: until}
+			}
+		}
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
 		if upstreamRetryAfter, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
