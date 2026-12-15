@@ -111,14 +111,15 @@ func TestResponsesExactToolHistoryContinuesOnWebSocket(t *testing.T) {
 	svc.cfg.Gateway.CodexFullSynthesis = boolPtrForTest(true)
 	account.Extra[codexFingerprintSeedExtraKey] = "11111111-1111-4111-8111-111111111111"
 	for _, tc := range []struct {
-		name, model, wantUpstreamModel string
-		key                            int64
-		anonymous, changeInput         bool
+		name, model, wantUpstreamModel       string
+		key                                  int64
+		anonymous, changeInput, unknownGroup bool
 	}{
 		{name: "exact_sol_history", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123},
 		{name: "exact_astra_history", model: "gpt-6-astra", wantUpstreamModel: "gpt-6.3-astra", key: 123},
 		{name: "different_arguments", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123, changeInput: true},
 		{name: "without_session", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123, anonymous: true},
+		{name: "unknown_group", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 123, unknownGroup: true},
 		{name: "outside_pilot", model: "gpt-6.1-sol", wantUpstreamModel: "gpt-6.1-sol", key: 124},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,14 +128,18 @@ func TestResponsesExactToolHistoryContinuesOnWebSocket(t *testing.T) {
 				call = strings.Replace(call, `\"test\"`, `\"changed\"`, 1)
 				require.NotEqual(t, autoContinuationCall, call)
 			}
-			wantDelta := tc.key == 123 && !tc.anonymous && !tc.changeInput
+			wantDelta := tc.key == 123 && !tc.anonymous && !tc.changeInput && !tc.unknownGroup
 			for turn, items := range [][]string{nil, {reason, call, autoContinuationTool}} {
 				session := tc.name
 				if tc.anonymous {
 					session = ""
 				}
 				c, _ := httpBridgeContext(session)
-				c.Set("api_key", &APIKey{ID: tc.key, UserID: 444, Group: &Group{Platform: PlatformOpenAI}})
+				group := &Group{Platform: PlatformOpenAI}
+				if !tc.unknownGroup {
+					group.ID = 37
+				}
+				c.Set("api_key", &APIKey{ID: tc.key, UserID: 444, Group: group})
 				c.Request.Header.Set("User-Agent", "claude-cli/2.0.1 (external, cli)")
 				result, err := svc.Forward(context.Background(), c, account, responsesSynthHistoryBody(t, tc.model, items...))
 				require.NoError(t, err)
@@ -154,7 +159,9 @@ func TestResponsesExactToolHistoryContinuesOnWebSocket(t *testing.T) {
 					continue
 				}
 				require.False(t, gjson.GetBytes(frame, "previous_response_id").Exists())
-				if !tc.anonymous {
+				if tc.unknownGroup {
+					require.Equal(t, "no_checkpoint", c.GetString("openai_ws_auto_incremental_reason"))
+				} else if !tc.anonymous {
 					require.Equal(t, "input_mismatch", c.GetString("openai_ws_auto_incremental_reason"))
 				}
 				replayed := gjson.GetBytes(frame, `input.#(type=="function_call")`)
