@@ -795,20 +795,26 @@ func (s *OpsService) GetErrorLogByID(ctx context.Context, id int64) (*OpsErrorLo
 	if s.opsRepo == nil {
 		return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 	}
-	detail, err := s.opsRepo.GetErrorLogByID(ctx, id)
+	stored, err := s.opsRepo.GetErrorLogByID(ctx, id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, infraerrors.NotFound("OPS_ERROR_NOT_FOUND", "ops error log not found")
 		}
 		return nil, infraerrors.InternalServer("OPS_ERROR_LOAD_FAILED", "Failed to load ops error log").WithCause(err)
 	}
-	if detail != nil && strings.TrimSpace(detail.UpstreamErrors) != "" {
+	if stored == nil {
+		return nil, nil
+	}
+	// Billing evidence is per-reader enrichment, never part of the stored error.
+	detail := *stored
+	detail.BillingChecks = nil
+	if strings.TrimSpace(detail.UpstreamErrors) != "" {
 		if normalized, normalizeErr := normalizeOpsUpstreamErrorsJSON(detail.UpstreamErrors); normalizeErr == nil {
 			detail.UpstreamErrors = normalized
-			s.checkFailureBilling(ctx, detail)
+			s.checkFailureBilling(ctx, &detail)
 		}
 	}
-	return detail, nil
+	return &detail, nil
 }
 
 // GetUserErrorRequestDetail 返回某用户自己某条错误请求的脱敏详情(含 error_body)。

@@ -115,3 +115,30 @@ func TestOpenAIOverloadFairnessLocalDenialDoesNotPenalizeNewAccount(t *testing.T
 	require.Equal(t, "target", service.ResolveOpenAIMessagesUpstreamModel(a, "public", "default"))
 	require.Equal(t, "default", service.ResolveOpenAIMessagesUpstreamModel(a, "other", "default"))
 }
+
+func TestOpenAIOverloadFairnessRenewalRequiresRecentIndependentAccounts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &openAIOverloadGate{}
+		a, b := pressureAccount(1, "synthetic-one"), pressureAccount(2, "synthetic-two")
+		hot := overloadRoute{37, "gpt-a", "chat"}
+		for _, account := range []*service.Account{a, b, a, b} {
+			g.observe(hot, account, true, false)
+		}
+		initial := g.lanes[hot].until
+		time.Sleep(4 * time.Second)
+		g.observe(hot, a, true, false)
+		renewed := g.lanes[hot].until
+		require.True(t, renewed.After(initial), "both accounts are still in the sample window")
+
+		time.Sleep(4 * time.Second)
+		for range 5 {
+			g.observe(hot, a, true, false)
+		}
+		require.Equal(t, renewed, g.lanes[hot].until, "a single failing account cannot keep a lane active")
+		time.Sleep(time.Until(renewed))
+		g.observe(hot, a, true, false)
+		require.False(t, time.Now().Before(g.lanes[hot].until))
+		g.observe(hot, b, true, false)
+		require.True(t, g.lanes[hot].until.After(time.Now()), "fresh independent overload can reopen the lane")
+	})
+}

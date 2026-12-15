@@ -195,7 +195,8 @@ func (g *openAIOverloadGate) observe(route overloadRoute, account *service.Accou
 	l.successes = 0
 	copy(l.recent[1:], l.recent[:len(l.recent)-1])
 	l.recent[0] = overloadSample{account.ID, identity, now}
-	if now.Before(l.until) || l.repeated(now) {
+	// Renewal requires the same recent cross-account evidence as activation.
+	if l.repeated(now) {
 		if !now.Before(l.until) {
 			l.next = now.Add(overloadProbeInterval)
 		}

@@ -5,8 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 )
 
 // OpsBillingCheck is a point-in-time read. Usage rows are not themselves
@@ -30,6 +33,14 @@ type opsBillingDigestReader interface {
 }
 
 func (s *OpsService) checkFailureBilling(ctx context.Context, d *OpsErrorLogDetail) {
+	// A scoped key may inspect an error without permission to read usage.
+	// Gate both the digest search and the ledger lookup before either can run.
+	if p := adminaccess.FromContext(ctx); p != nil {
+		perms := p.Policy.GlobalPermissions
+		if !slices.Contains(perms, "ops.errors.read") || !slices.Contains(perms, "usage.read") {
+			return
+		}
+	}
 	repo, ok := s.opsRepo.(opsBillingReader)
 	if !ok || d.APIKeyID == nil || *d.APIKeyID <= 0 || !strings.Contains(d.UpstreamErrors, "usage_request_id_sha256") {
 		return
