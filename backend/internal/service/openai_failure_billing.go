@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -279,7 +280,9 @@ func meteredWSTurnID(connection string, turn int) string {
 	if connection == "" || turn <= 0 {
 		return ""
 	}
-	return "ws-turn:" + BillingRequestIDSHA256(connection+"\x00"+strconv.Itoa(turn))
+	// Encode all 256 bits within usage_logs.request_id (VARCHAR(64)).
+	digest := sha256.Sum256([]byte(connection + "\x00" + strconv.Itoa(turn)))
+	return "ws-turn:" + base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
 // OpenAIWSTurnForSettlement makes a private copy for the billing worker. The

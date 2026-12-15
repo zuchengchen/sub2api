@@ -114,3 +114,21 @@ func TestOpenAIRecoveryAuthResendAndPrewarm(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, checkOpenAIAuthResend(ctx), context.Canceled)
 }
+
+func TestOpenAIRecoveryRetryHintSources(t *testing.T) {
+	for _, raw := range []string{
+		`{"error":{"headers":{"Retry-After":"315"}}}`,
+		`{"error":{"retry_after_ms":315000}}`,
+		`{"response":{"error":{"headers":{"RETRY_AFTER_ms":315000,"retry-after":"2"}}}}`,
+		`{"response":{"error":{"retry_after":315}}}`,
+	} {
+		delay, ok := parseUpstreamRetryAfterDelay(http.Header{"retry-after-ms": {"1"}}, []byte(raw))
+		require.True(t, ok)
+		require.Equal(t, 315*time.Second, delay)
+	}
+	delay, ok := parseUpstreamRetryAfterDelay(http.Header{"retry-after-ms": {"1", "315000"}}, nil)
+	require.True(t, ok)
+	require.Equal(t, 315*time.Second, delay)
+	_, ok = parseUpstreamRetryAfterDelay(nil, []byte(`{"retry_after":120,"response":{"metadata":{"headers":{"retry-after":300}}},"error":{"message":"retry-after: 315","retry_after":true,"headers":{"retry-after":["10"]}}}`))
+	require.False(t, ok)
+}

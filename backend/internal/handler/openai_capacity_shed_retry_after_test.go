@@ -91,3 +91,22 @@ func TestOpenAIGatewayHandlerResponses_AllAccountsLongOverloadFailsFast503(t *te
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	require.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "servers are currently overloaded")
 }
+
+func TestOpenAIGatewayHandlerResponses_OverloadRetryAfterVariantsStopBeforeSwitch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, hint := range []string{`"headers":{"Retry-After":"315"}`, `"retry_after_ms":315000`} {
+		resp := capacityShedSSEOverloadResponse("315")
+		stream, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		resp.Body = io.NopCloser(bytes.NewReader(bytes.Replace(stream, []byte(`"headers":{"retry-after":"315"}`), []byte(hint), 1)))
+		upstream := newAstraProCapturedUpstream(resp, astra200())
+		handler := newOpenAIResponsesFailoverTestHandler(t, upstream)
+		c, rec := newAstraProFailoverContext(t, astraProRequestBody)
+		handler.Responses(c)
+		_, ids, _ := upstream.snapshot()
+		require.Equal(t, []int64{1}, ids)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		require.Equal(t, "315", rec.Header().Get("Retry-After"))
+	}
+}

@@ -317,6 +317,7 @@ func TestBillingMeteredWSMissingResponseIDUsesOnlyAdmittedTurn(t *testing.T) {
 	result := &OpenAIForwardResult{OpenAIWSMode: true, Usage: OpenAIUsage{InputTokens: 13}}
 	first := OpenAIWSTurnForSettlement(ctx, 1, result)
 	require.NotEmpty(t, first.RequestID)
+	require.LessOrEqual(t, len(first.RequestID), 64)
 	require.Empty(t, result.RequestID)
 	require.Equal(t, first.RequestID, OpenAIWSTurnForSettlement(ctx, 1, result).RequestID)
 	second := OpenAIWSTurnForSettlement(ctx, 2, result)

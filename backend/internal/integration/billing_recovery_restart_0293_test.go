@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -177,7 +178,9 @@ func testBillingRecoveryDuplicateTerminal(t *testing.T) {
 	ops := service.NewOpsService(repository.NewOpsRepository(store.db), nil, nil, nil, nil, nil, nil, nil, nil)
 	var cost float64
 	for i, n := range inputs {
-		id := fmt.Sprintf("ws-turn:%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", clientID, i+1))))
+		turnHash := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d", clientID, i+1)))
+		id := "ws-turn:" + base64.RawURLEncoding.EncodeToString(turnHash[:])
+		require.LessOrEqual(t, len(id), 64)
 		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(id)))
 		var auditID int64
 		var matches int
