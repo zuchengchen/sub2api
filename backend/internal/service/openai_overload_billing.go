@@ -240,6 +240,9 @@ func openAIHTTPOverloadEvidence(account *Account, body []byte) *openAIOverloadBi
 	}
 	billing.overloaded = true
 	billing.observeOutput(body, "response.failed")
+	if !billing.effectiveOutput {
+		billing.effectiveOutput = openAIChatChoicesHaveOutput(gjson.GetBytes(body, "choices"))
+	}
 	billing.observeUsage(body, "response.failed")
 	return &billing
 }
@@ -341,29 +344,43 @@ func (s *OpenAIGatewayService) meteredOpenAIHTTPOverload(c *gin.Context, resp *h
 	return partial, fmt.Errorf("upstream overloaded: HTTP %d", resp.StatusCode)
 }
 
-// A Chat role, empty chunk, usage report or [DONE] is not a first token.
+// A Chat error may carry output in the same envelope. Inspect only provider
+// choices, never the error message or echoed request. A role alone is empty.
 func openAIRawChatEffectiveOutput(payload string) bool {
-	for _, choice := range gjson.Get(payload, "choices").Array() {
-		delta := choice.Get("delta")
-		for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal", "audio.data", "audio.transcript", "function_call.name", "function_call.arguments"} {
-			if strings.TrimSpace(delta.Get(field).Str) != "" {
-				return true
-			}
+	return openAIChatChoicesHaveOutput(gjson.Get(payload, "choices"))
+}
+
+func openAIChatChoicesHaveOutput(choices gjson.Result) bool {
+	for _, choice := range choices.Array() {
+		if openAIChatMessageHasOutput(choice.Get("delta")) || openAIChatMessageHasOutput(choice.Get("message")) {
+			return true
 		}
-		for _, part := range delta.Get("content").Array() {
-			if openAIBillingMediaPart(part) || strings.TrimSpace(part.Get("text").Str) != "" {
-				return true
-			}
+	}
+	return false
+}
+
+func openAIChatMessageHasOutput(message gjson.Result) bool {
+	if !message.IsObject() {
+		return false
+	}
+	for _, field := range []string{"content", "reasoning_content", "reasoning", "reasoning_text", "refusal", "audio.data", "audio.transcript", "function_call.name", "function_call.arguments"} {
+		if strings.TrimSpace(message.Get(field).Str) != "" {
+			return true
 		}
-		for _, image := range delta.Get("images").Array() {
-			if openAIBillingMediaPart(image) {
-				return true
-			}
+	}
+	for _, part := range message.Get("content").Array() {
+		if openAIBillingMediaPart(part) || strings.TrimSpace(part.Get("text").Str) != "" || strings.TrimSpace(part.Get("refusal").Str) != "" {
+			return true
 		}
-		for _, call := range delta.Get("tool_calls").Array() {
-			if call.Get("function.name").Str != "" || call.Get("function.arguments").Str != "" || call.Get("custom.name").Str != "" || call.Get("custom.input").Str != "" {
-				return true
-			}
+	}
+	for _, image := range message.Get("images").Array() {
+		if openAIBillingMediaPart(image) {
+			return true
+		}
+	}
+	for _, call := range message.Get("tool_calls").Array() {
+		if call.Get("function.name").Str != "" || call.Get("function.arguments").Str != "" || call.Get("custom.name").Str != "" || call.Get("custom.input").Str != "" {
+			return true
 		}
 	}
 	return false

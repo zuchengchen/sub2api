@@ -560,6 +560,10 @@ func (b *ccOverloadFailure) observeChunk(payload string) bool {
 	if !gjson.Valid(payload) {
 		b.uncertain = true
 	}
+	// Process the choices before an error on this very frame ends the scan.
+	if !b.effectiveOutput {
+		b.effectiveOutput = openAIRawChatEffectiveOutput(payload)
+	}
 	escaped := strings.Contains(payload, `\u`)
 	if escaped || strings.Contains(payload, `"error"`) || strings.Contains(payload, `"code"`) || strings.Contains(payload, `"message"`) {
 		b.observe([]byte(payload), "error")
@@ -570,9 +574,6 @@ func (b *ccOverloadFailure) observeChunk(payload string) bool {
 	} else if strings.Contains(payload, `"usage"`) {
 		// Chat reports usage at the top level. Ignore echoed data.usage.
 		b.observeUsage([]byte(payload), "error")
-	}
-	if !b.effectiveOutput {
-		b.effectiveOutput = openAIRawChatEffectiveOutput(payload)
 	}
 	return false
 }
