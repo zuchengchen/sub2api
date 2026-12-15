@@ -12,10 +12,12 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -69,7 +71,16 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 		t.Run(fmt.Sprintf("subscription=%t", subscription), func(t *testing.T) {
 			store := newCodexIntegrationStore(t)
 			upstream := newCodexIntegrationUpstream(t)
-			upstream.faults = &codexIntegrationFaults{subscription: subscription, ledger: true, http: billingRecoverySyntheticSSE}
+			upstream.faults = &codexIntegrationFaults{subscription: subscription, ledger: true, http: func(w http.ResponseWriter, r codexIntegrationRequest) bool {
+				if r.marker == "billing-retry" && len(upstream.requestsFor(r.marker)) == 1 {
+					w.Header().Set("Retry-After-Ms", "100")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"code":"server_is_overloaded","type":"service_unavailable_error","message":"Our servers are currently overloaded."}}`)
+					return true
+				}
+				return billingRecoverySyntheticSSE(w, r)
+			}}
 			f := newCodexIntegrationGateway(t, store, upstream, "http")
 			key := f.keys[0]
 			paid := 0
@@ -95,10 +106,32 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 					if tc.marker == "interrupted-metered" {
 						f.armBillingRecoveryRestart(t)
 					}
+					dropped := handler.OpsErrorLogDroppedTotal()
 					var resp *http.Response
 					var err error
 					if tc.decision == "cancel" {
-						resp, err = f.post(ctx, key.Key, tc.marker, "/v1/responses")
+						// Observe the real inbound cancellation before ending the upstream
+						// stream. Otherwise EOF may win the race and test a truncation instead.
+						canceled := make(chan struct{}, 1)
+						observed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							signal := func() {
+								select {
+								case canceled <- struct{}{}:
+								default:
+								}
+							}
+							stop := context.AfterFunc(r.Context(), signal)
+							defer func() {
+								stop()
+								if r.Context().Err() != nil {
+									signal()
+								}
+							}()
+							f.server.Config.Handler.ServeHTTP(w, r)
+						}))
+						defer observed.Close()
+						observedClient := &codexIntegrationGateway{server: observed}
+						resp, err = observedClient.post(ctx, key.Key, tc.marker, "/v1/responses")
 						require.NoError(t, err)
 						scan := bufio.NewScanner(resp.Body)
 						seen := false
@@ -111,6 +144,11 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 						require.True(t, seen)
 						cancel()
 						require.NoError(t, resp.Body.Close())
+						select {
+						case <-canceled:
+						case <-time.After(4 * time.Second):
+							t.Fatal("gateway did not observe the downstream cancellation")
+						}
 						upstream.finishCancel()
 					} else {
 						body := fmt.Sprintf(`{"model":"gpt-5.2","stream":true,"messages":[{"role":"user","content":%q}]}`, tc.marker)
@@ -203,12 +241,14 @@ func TestOpenAIFailureBillingRecoveryLedger(t *testing.T) {
 						require.Len(t, f.rows(t, key.ID), paid)
 					}
 					f.checkBillingRecoveryBalance(t, subscription, cost)
+					f.checkBillingRecoveryAudit(t, ingressID, requestID, tc.source, tc.decision, dropped, len(attempts))
 					t.Logf("decision=%s source=%s effective_output=%t review_required=%t attempts=%d paid_rows=%d aggregate=%.9f", tc.decision, tc.source, tc.effective, tc.review, len(attempts), paid, cost)
 				})
 				if t.Failed() {
 					return
 				}
 			}
+			t.Run("recovered_second_attempt", func(t *testing.T) { f.checkBillingSecondAttempt(t, subscription, paid, cost) })
 		})
 	}
 	t.Run("ws_duplicate_terminal", testBillingRecoveryDuplicateTerminal)
