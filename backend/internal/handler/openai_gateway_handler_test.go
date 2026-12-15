@@ -1141,6 +1141,39 @@ func TestOpenAIResponsesWebSocket_FirstMessageTimeoutUsesConfig(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
+func TestOpenAIResponsesWebSocket_CodexReasoningIncluded(t *testing.T) {
+	const name = "X-Reasoning-Included"
+	for _, tc := range []struct {
+		name, ua         string
+		enabled, blocked bool
+		want             []string
+	}{
+		{"codex", "codex_vscode/0.177.4", true, false, []string{"1"}},
+		{"disabled", "codex_cli_rs/0.177.4", false, false, nil},
+		{"filtered", "codex_cli_rs/0.177.4", true, true, nil},
+		{"other client", "other-codex_cli_rs/1", true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOpenAIHandlerForPreviousResponseIDValidation(t, nil)
+			h.cfg = &config.Config{}
+			h.cfg.Gateway.OpenAIWS.CodexReasoningIncluded = tc.enabled
+			if tc.blocked {
+				h.cfg.Security.ResponseHeaders = config.ResponseHeaderConfig{Enabled: true, ForceRemove: []string{name}}
+			}
+			server := newOpenAIWSHandlerTestServer(t, h, middleware.AuthSubject{UserID: 1, Concurrency: 1})
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			headers := http.Header{"User-Agent": {tc.ua}, name: {"client-supplied"}}
+			conn, resp, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/openai/v1/responses", &coderws.DialOptions{HTTPHeader: headers})
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			require.Equal(t, http.StatusSwitchingProtocols, resp.StatusCode)
+			require.Equal(t, tc.want, resp.Header.Values(name))
+		})
+	}
+}
+
 func TestOpenAIResponsesWebSocket_AnnouncesClientReadLimit(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

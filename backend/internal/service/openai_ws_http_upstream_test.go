@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -95,6 +96,48 @@ func newOpenAIWSHTTPUpstreamOAuthAccount(extra map[string]any) *Account {
 }
 
 const openAIWSHTTPUpstreamCompleted = `{"type":"response.completed","response":{"id":"resp_ws_http_1","model":"gpt-5.5","usage":{"input_tokens":2,"output_tokens":1}}}`
+
+func TestOpenAIWSHTTPUpstream_ReasoningIncluded(t *testing.T) {
+	const name = "X-Reasoning-Included"
+	for _, tc := range []struct {
+		name   string
+		stream bool
+		values []string
+		block  bool
+		want   []string
+	}{
+		{"stream", true, []string{"1"}, false, []string{"1"}},
+		{"json", false, []string{"true"}, false, []string{"true"}},
+		{"presence only", true, []string{""}, false, []string{""}},
+		{"absent", true, nil, false, nil},
+		{"filtered", true, []string{"1"}, true, nil},
+		{"filtered json", false, []string{"1"}, true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newOpenAIWSHTTPUpstreamTestConfig(true)
+			h := newOpenAIWSHTTPUpstreamHarness(cfg,
+				`{"type":"response.created","response":{"id":"resp_ws_http_1"}}`, openAIWSHTTPUpstreamCompleted)
+			defer h.svc.openaiWSPool.Close()
+			if tc.block {
+				cfg.Security.ResponseHeaders = config.ResponseHeaderConfig{Enabled: true, ForceRemove: []string{"x-reasoning-included"}}
+				h.svc.responseHeaderFilter = compileResponseHeaderFilter(cfg)
+			}
+			h.dialer.handshake = http.Header{"X-Request-Id": {"handshake-only"}}
+			if tc.values != nil {
+				h.dialer.handshake[name] = tc.values
+			}
+			c, rec := newOpenAIWSHTTPUpstreamContext("/openai/v1/responses")
+			c.Writer.Header().Set(name, "stale")
+			body := []byte(fmt.Sprintf(`{"model":"gpt-5.5","stream":%t,"instructions":"test","input":[{"type":"input_text","text":"hi"}]}`, tc.stream))
+			result, err := h.svc.Forward(context.Background(), c, newOpenAIWSHTTPUpstreamOAuthAccount(nil), body)
+			require.NoError(t, err)
+			require.True(t, result.OpenAIWSMode)
+			headers := rec.Result().Header
+			require.Equal(t, tc.want, headers.Values(name))
+			require.NotEqual(t, "handshake-only", headers.Get("X-Request-Id"))
+		})
+	}
+}
 
 func TestOpenAIWSHTTPUpstream_OAuthHTTPClientDecisionMatrix(t *testing.T) {
 	gin.SetMode(gin.TestMode)

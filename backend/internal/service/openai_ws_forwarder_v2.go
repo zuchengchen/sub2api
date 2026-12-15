@@ -939,11 +939,22 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		return resultWithUsage()
 	}
 
+	// A failed attempt can still switch accounts. Publish only the winning
+	// connection's marker, immediately before committing the HTTP response.
+	writeReasoningHeader := func() {
+		if c.Writer.Written() {
+			return
+		}
+		const name = "X-Reasoning-Included"
+		dst := c.Writer.Header()
+		dst.Del(name)
+		if values := lease.HandshakeHeaders().Values(name); len(values) > 0 {
+			responseheaders.WriteFilteredHeaders(dst, http.Header{name: values}, s.responseHeaderFilter)
+		}
+	}
+
 	var flusher http.Flusher
 	if reqStream {
-		if s.responseHeaderFilter != nil {
-			responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{}, s.responseHeaderFilter)
-		}
 		c.Header("Content-Type", "text/event-stream")
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Connection", "keep-alive")
@@ -984,6 +995,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
+		if !wroteDownstream {
+			writeReasoningHeader()
+		}
 		_, wErr := c.Writer.Write(frame)
 		if wErr == nil {
 			s.noteOpenAICodexTurnStateEvent(c, account, message)
@@ -1815,6 +1829,7 @@ readLoop:
 		} else {
 			finalResponse = stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse)
 		}
+		writeReasoningHeader()
 		c.Data(http.StatusOK, "application/json", prepareOpenAIImageOutput(c, finalResponse))
 	} else {
 		flushStreamWriter(true)

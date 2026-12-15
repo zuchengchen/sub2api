@@ -29,6 +29,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/userfacing"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -3249,6 +3250,14 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	clientReadLimit := service.ResolveOpenAIWSClientReadLimitBytes(h.cfg)
 	service.SetOpenAIWSClientMaxMessageBytesHeader(c.Writer.Header(), clientReadLimit)
+	// Codex checks presence on the 101 once per connection. The upstream
+	// is selected later, so this is an operator assertion, never a client echo.
+	if h.cfg != nil && h.cfg.Gateway.OpenAIWS.CodexReasoningIncluded &&
+		openAICompatibleRequestPlatform(ctx, apiKey) == service.PlatformOpenAI &&
+		openai.IsCodexOfficialClientRequestStrict(c.Request.UserAgent()) {
+		filter := responseheaders.CompileHeaderFilter(h.cfg.Security.ResponseHeaders)
+		responseheaders.WriteFilteredHeaders(c.Writer.Header(), http.Header{"X-Reasoning-Included": {"1"}}, filter)
+	}
 	wsConn, err := coderws.Accept(c.Writer, c.Request, &coderws.AcceptOptions{
 		CompressionMode: coderws.CompressionContextTakeover,
 	})

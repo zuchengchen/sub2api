@@ -500,6 +500,9 @@ gateway:
     ingress_mode_default: ctx_pool
     # 完整读取并解压首条客户端消息的总超时（秒）；大请求或慢链路可调高到 120-300。
     client_first_message_timeout_seconds: 30
+    # 原生 WS 在首帧选路之前握手。仅在所有候选上游均已计入推理用量时开启，
+    # 使 Codex 客户端跳过历史推理估算。关闭时不发送 X-Reasoning-Included。
+    codex_reasoning_included: false
     # Close a client WebSocket that stays idle between completed turns (seconds). Set 0 to disable.
     ingress_inter_turn_idle_timeout_seconds: 300
     # Limit live client WebSocket ingress sessions per API key across all instances. Set 0 to disable.

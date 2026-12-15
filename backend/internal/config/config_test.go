@@ -579,6 +579,7 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 		t.Fatalf("Load() error: %v", err)
 	}
 
+	require.Equal(t, false, cfg.Gateway.OpenAIWS.CodexReasoningIncluded)
 	if !cfg.Gateway.OpenAIWS.Enabled {
 		t.Fatalf("Gateway.OpenAIWS.Enabled = false, want true")
 	}
