@@ -890,14 +890,14 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 
 	// Lock the group row to avoid concurrent writes while we cascade.
 	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type, platform FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	rows, err := exec.QueryContext(ctx, "SELECT id, platform FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
 	if err != nil {
 		return nil, err
 	}
 	var lockedID int64
-	var subscriptionType, platform string
+	var platform string
 	if rows.Next() {
-		if err := rows.Scan(&lockedID, &subscriptionType, &platform); err != nil {
+		if err := rows.Scan(&lockedID, &platform); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -970,32 +970,27 @@ func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, r
 		return nil, err
 	}
 
+	// A group can change from subscription to standard without removing
+	// its subscriptions. Invalidate exactly the rows affected by this delete.
+	rows, err = exec.QueryContext(ctx, `UPDATE user_subscriptions SET deleted_at = NOW()
+		WHERE group_id = $1 AND deleted_at IS NULL RETURNING user_id`, id)
+	if err != nil {
+		return nil, err
+	}
 	var affectedUserIDs []int64
-	if subscriptionType == service.SubscriptionTypeSubscription {
-		// 只查询未软删除的订阅，避免通知已取消订阅的用户
-		rows, err := exec.QueryContext(ctx, "SELECT user_id FROM user_subscriptions WHERE group_id = $1 AND deleted_at IS NULL", id)
-		if err != nil {
+	for rows.Next() {
+		var userID int64
+		if err := rows.Scan(&userID); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		for rows.Next() {
-			var userID int64
-			if scanErr := rows.Scan(&userID); scanErr != nil {
-				_ = rows.Close()
-				return nil, scanErr
-			}
-			affectedUserIDs = append(affectedUserIDs, userID)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-
-		// 软删除订阅：设置 deleted_at 而非硬删除
-		if _, err := exec.ExecContext(ctx, "UPDATE user_subscriptions SET deleted_at = NOW() WHERE group_id = $1 AND deleted_at IS NULL", id); err != nil {
-			return nil, err
-		}
+		affectedUserIDs = append(affectedUserIDs, userID)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	// 2. Remove the group id from user_allowed_groups join table.

@@ -322,7 +322,13 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 	// 同时显式设置 updated_at，避免二次查询带来的并发可见性问题。
 	client := clientFromContext(ctx, r.client)
 	if fields.GroupID && key.GroupID != nil {
-		return withLiveGroup(ctx, client, *key.GroupID, func(tx *dbent.Client) error {
+		groupIDs := []int64{*key.GroupID}
+		if b := fields.UserBinding; b != nil && !b.Confirmed && b.PreviousGroupID != nil && *b.PreviousGroupID != *key.GroupID {
+			// An ordinary edit must not recover an invalid binding. Lock both
+			// groups in ID order before taking the key lock, as in deletion.
+			groupIDs = append(groupIDs, *b.PreviousGroupID)
+		}
+		err := withLiveGroups(ctx, client, groupIDs, func(tx *dbent.Client) error {
 			if fields.UserBinding != nil {
 				if err := lockUserKeyBinding(ctx, tx, key, fields.UserBinding); err != nil {
 					return err
@@ -330,6 +336,10 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *service.APIKey, fiel
 			}
 			return updateAPIKey(ctx, tx, key, fields)
 		})
+		if len(groupIDs) > 1 && errors.Is(err, service.ErrGroupNotFound) {
+			return service.ErrKeyBindingChanged
+		}
+		return err
 	}
 	return updateAPIKey(ctx, client, key, fields)
 }

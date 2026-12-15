@@ -169,7 +169,7 @@ func TestGroupDeleteSerializesWithKeyMovesAndNewSubscriptions(t *testing.T) {
 		_, err := groups.DeleteCascadeReviewed(ctx, group.ID, false, &service.GroupDeleteConfirmation{Confirm: true, GroupID: group.ID, ImpactToken: before.ImpactToken})
 		done <- err
 	}()
-	waitForLock("SELECT id, subscription_type, platform FROM groups", 1)
+	waitForLock("SELECT id, platform FROM groups", 1)
 	require.NoError(t, addTx.Commit())
 	require.ErrorIs(t, <-done, service.ErrGroupDeleteImpactChanged)
 	_, err = groups.DeleteCascade(ctx, group.ID)
