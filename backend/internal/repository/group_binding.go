@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 
+	"entgo.io/ent/dialect"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/group"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -20,7 +22,17 @@ func withLiveGroup(ctx context.Context, client *dbent.Client, groupID int64, wri
 	} else if !errors.Is(err, dbent.ErrTxStarted) {
 		return err
 	}
-	if err := lockLiveGroups(ctx, client, []int64{groupID}); err != nil {
+	if client.Driver().Dialect() == dialect.SQLite {
+		// SQLite has no row-level FOR SHARE. Keep the live check and write
+		// in one transaction so a stale snapshot cannot be promoted to a writer.
+		live, err := client.Group.Query().Where(group.IDEQ(groupID), group.DeletedAtIsNil()).Exist(ctx)
+		if err != nil {
+			return err
+		}
+		if !live {
+			return service.ErrGroupNotFound
+		}
+	} else if err := lockLiveGroups(ctx, client, []int64{groupID}); err != nil {
 		return err
 	}
 	if err := write(client); err != nil {
