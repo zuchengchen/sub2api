@@ -20,11 +20,12 @@ import (
 // This view exists only during the actual fresh dial, after HeadersFactory.
 // It must never be stored in the registry or in a delayed prewarm snapshot.
 type openAIWSFreshDialInfo struct {
-	native  bool
-	Request openAIWSAcquireRequest
-	Headers http.Header
-	Config  *config.Config
-	Dialer  openAIWSClientDialer
+	native          bool
+	credentialOwner *Account
+	Request         openAIWSAcquireRequest
+	Headers         http.Header
+	Config          *config.Config
+	Dialer          openAIWSClientDialer
 }
 
 type openAIWSFreshDialHook func(context.Context, openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error)
@@ -68,6 +69,12 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		owner, err := s.openAIOAuthCredentialOwner(ctx, req.Account)
 		if err != nil || owner == nil || !owner.IsOpenAIOAuth() {
 			return nil, nil // missing attribution must not deny an existing path
+		}
+		if actual := info.credentialOwner; actual != nil && actual != owner {
+			if !sameOpenAIModelAttemptRoute(owner, actual) || !openAIInferenceBearerMatches(actual, info.Headers) {
+				return nil, nil
+			}
+			owner = actual
 		}
 		key, ok := openAIWSEdgeDialKey(ctx, info, owner, userID, apiKeyID, groupID, finalModel)
 		if !ok {
@@ -152,12 +159,18 @@ func openAIWSEdgeDialKey(ctx context.Context, info openAIWSFreshDialInfo, owner 
 		}
 		egress = hashOpenAIWSEdgeDialParts("explicit-proxy", proxyURL)
 	}
+	// A reauthorization may leave the bearer unchanged. Never carry a
+	// denial or an in-flight probe into another credential revision.
+	revision := openAICredentialAttemptDigest(owner)
+	if revision == ([sha256.Size]byte{}) {
+		return openAIWSEdgeBackoffKey{}, false
+	}
 	return makeOpenAIWSEdgeBackoffKey(openAIWSEdgeBackoffScope{
 		AccountID: req.Account.ID, CredentialOwnerID: owner.ID,
 		CredentialNamespace: hashOpenAIWSEdgeDialParts(owner.Platform, owner.Type, owner.GetChatGPTAccountID(), owner.GetChatGPTUserID(), owner.GetCredential("client_id"), owner.GetCredential(openAIAuthModeCredentialKey), owner.GetCredential(openAIAuthModeLegacyCredentialKey)),
 		UserID:              userID, APIKeyID: apiKeyID, GroupID: groupID,
 		Egress: egress, Target: hashOpenAIWSEdgeDialParts(target.String(), strings.TrimSpace(model)),
-		CredentialGeneration: hashOpenAIWSEdgeDialParts(authorization, info.Headers.Get("Cookie"), info.Headers.Get("Chatgpt-Account-Id")),
+		CredentialGeneration: hashOpenAIWSEdgeDialParts(string(revision[:]), authorization, info.Headers.Get("Cookie"), info.Headers.Get("Chatgpt-Account-Id")),
 		Transport:            transport,
 	})
 }

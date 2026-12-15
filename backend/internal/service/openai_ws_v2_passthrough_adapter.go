@@ -1852,8 +1852,9 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 		var edgeLease *openAIWSEdgeDialLease
 		if beforeFreshDial != nil {
 			edgeLease, err = beforeFreshDial(dialCtx, openAIWSFreshDialInfo{
-				Request: openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
-				Headers: headers, Config: s.cfg, Dialer: dialer,
+				credentialOwner: dialCredentialOwner,
+				Request:         openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
+				Headers:         headers, Config: s.cfg, Dialer: dialer,
 			})
 			if err != nil {
 				cancelDial()

@@ -2773,7 +2773,8 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	var edgeLease *openAIWSEdgeDialLease
 	if req.BeforeFreshDial != nil {
 		edgeLease, err = req.BeforeFreshDial(ctx, openAIWSFreshDialInfo{
-			Request: req, Headers: headers, Config: p.cfg, Dialer: p.clientDialer,
+			credentialOwner: credentialOwner,
+			Request:         req, Headers: headers, Config: p.cfg, Dialer: p.clientDialer,
 		})
 		if err != nil {
 			edgeLease.Finish(err, time.Now())

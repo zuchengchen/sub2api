@@ -220,7 +220,7 @@ func TestOAuthReliabilityWSEdgeDialScopeUsesActualRouteAndCredentials(t *testing
 	info := openAIWSFreshDialInfo{Request: openAIWSAcquireRequest{Account: account, WSURL: "wss://fixture.invalid/responses"}, Headers: http.Header{"Authorization": {"Bearer credential-fixture"}}, Config: &config.Config{}, Dialer: newDefaultOpenAIWSClientDialer()}
 	key, ok := openAIWSEdgeDialKey(context.Background(), info, account, 11, 22, 33, "model-fixture")
 	require.True(t, ok)
-	for _, tc := range []string{"user", "apikey", "group", "model", "target", "proxy", "credential", "transport", "owner"} {
+	for _, tc := range []string{"user", "apikey", "group", "model", "target", "proxy", "credential", "revision", "transport", "owner"} {
 		next := info
 		next.Headers = info.Headers.Clone()
 		user, apiKey, group, model, owner := int64(11), int64(22), int64(33), "model-fixture", account
@@ -239,6 +239,9 @@ func TestOAuthReliabilityWSEdgeDialScopeUsesActualRouteAndCredentials(t *testing
 			next.Request.ProxyURL = "http://proxy-user:proxy-password@proxy.invalid:8080"
 		case "credential":
 			next.Headers.Set("Authorization", "Bearer rotated-fixture")
+		case "revision":
+			owner = snapshotOAuthRefreshAccount(account)
+			owner.Credentials["_token_version"] = "different"
 		case "transport":
 			next.Headers.Set("User-Agent", "changed-wire-profile")
 		case "owner":
