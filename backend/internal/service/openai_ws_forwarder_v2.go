@@ -425,6 +425,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	defer acquireCancel()
 
 	acquireRequest := openAIWSAcquireRequest{
+		httpOrigin:        true,
 		sessionGeneration: openAIWSSessionGeneration(ctx),
 		Account:           account,
 		WSURL:             wsURL,

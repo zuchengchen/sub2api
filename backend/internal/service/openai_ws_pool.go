@@ -86,6 +86,7 @@ type openAIWSAcquireRequest struct {
 	// Local request metadata. Never sent on the wire.
 	sessionGeneration uint64
 	oauthReuseScope   string
+	httpOrigin        bool // diagnostic only, including when a dial has no backoff lease
 	preconnect        bool // reserve a fresh, private socket pending first-frame admission
 	Account           *Account
 	WSURL             string
@@ -2838,7 +2839,11 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			modelAttempt:    modelAttempt,
 		}
 		edgeLease.Finish(dialErr, time.Now())
-		dialErr.setEdgeRecovery(edgeLease)
+		if req.httpOrigin {
+			dialErr.setHTTPEdgeRecovery(edgeLease)
+		} else {
+			dialErr.setEdgeRecovery(edgeLease)
+		}
 		return nil, dialErr
 	}
 	if conn == nil {

@@ -409,6 +409,10 @@ export default {
         recovery: {
           title: 'WebSocket recovery',
           ws_edge_handshake: 'Upstream edge rejected the handshake',
+          http_backoff_unscoped: 'No active WebSocket backoff scope for this HTTP request',
+          http_backoff_observed: 'This HTTP request counted toward WebSocket backoff',
+          http_backoff_cooldown_started: 'This HTTP request started a WebSocket cooldown',
+          http_backoff_ignored: 'This HTTP request did not count toward WebSocket backoff',
           ws_edge_cooldown: 'Local cooldown',
           ws_edge_probe_pending: 'Probe already in progress',
           ws_edge_confirmation_timeout: 'Timed out waiting for handshake confirmation',

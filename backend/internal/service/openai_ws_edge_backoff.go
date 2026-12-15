@@ -150,6 +150,7 @@ type openAIWSEdgeDialLease struct {
 	epoch        uint64
 	probe        bool
 	native       bool
+	observed     bool // this rejection was counted in the current epoch
 	tripped      bool // published by Finish to the caller responsible for this dial
 	blockedUntil time.Time
 	ctx          context.Context
@@ -304,6 +305,7 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			entry.windowStart = now
 		}
 		entry.failures++
+		l.observed = true
 		if l.probe || entry.failures >= openAIWSEdgeBackoffFailureThreshold {
 			l.tripped = true
 			entry.failures = openAIWSEdgeBackoffFailureThreshold

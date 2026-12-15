@@ -40,11 +40,8 @@ func openAIWSOAuthReuseScope(c *gin.Context, account *Account, url, proxy, model
 	if key == nil || key.ID <= 0 || key.UserID <= 0 {
 		return uuid.NewString()
 	}
-	groupID := getOpenAIGroupIDFromContext(c)
-	if key.GroupID == nil && key.Group != nil {
-		groupID = key.Group.ID
-	}
-	if groupID < 0 {
+	groupID, ok := openAIWSEffectiveGroupID(key)
+	if !ok {
 		return uuid.NewString()
 	}
 	return hashOpenAIWSEdgeDialParts(strconv.FormatInt(key.UserID, 10), strconv.FormatInt(key.ID, 10),

@@ -409,6 +409,10 @@ export default {
         recovery: {
           title: 'WebSocket 连接恢复',
           ws_edge_handshake: '上游边缘握手被拒绝',
+          http_backoff_unscoped: '本次 HTTP 请求未启用 WebSocket 退避计数',
+          http_backoff_observed: '本次 HTTP 请求已计入 WebSocket 退避次数',
+          http_backoff_cooldown_started: '本次 HTTP 请求触发 WebSocket 冷却',
+          http_backoff_ignored: '本次 HTTP 请求未计入 WebSocket 退避次数',
           ws_edge_cooldown: '本地冷却中',
           ws_edge_probe_pending: '已有探测在进行',
           ws_edge_confirmation_timeout: '等待握手确认超时',

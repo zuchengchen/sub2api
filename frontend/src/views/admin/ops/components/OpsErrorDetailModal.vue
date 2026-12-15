@@ -375,10 +375,14 @@ const wsRecoveries = computed(() => attempts.value.flatMap((event, index) => {
   const denied = ['unscoped', 'upstream_retry_after', 'confirmation_required', 'replay_unsafe', 'account_ineligible',
     'continuation', 'prewarm', 'retry_or_preconnect', 'bridge_disabled', 'tool_history', 'unproven_history',
     'protocol_mismatch', 'execution_evidence', 'budget_exhausted']
+  const httpStatus = ws.cause === 'ws_edge_handshake' &&
+    ['unscoped', 'observed', 'cooldown_started', 'ignored'].includes(ws.http_backoff)
+    ? 'http_backoff_' + ws.http_backoff
+    : ''
   return [{
     index, cause: ws.cause, probe: ws.probe === true,
     delay: Number.isSafeInteger(ws.retry_after_ms) && ws.retry_after_ms > 0 ? ws.retry_after_ms : null,
-    reason: denied.includes(ws.bridge_denied) ? ws.bridge_denied : ''
+    reason: httpStatus || (denied.includes(ws.bridge_denied) ? ws.bridge_denied : '')
   }]
 }))
 

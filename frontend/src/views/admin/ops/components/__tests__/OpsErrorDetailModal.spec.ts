@@ -158,6 +158,32 @@ describe('OpsErrorDetailModal', () => {
     expect(wrapper.text()).toContain('admin.ops.errorDetail.overload.empty')
   })
 
+  it('distinguishes HTTP backoff from native bridge denial and keeps old handshake records readable', async () => {
+    const states = ['unscoped', 'observed', 'cooldown_started', 'ignored']
+    mocks.getRequestErrorDetail.mockResolvedValue({
+      id: 1, status_code: 502, created_at: '2026-08-19T00:00:00Z',
+      upstream_errors: JSON.stringify([
+        ...states.map(http_backoff => ({
+          ws_recovery: { cause: 'ws_edge_handshake', http_backoff, bridge_denied: 'confirmation_required' }
+        })),
+        { ws_recovery: { cause: 'ws_edge_handshake', http_backoff: 'unknown' } },
+        { ws_recovery: { cause: 'ws_edge_handshake', bridge_denied: 'replay_unsafe' } }
+      ])
+    })
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 1, errorType: 'request' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
+    })
+    await flushPromises()
+    const prefix = 'admin.ops.errorDetail.recovery.'
+    for (const state of states) {
+      expect(wrapper.text()).toContain(prefix + 'http_backoff_' + state)
+    }
+    expect(wrapper.text()).toContain(prefix + 'replay_unsafe')
+    expect(wrapper.text()).not.toContain(prefix + 'confirmation_required')
+    expect(wrapper.text()).not.toContain(prefix + 'http_backoff_unknown')
+  })
+
   it('shows separate recovery, forwarding and ledger evidence for a failed turn', async () => {
     mocks.getRequestErrorDetail.mockResolvedValue({
       id: 1, status_code: 502, created_at: '2026-08-19T00:00:00Z',

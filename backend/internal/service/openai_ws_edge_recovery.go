@@ -21,6 +21,7 @@ const (
 type OpenAIWSRecoveryDetail struct {
 	Cause        string `json:"cause"`
 	BridgeDenied string `json:"bridge_denied,omitempty"`
+	HTTPBackoff  string `json:"http_backoff,omitempty"`
 	RetryAfterMS int64  `json:"retry_after_ms,omitempty"`
 	Probe        bool   `json:"probe,omitempty"`
 	retryAt      time.Time
@@ -45,6 +46,27 @@ type openAIWSEdgeBlocked struct{ detail *OpenAIWSRecoveryDetail }
 
 func (*openAIWSEdgeBlocked) Error() string { return errOpenAIWSEdgeBackoff.Error() }
 func (*openAIWSEdgeBlocked) Unwrap() error { return errOpenAIWSEdgeBackoff }
+
+// An HTTP request can fall back independently of whether its WS handshake
+// contributes to a cooldown. Do not infer a native bridge decision or publish
+// a local cooldown as a client retry deadline.
+func (e *openAIWSDialError) setHTTPEdgeRecovery(lease *openAIWSEdgeDialLease) {
+	if e.StatusCode != http.StatusForbidden || !openAIWSDialForbiddenIsEdge(e) {
+		return
+	}
+	d := &OpenAIWSRecoveryDetail{Cause: "ws_edge_handshake", Probe: lease != nil && lease.probe}
+	switch {
+	case lease == nil || lease.registry == nil:
+		d.HTTPBackoff = "unscoped"
+	case lease.tripped:
+		d.HTTPBackoff = "cooldown_started"
+	case lease.observed:
+		d.HTTPBackoff = "observed"
+	default:
+		d.HTTPBackoff = "ignored"
+	}
+	e.edgeRecovery = d
+}
 
 func (e *openAIWSDialError) setEdgeRecovery(lease *openAIWSEdgeDialLease) {
 	if e.StatusCode != http.StatusForbidden || !openAIWSDialForbiddenIsEdge(e) {

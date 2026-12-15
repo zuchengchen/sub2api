@@ -42,6 +42,23 @@ func (s *OpenAIGatewayService) getOpenAIWSEdgeBackoff() *openAIWSEdgeBackoff {
 	return s.openaiWSEdgeBackoff
 }
 
+// The socket pool and the dial registry must agree on the authenticated
+// group. A genuinely ungrouped key has neither a group FK nor a group object.
+// An ambiguous identity cannot authorize reuse or local handshake suppression.
+func openAIWSEffectiveGroupID(key *APIKey) (int64, bool) {
+	if key == nil {
+		return 0, false
+	}
+	if key.GroupID != nil {
+		id := *key.GroupID
+		return id, id > 0 && (key.Group == nil || key.Group.ID == id)
+	}
+	if key.Group != nil {
+		return key.Group.ID, key.Group.ID > 0
+	}
+	return 0, true
+}
+
 // HTTP-originated requests must already permit a safe fallback. Native callers
 // must check bridge eligibility after the dial and return a retry hint otherwise.
 // Capture only authenticated numeric scope and the resolved model, never
@@ -50,13 +67,11 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 	if s == nil || !eligibleHTTPFallback || apiKey == nil || apiKey.ID <= 0 || apiKey.UserID <= 0 || strings.TrimSpace(finalModel) == "" {
 		return nil
 	}
-	userID, apiKeyID, groupID := apiKey.UserID, apiKey.ID, int64(0)
-	if apiKey.GroupID != nil {
-		groupID = *apiKey.GroupID
-		if groupID < 0 {
-			return nil
-		}
+	groupID, ok := openAIWSEffectiveGroupID(apiKey)
+	if !ok {
+		return nil
 	}
+	userID, apiKeyID := apiKey.UserID, apiKey.ID
 	return func(ctx context.Context, info openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
