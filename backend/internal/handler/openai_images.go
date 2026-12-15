@@ -162,6 +162,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var sameAccountRetry *service.OpenAISameAccountRetry
 	var overloadWait openAIOverloadWaitBudget
 	requestCtx = overloadWait.Bind(requestCtx)
 	c.Request = c.Request.WithContext(requestCtx)
@@ -174,13 +175,19 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	for {
 		reqLog.Debug("openai.images.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForImages(
-			requestCtx,
+			sameAccountRetry.SelectionContext(requestCtx),
 			apiKey.GroupID,
 			sessionHash,
 			routingModel,
 			failedAccountIDs,
 			parsed.RequiredCapabilityForModel(channelMapping.MappedModel),
 		)
+		if failure := sameAccountRetry.RejectSelection(selection, err); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.images.account_select_aborted_client_disconnected", zap.Error(err))
@@ -264,6 +271,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
+		sameAccountRetry = nil
 		attemptStart := service.OpenAIAttemptEvents(c)
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		if !parsed.Stream && !jsonKeepaliveStarted {
@@ -352,6 +360,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
 							(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
+							sameAccountRetry = service.NewOpenAISameAccountRetry(account, failoverErr)
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{

@@ -779,6 +779,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var sameAccountRetry *service.OpenAISameAccountRetry
 	var overloadWait openAIOverloadWaitBudget
 	var modelPlan *modelRetryPlan
 	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
@@ -839,7 +840,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			service.WithPublicModelSupportMiss404(selectionCtx),
+			service.WithPublicModelSupportMiss404(sameAccountRetry.SelectionContext(selectionCtx)),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,
@@ -852,6 +853,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			!imageIntent,
 			requestPlatform,
 		)
+		if failure := sameAccountRetry.RejectSelection(selection, err); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.account_select_aborted_client_disconnected", zap.Error(err))
@@ -1097,6 +1104,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
+		sameAccountRetry = nil
 		forwardStart := time.Now()
 		// 用扣除非语义心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
@@ -1312,6 +1320,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
 							(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
+							sameAccountRetry = service.NewOpenAISameAccountRetry(account, failoverErr)
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -1723,6 +1732,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var sameAccountRetry *service.OpenAISameAccountRetry
 	var overloadWait openAIOverloadWaitBudget
 	var modelPlan *modelRetryPlan
 	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
@@ -1760,7 +1770,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			service.WithPublicModelSupportMiss404(selectionCtx),
+			service.WithPublicModelSupportMiss404(sameAccountRetry.SelectionContext(selectionCtx)),
 			apiKey.GroupID,
 			"", // no previous_response_id
 			sessionHash,
@@ -1773,6 +1783,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			true,
 			requestPlatform,
 		)
+		if failure := sameAccountRetry.RejectSelection(selection, err); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleAnthropicFailoverExhausted(c, failure, streamStarted)
+			}
+			return
+		}
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_messages.account_select_aborted_client_disconnected", zap.Error(err))
@@ -1928,6 +1944,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// 应用渠道模型映射到请求体；池请求按选中平台的渠道映射从 canonical body
 		// 派生本次 attempt 的 body：公开模型 → 选中平台渠道映射 → 账号 model_mapping。
 		forwardBody := mappedBodyForMessages(attemptPolicyMsg.Mapping.Mapped, attemptPolicyMsg.Mapping.MappedModel)
+		sameAccountRetry = nil
 		attemptStart := service.OpenAIAttemptEvents(c)
 		writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		queueReselection.enabled = false
@@ -2070,6 +2087,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
 							(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
+							sameAccountRetry = service.NewOpenAISameAccountRetry(account, failoverErr)
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{

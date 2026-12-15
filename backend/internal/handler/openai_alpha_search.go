@@ -134,6 +134,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
+	var sameAccountRetry *service.OpenAISameAccountRetry
 	var overloadWait openAIOverloadWaitBudget
 	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -148,7 +149,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 
 	for {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			service.WithPublicModelSupportMiss404(c.Request.Context()),
+			service.WithPublicModelSupportMiss404(sameAccountRetry.SelectionContext(c.Request.Context())),
 			apiKey.GroupID,
 			"",
 			sessionHash,
@@ -161,6 +162,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			false,
 			service.PlatformOpenAI,
 		)
+		if failure := sameAccountRetry.RejectSelection(selection, err); failure != nil {
+			if !failoverClientGone(c) {
+				h.handleFailoverExhausted(c, failure, false)
+			}
+			return
+		}
 		if err != nil || selection == nil || selection.Account == nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai_alpha_search.account_select_aborted_client_disconnected", zap.Error(err))
@@ -213,6 +220,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
+		sameAccountRetry = nil
 		attemptStart := service.OpenAIAttemptEvents(c)
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		writerSizeBeforeForward := c.Writer.Size()
@@ -274,6 +282,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			retryLimit := account.GetPoolModeRetryCount()
 			if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
 				(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
+				sameAccountRetry = service.NewOpenAISameAccountRetry(account, failoverErr)
 				sameAccountRetryCount[account.ID]++
 				retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 				retryFields := appendUpstreamRetryAfterField([]zap.Field{
