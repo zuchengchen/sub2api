@@ -493,7 +493,7 @@ function toggleUpstreamDetail(id: number) {
   expandedUpstreamDetailIds.value = next
 }
 
-async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
+async function fetchCorrelatedUpstreamErrors(requestErrorId: number, isCurrent: () => boolean) {
   correlatedUpstreamLoading.value = true
   try {
     const res = await opsAPI.listRequestErrorUpstreamErrors(
@@ -501,12 +501,13 @@ async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
       { page: 1, page_size: 100, view: 'all' },
       { include_detail: true }
     )
-    correlatedUpstream.value = res.items || []
+    if (isCurrent()) correlatedUpstream.value = res.items || []
   } catch (err) {
+    if (!isCurrent()) return
     console.error('[OpsErrorDetailModal] Failed to load correlated upstream errors', err)
     correlatedUpstream.value = []
   } finally {
-    correlatedUpstreamLoading.value = false
+    if (isCurrent()) correlatedUpstreamLoading.value = false
   }
 }
 
@@ -528,36 +529,38 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, isCurrent: () => boolean) {
   loading.value = true
   try {
-    const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
-    const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
-    detail.value = d
+    const d = props.errorType === 'upstream'
+      ? await opsAPI.getUpstreamErrorDetail(id)
+      : await opsAPI.getRequestErrorDetail(id)
+    if (isCurrent()) detail.value = d
   } catch (err: any) {
+    if (!isCurrent()) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 watch(
-  () => [props.show, props.errorId] as const,
-  ([show, id]) => {
-    if (!show) {
-      detail.value = null
-      return
-    }
-    if (typeof id === 'number' && id > 0) {
-      expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
-      if (props.errorType === 'request') {
-        fetchCorrelatedUpstreamErrors(id)
-      } else {
-        correlatedUpstream.value = []
-      }
-    }
+  () => [props.show, props.errorId, props.errorType] as const,
+  ([show, id, kind], _previous, onCleanup) => {
+    detail.value = null
+    loading.value = false
+    correlatedUpstream.value = []
+    correlatedUpstreamLoading.value = false
+    expandedUpstreamDetailIds.value = new Set()
+    if (!show || typeof id !== 'number' || !(id > 0)) return
+
+    // The same incident can be reopened while either earlier request is still pending.
+    let active = true
+    onCleanup(() => { active = false })
+    const isCurrent = () => active
+    void fetchDetail(id, isCurrent)
+    if (kind === 'request') void fetchCorrelatedUpstreamErrors(id, isCurrent)
   },
   { immediate: true }
 )

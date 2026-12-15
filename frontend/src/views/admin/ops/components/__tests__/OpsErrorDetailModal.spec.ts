@@ -4,6 +4,8 @@ import OpsErrorDetailModal from '../OpsErrorDetailModal.vue'
 
 const mocks = vi.hoisted(() => ({
   copyToClipboard: vi.fn(),
+  showError: vi.fn(),
+  getUpstreamErrorDetail: vi.fn(),
   getRequestErrorDetail: vi.fn(),
   listRequestErrorUpstreamErrors: vi.fn()
 }))
@@ -11,13 +13,13 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/api/admin/ops', () => ({
   opsAPI: {
     getRequestErrorDetail: mocks.getRequestErrorDetail,
-    getUpstreamErrorDetail: vi.fn(),
+    getUpstreamErrorDetail: mocks.getUpstreamErrorDetail,
     listRequestErrorUpstreamErrors: mocks.listRequestErrorUpstreamErrors
   }
 }))
 
 vi.mock('@/stores', () => ({
-  useAppStore: () => ({ showError: vi.fn() })
+  useAppStore: () => ({ showError: mocks.showError })
 }))
 
 vi.mock('@/composables/useClipboard', () => ({
@@ -34,9 +36,105 @@ vi.mock('vue-i18n', async (importOriginal) => {
 
 describe('OpsErrorDetailModal', () => {
   beforeEach(() => {
+    mocks.showError.mockReset()
+    mocks.getUpstreamErrorDetail.mockReset()
     mocks.getRequestErrorDetail.mockReset()
     mocks.listRequestErrorUpstreamErrors.mockReset()
     mocks.listRequestErrorUpstreamErrors.mockResolvedValue({ items: [] })
+  })
+
+  function deferred() {
+    let resolve!: (value: unknown) => void
+    let reject!: (reason: Error) => void
+    const promise = new Promise<unknown>((ok, fail) => {
+      resolve = ok
+      reject = fail
+    })
+    return { promise, resolve, reject }
+  }
+
+  function openRequest() {
+    return shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 37, errorType: 'request' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
+    })
+  }
+
+  it('keeps late billing and upstream records out of a different incident', async () => {
+    const oldDetail = deferred()
+    const oldRelated = deferred()
+    mocks.getRequestErrorDetail.mockReturnValueOnce(oldDetail.promise)
+      .mockResolvedValueOnce({ id: 38, request_id: 'new-request' })
+    mocks.listRequestErrorUpstreamErrors.mockReturnValueOnce(oldRelated.promise)
+      .mockResolvedValueOnce({ items: [{ id: 381, message: 'new correlation' }] })
+    const wrapper = openRequest()
+    await wrapper.setProps({ errorId: 38 })
+    await flushPromises()
+    expect(wrapper.text()).toContain('new-request')
+    expect(wrapper.text()).toContain('new correlation')
+
+    oldDetail.resolve({
+      id: 37, request_id: 'old-request',
+      upstream_errors: JSON.stringify([{ billing: {
+        terminal: 'upstream_reset', usage_source: 'upstream', decision: 'metered', effective_output: false
+      } }]),
+      billing_checks: [{ event: 0, state: 'matched', recorded_cost: '0.1234567890' }]
+    })
+    oldRelated.resolve({ items: [{ id: 371, message: 'old correlation' }] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('new-request')
+    expect(wrapper.text()).toContain('new correlation')
+    expect(wrapper.text()).not.toMatch(/old-request|old correlation|0\.1234567890/)
+  })
+
+  it('does not let closed requests end a new load or surface stale failures for the same ID', async () => {
+    const first = deferred()
+    const second = deferred()
+    const related = deferred()
+    mocks.getRequestErrorDetail.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    mocks.listRequestErrorUpstreamErrors.mockReturnValueOnce(related.promise)
+      .mockResolvedValueOnce({ items: [{ id: 372, message: 'fresh correlation' }] })
+    const wrapper = openRequest()
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    first.reject(new Error('obsolete'))
+    related.reject(new Error('obsolete correlation'))
+    await flushPromises()
+    expect(mocks.showError).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('admin.ops.errorDetail.loading')
+    second.resolve({ id: 37, request_id: 'fresh-request' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('fresh-request')
+    expect(wrapper.text()).toContain('fresh correlation')
+  })
+
+  it('reloads on a type change with an unchanged ID and resets missing selections', async () => {
+    const pending = deferred()
+    mocks.getRequestErrorDetail.mockReturnValueOnce(pending.promise)
+    mocks.getUpstreamErrorDetail.mockResolvedValueOnce({ id: 37, request_id: 'upstream-request' })
+    const wrapper = openRequest()
+    await wrapper.setProps({ errorType: 'upstream' })
+    await flushPromises()
+    expect(mocks.getUpstreamErrorDetail).toHaveBeenCalledWith(37)
+    pending.resolve({ id: 37, request_id: 'obsolete-request' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('upstream-request')
+    await wrapper.setProps({ errorId: null })
+    expect(wrapper.text()).not.toContain('upstream-request')
+    expect(wrapper.text()).toContain('admin.ops.errorDetail.noErrorSelected')
+  })
+
+  it('reports errors for the open detail only', async () => {
+    const pending = deferred()
+    mocks.getRequestErrorDetail.mockRejectedValueOnce(new Error('current')).mockReturnValueOnce(pending.promise)
+    const wrapper = openRequest()
+    await flushPromises()
+    expect(mocks.showError).toHaveBeenCalledWith('current')
+    await wrapper.setProps({ errorId: 38 })
+    wrapper.unmount()
+    pending.reject(new Error('unmounted'))
+    await flushPromises()
+    expect(mocks.showError).toHaveBeenCalledTimes(1)
   })
 
   it.each([
