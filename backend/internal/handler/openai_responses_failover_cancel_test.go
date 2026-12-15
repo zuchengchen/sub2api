@@ -77,7 +77,10 @@ func newOpenAIResponsesFailoverTestHandler(t *testing.T, upstream service.HTTPUp
 			Extra:       astraHandlerExtra("healthy"),
 		},
 	}
-	accountRepo := openAIImagesFailoverAccountRepo{accounts: accounts}
+	return newResponsesTestHandlerWithRepo(t, upstream, openAIImagesFailoverAccountRepo{accounts: accounts})
+}
+func newResponsesTestHandlerWithRepo(t *testing.T, upstream service.HTTPUpstream, accountRepo service.AccountRepository) *OpenAIGatewayHandler {
+	t.Helper()
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	gatewayService := service.NewOpenAIGatewayService(
 		accountRepo,

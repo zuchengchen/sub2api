@@ -135,6 +135,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var overloadWait openAIOverloadWaitBudget
+	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
 	var lastFailoverErr *service.UpstreamFailoverError
 	switchCount := 0
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
@@ -205,6 +206,14 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			}
 			return
 		}
+		pressureRoute := overloadTarget(apiKey.GroupID, account, forwardModel, "search", false)
+		if reselect, ok := h.admitOverload(c.Request.Context(), pressureRoute, apiKey.UserID, &overloadWait, accountRelease, reqLog); !ok {
+			h.overloadTimeout(c, streamStarted, false)
+			return
+		} else if reselect {
+			continue
+		}
+		attemptStart := service.OpenAIAttemptEvents(c)
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardStart := time.Now()
@@ -213,8 +222,12 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			if accountRelease != nil {
 				defer accountRelease()
 			}
+			if blocked := overloadWait.Denied(c.Request.Context()); blocked != nil {
+				return nil, blocked
+			}
 			return h.gatewayService.ForwardAlphaSearch(c.Request.Context(), c, account, forwardBody)
 		}()
+		h.pressure.result(c, attemptStart, pressureRoute, account, result, err)
 		service.SetOpsLatencyMs(c, service.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
 
 		if err == nil {
@@ -227,11 +240,11 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 
 		var failoverErr *service.UpstreamFailoverError
 		if !errors.As(err, &failoverErr) {
-			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
 			if failoverClientGone(c) {
 				reqLog.Info("openai_alpha_search.forward_aborted_client_disconnected", zap.Int64("account_id", account.ID), zap.Error(err))
 				return
 			}
+			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
 			if c.Writer.Size() == writerSizeBeforeForward {
 				h.errorResponse(c, http.StatusBadGateway, "upstream_error", userfacing.UpstreamRequestFailed)
 			}
@@ -239,7 +252,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			return
 		}
 
-		if failoverErr.Reason != service.OpenAIAlphaSearchRejectedReason {
+		if failoverErr.ShouldReportAccountScheduleFailure() && failoverErr.Reason != service.OpenAIAlphaSearchRejectedReason {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, requestedModel, false, result), false, nil, err)
 		}
 		if c.Writer.Size() != writerSizeBeforeForward {
@@ -253,10 +266,14 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			)
 			return
 		}
+		if !failoverErr.ShouldRetryNextAccount() {
+			h.handleFailoverExhausted(c, failoverErr, false)
+			return
+		}
 		if failoverErr.RetryableOnSameAccount {
 			retryLimit := account.GetPoolModeRetryCount()
 			if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
-				overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
+				(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
 				sameAccountRetryCount[account.ID]++
 				retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 				retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -275,6 +292,10 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 				}
 				continue
 			}
+		}
+		if !overloadWait.switchAllowed(c.Request.Context(), account, failoverErr) {
+			h.handleFailoverExhausted(c, failoverErr, false)
+			return
 		}
 		h.gatewayService.RecordOpenAIAccountSwitch()
 		failedAccountIDs[account.ID] = struct{}{}

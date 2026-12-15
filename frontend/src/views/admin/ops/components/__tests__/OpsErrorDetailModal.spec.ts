@@ -60,6 +60,31 @@ describe('OpsErrorDetailModal', () => {
     expect(wrapper.text()).toContain('admin.ops.errorDetail.overload.empty')
   })
 
+  it('shows separate recovery, forwarding and ledger evidence for a failed turn', async () => {
+    mocks.getRequestErrorDetail.mockResolvedValue({
+      id: 1, status_code: 502, created_at: '2026-08-19T00:00:00Z',
+      upstream_errors: JSON.stringify([null, {
+        ws_recovery: { cause: 'ws_edge_cooldown', bridge_denied: 'continuation', retry_after_ms: 1234 },
+        billing: {
+          terminal: 'upstream_reset', usage_source: 'upstream', decision: 'metered',
+          outcome: 'partial', turn: 2, attempt: 3, effective_output: false,
+          usage_request_id_sha256: 'a'.repeat(64)
+        }
+      }]),
+      billing_checks: [{ event: 1, state: 'matched', recorded_cost: '0.0012345678' }]
+    })
+    const wrapper = shallowMount(OpsErrorDetailModal, {
+      props: { show: true, errorId: 1, errorType: 'request' },
+      global: { stubs: { BaseDialog: { template: '<div><slot /></div>' }, Icon: true } }
+    })
+    await flushPromises()
+    for (const key of ['recovery.ws_edge_cooldown', 'recovery.continuation', 'overload.upstream_reset', 'overload.ledger_matched', 'overload.result_partial']) {
+      expect(wrapper.text()).toContain('admin.ops.errorDetail.' + key)
+    }
+    expect(wrapper.text()).toContain('0.0012345678')
+    expect(wrapper.text()).toContain('SHA-256 ' + 'a'.repeat(64))
+  })
+
   it('prioritizes upstream root cause and deduplicates diagnostic payloads', async () => {
     mocks.getRequestErrorDetail.mockResolvedValue({
       id: 1,

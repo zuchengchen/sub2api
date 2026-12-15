@@ -278,6 +278,7 @@ func BeginOpsStreamTurn(c *gin.Context, turn int) {
 		return
 	}
 	c.Set(OpsStreamTurnKey, turn)
+	c.Set(openAIClientCancelBillingKey, nil)
 	// Rule and attempt state is turn-scoped on a long-lived WS connection.
 	c.Set(OpsSkipPassthroughKey, false)
 	c.Set(OpsUpstreamErrorsKey, []*OpsUpstreamErrorEvent{})
@@ -538,10 +539,27 @@ type OpsOverloadBilling struct {
 	UsageSource     string `json:"usage_source"`
 	Decision        string `json:"decision"`
 	EffectiveOutput bool   `json:"effective_output"`
+	// Outcome describes what the forwarder handed to settlement. It is
+	// not a claim that an asynchronous wallet or subscription debit succeeded.
+	Outcome              string `json:"outcome,omitempty"`
+	ReviewRequired       bool   `json:"review_required,omitempty"`
+	UsageRequestIDSHA256 string `json:"usage_request_id_sha256,omitempty"`
+	Turn                 int    `json:"turn,omitempty"`
+	Attempt              int    `json:"attempt,omitempty"`
 }
 
 func cloneOpsOverloadBilling(d *OpsOverloadBilling) *OpsOverloadBilling {
-	if d == nil || d.Terminal != "overload" {
+	if d == nil || d.Turn < 0 || d.Attempt < 0 || !validBillingDigest(d.UsageRequestIDSHA256) {
+		return nil
+	}
+	switch d.Terminal {
+	case "overload", "upstream_truncated", "upstream_reset", "upstream_timeout", "upstream_read_error", "client_cancel", "upstream_failure":
+	default:
+		return nil
+	}
+	switch d.Outcome {
+	case "", "not_submitted", "partial", "unknown":
+	default:
 		return nil
 	}
 	switch d.UsageSource {
@@ -550,7 +568,7 @@ func cloneOpsOverloadBilling(d *OpsOverloadBilling) *OpsOverloadBilling {
 		return nil
 	}
 	switch d.Decision {
-	case "metered", "skip_estimate", "preserve_partial":
+	case "metered", "skip_estimate", "preserve_partial", "preserve_existing":
 		copy := *d
 		return &copy
 	default:
@@ -561,7 +579,8 @@ func cloneOpsOverloadBilling(d *OpsOverloadBilling) *OpsOverloadBilling {
 // OpsUpstreamErrorEvent describes one upstream error attempt during a single gateway request.
 // It is stored in ops_error_logs.upstream_errors as a JSON array.
 type OpsUpstreamErrorEvent struct {
-	AtUnixMs int64 `json:"at_unix_ms,omitempty"`
+	WSRecovery *OpenAIWSRecoveryDetail `json:"ws_recovery,omitempty"`
+	AtUnixMs   int64                   `json:"at_unix_ms,omitempty"`
 
 	// Passthrough 表示本次请求是否命中“原样透传（仅替换认证）”分支。
 	// 该字段用于排障与灰度评估；存入 JSON，不涉及 DB schema 变更。
@@ -666,6 +685,7 @@ func appendOpsUpstreamError(c *gin.Context, ev OpsUpstreamErrorEvent) {
 	evCopy := ev
 	evCopy.ReplayBoundary = cloneOpsReplayBoundary(ev.ReplayBoundary)
 	evCopy.Billing = cloneOpsOverloadBilling(ev.Billing)
+	decorateOpsBilling(c, evCopy.Billing, len(existing)+1, evCopy.Kind == "failover")
 	existing = append(existing, &evCopy)
 	c.Set(OpsUpstreamErrorsKey, existing)
 

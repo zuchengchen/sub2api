@@ -279,6 +279,13 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}, nil)
 	}
 	if scan.Err != nil {
+		defer scan.Billing.beginReadFailure(c, account, requestID, scan.Err, clientDisconnected, nil)()
+		if scan.Billing.skipEstimate() {
+			return nil, fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}
+		if scan.Billing.confirmedInterruption() {
+			usage = scan.Billing.metered
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).

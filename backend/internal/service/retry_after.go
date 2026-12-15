@@ -98,14 +98,20 @@ func parseUpstreamRetryAfterDelay(headers http.Header, body []byte) (time.Durati
 		if raw == "" {
 			continue
 		}
+		unit := time.Second
 		if value.milliseconds {
-			if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 {
-				return time.Duration(millis * float64(time.Millisecond)), true
-			}
-			continue
+			unit = time.Millisecond
 		}
-		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
-			return time.Duration(seconds * float64(time.Second)), true
+		if amount, err := strconv.ParseFloat(raw, 64); err == nil && amount > 0 && !math.IsInf(amount, 0) {
+			// Never wrap a large valid hint into a negative (immediate) wait.
+			nanos := math.Ceil(amount * float64(unit))
+			if nanos >= float64(math.MaxInt64) {
+				return time.Duration(math.MaxInt64), true
+			}
+			return time.Duration(nanos), true
+		}
+		if value.milliseconds {
+			continue
 		}
 		if resetAt, err := http.ParseTime(raw); err == nil {
 			if delay := time.Until(resetAt); delay > 0 {

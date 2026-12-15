@@ -1104,9 +1104,17 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	var replayGuard openAIResponseReplayGuard
 	finalResponse, usage, acc, priorModels, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai chat_completions buffered", requestID, &replayGuard)
-	if priorModels.billing.overloaded {
+	if err != nil || finalResponse == nil {
+		cause := err
+		if cause == nil {
+			cause = ErrOpenAIUpstreamStreamTruncated
+		}
+		defer priorModels.billing.beginReadFailure(c, account, requestID, cause, false, nil)()
+	}
+	if priorModels.billing.overloaded || priorModels.billing.confirmedInterruption() {
 		usage = priorModels.billing.metered
 	}
+
 	partialResult := func() *OpenAIForwardResult {
 		responseID := ""
 		if finalResponse != nil {
@@ -1422,7 +1430,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 
 	prepareUsage := func() {
-		if billing.overloaded {
+		if billing.overloaded || billing.confirmedInterruption() {
 			if usageSource == OpsReplayUsageEstimated {
 				return
 			}
@@ -1445,6 +1453,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			return nil
 		}
 		out := &OpenAIForwardResult{
+			EstimatedUsage:                usageSource == OpsReplayUsageEstimated,
 			RequestID:                     requestID,
 			ResponseID:                    responseID,
 			UpstreamHeaders:               resp.Header,
@@ -1468,6 +1477,9 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		replayGuard.Observe(payload, eventType)
 		if !settlingBareError {
 			billing.observe(payload, eventType)
+			if billing.effectiveOutput {
+				replayGuard.progressed = true
+			}
 		}
 		s.parseSSEUsageBytesWithType(payload, eventType, &usage)
 		if strings.Contains(string(payload), `"usage"`) {
@@ -1495,12 +1507,15 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		var event apicompat.ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
 			eventType := effectiveOpenAISSEEventType(rawPayload, "")
+			if !gjson.ValidBytes(rawPayload) {
+				billing.uncertain = true
+			}
 			if billing.enabled && (eventType == "error" || eventType == "response.failed") && isOpenAIUpstreamCapacityShedEvent(rawPayload) {
 				// Invalid counters must not turn a valid overload envelope into
 				// an ordinary interrupted stream eligible for estimation.
 				event = apicompat.ResponsesStreamEvent{Type: eventType}
 			} else {
-				if oauthStream {
+				if billing.enabled {
 					// A typed decoder failure cannot erase valid raw evidence of work.
 					observeReplayState(rawPayload, eventType)
 				}
@@ -1614,7 +1629,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return true
 			}
 			s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
-			if billing.overloaded {
+			if billing.enabled {
+				billing.terminal = "upstream_failure"
 				prepareUsage()
 			}
 			message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payloadBytes, message, billing.diagnostic(usageSource == OpsReplayUsageEstimated))
@@ -1928,6 +1944,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if settleBareError() {
 			return finalizeStream()
 		}
+		defer billing.beginReadFailure(c, account, requestID, ErrOpenAIUpstreamStreamTruncated, clientDisconnected, &usage)()
 		streamReadFailureCode = OpenAIUpstreamStreamTruncatedCode
 		if failover := readFailover(ErrOpenAIUpstreamStreamTruncated); failover != nil {
 			// In particular, do not estimate/bill a request that may be replayed.
@@ -1941,7 +1958,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	}
 	failStreamRead := func(err error, parser *openAICompatSSEFrameParser) (*OpenAIForwardResult, error) {
 		streamReadFailureCode, _ = classifyOpenAIUpstreamStreamReadError(err)
-		if oauthStream {
+		if billing.enabled {
 			// Scanner can deliver a complete data line and then a read error
 			// before the blank frame delimiter. Observe it without publishing
 			// an incomplete frame or interpreting it as a successful response.
@@ -1953,6 +1970,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if settleBareError() {
 			return finalizeStream()
 		}
+		defer billing.beginReadFailure(c, account, requestID, err, clientDisconnected, &usage)()
 		handleScanErr(err)
 		if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -2185,12 +2203,13 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			// A complete data line may already carry real usage even when
 			// the final blank delimiter never arrived before the idle timeout.
-			if oauthStream {
+			if billing.enabled {
 				if frame, ok := parser.Finish(); ok {
 					payload := []byte(openAICompatPayloadWithEventType(frame.Data, frame.EventType))
 					observeReplayState(payload, effectiveOpenAISSEEventType(payload, frame.EventType))
 				}
 			}
+			defer billing.beginReadFailure(c, account, requestID, context.DeadlineExceeded, clientDisconnected, &usage)()
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}

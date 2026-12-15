@@ -37,6 +37,9 @@ type Usage struct {
 }
 
 type RelayResult struct {
+	// InterruptedTurn contains only validated, not-yet-finalized counters.
+	// Usage is cumulative across finalized turns and must never be used here.
+	InterruptedTurn       *RelayTurnResult
 	RequestModel          string
 	ResponseModel         string
 	ResponseModelConflict bool
@@ -74,6 +77,8 @@ type RelayExit struct {
 }
 
 type RelayOptions struct {
+	// Called after settling the previous turn and before parsing this event.
+	OnTurnEvent                     func(event string, payload []byte)
 	WriteTimeout                    time.Duration
 	IdleTimeout                     time.Duration
 	UpstreamDrainTimeout            time.Duration
@@ -110,6 +115,7 @@ type RelayTraceEvent struct {
 }
 
 type relayState struct {
+	onTurnEvent             func(string, []byte)
 	usage                   Usage
 	turnUsage               Usage
 	turnWroteDownstream     atomic.Bool
@@ -193,7 +199,7 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, observeFirstOutput: options.ObserveFirstOutput}
+	state := &relayState{onTurnEvent: options.OnTurnEvent, requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, observeFirstOutput: options.ObserveFirstOutput}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -391,6 +397,17 @@ func Relay(
 	<-upstreamDone
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
+	if relayUsageHasTokens(state.turnUsage) {
+		partial := &RelayTurnResult{RequestModel: state.currentRequestModel(), RequestID: openAIWSRelayActiveTurnID(state), Usage: state.turnUsage, TerminalEventType: "response.incomplete"}
+		if timing := state.activeTurn; timing != nil {
+			partial.StartedAt = timing.startAt
+			partial.Duration = max(0, nowFn().Sub(timing.startAt))
+			partial.ResponseModel = relayTurnResponseModel(timing)
+			partial.ResponseModelConflict = timing.responseModelConflict
+			partial.FirstTokenMs = openAIWSRelayCloneIntPtr(timing.firstTokenMs)
+		}
+		result.InterruptedTurn = partial
+	}
 	enrichResult(&result, state, nowFn().Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
@@ -612,6 +629,9 @@ func runUpstreamToClient(
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			}
+			if state.onTurnEvent != nil {
+				state.onTurnEvent(eventType, payload)
+			}
 			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
 			// Binary frames remain opaque for usage/result observation, but a JSON
@@ -815,6 +835,9 @@ func observeUpstreamMessage(
 	}
 	observeRelayTurnResponseServiceTier(turnTiming, firstRelayResponseServiceTier(message))
 	state.terminalEventType = eventType
+	if observed.responseID == "" && eventType == "response.failed" {
+		observed.responseID = openAIWSRelayActiveTurnID(state)
+	}
 	if eventType == "error" {
 		// Some Responses servers emit error immediately before response.failed.
 		// Defer turn settlement so the authoritative failed usage can replace
@@ -836,6 +859,11 @@ func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType
 	}
 	eventType = strings.TrimSpace(eventType)
 	if eventType == "" || eventType == "error" || eventType == "response.failed" {
+		return false
+	}
+	if isTerminalEvent(eventType) && state.pendingBareError.responseID != "" &&
+		state.pendingBareError.responseID == strings.TrimSpace(gjson.GetBytes(payload, "response.id").String()) {
+		// The authoritative terminal is for the same response, not a new turn.
 		return false
 	}
 	if isTerminalEvent(eventType) || eventType == "response.created" {
@@ -900,7 +928,7 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
+	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" && strings.TrimSpace(observed.eventType) != "response.failed" {
 		return
 	}
 	requestModel := ""

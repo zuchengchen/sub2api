@@ -359,6 +359,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 
 // ccStreamScanState 是 scanCCStream 返回的读取状态快照。
 type ccStreamScanState struct {
+	Billing openAIOverloadBilling
 	// Usage 为 include_usage chunk 中最近一次出现的用量（上游可能重复发送，
 	// 总是保留最新值）；终态事件中的用量由调用方在 finalize 阶段自行覆盖。
 	Usage OpenAIUsage
@@ -387,6 +388,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
 	var st ccStreamScanState
+	var terminal openAIRawStreamTerminalState
 
 	billing := ccOverloadFailure{openAIOverloadBilling: newOpenAIOverloadBilling(account)}
 	scanner := s.newUpstreamSSEScanner(resp.Body, billing.scannerHeaders(resp.Header))
@@ -403,6 +405,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if payload == "" {
 			continue
 		}
+		terminal.ObserveDataLine(payload)
 		if payload == "[DONE]" {
 			st.SawDone = true
 			break
@@ -446,6 +449,11 @@ func (s *OpenAIGatewayService) scanCCStream(
 			)
 		}
 		st.Err = err
+	} else if billing.enabled && terminal.IsTruncated(false) {
+		st.Err = ErrOpenAIUpstreamStreamTruncated
+	}
+	if st.Err != nil {
+		st.Billing = billing.openAIOverloadBilling
 	}
 	return st
 }
@@ -548,6 +556,9 @@ func ccJSONOverload(account *Account, body []byte) *ccOverloadFailure {
 func (b *ccOverloadFailure) observeChunk(payload string) bool {
 	if !b.enabled {
 		return false
+	}
+	if !gjson.Valid(payload) {
+		b.uncertain = true
 	}
 	escaped := strings.Contains(payload, `\u`)
 	if escaped || strings.Contains(payload, `"error"`) || strings.Contains(payload, `"code"`) || strings.Contains(payload, `"message"`) {

@@ -53,6 +53,7 @@ type openAIWSDialError struct {
 	Err                  error
 	modelAttempt         openAIWSModelAttempt
 	edgeBackoffActivated bool
+	edgeRecovery         *OpenAIWSRecoveryDetail
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -2827,7 +2828,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			modelAttempt:    modelAttempt,
 		}
 		edgeLease.Finish(dialErr, time.Now())
-		dialErr.edgeBackoffActivated = edgeLease != nil && edgeLease.tripped
+		dialErr.setEdgeRecovery(edgeLease)
 		return nil, dialErr
 	}
 	if conn == nil {
@@ -2847,6 +2848,11 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
+	// A credential may rotate inside HeadersFactory. Bind the socket to
+	// what was actually sent, never the stale bearer on the acquire request.
+	if req.oauthReuseScope != "" {
+		req.Headers = headers
+	}
 	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
 	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
@@ -3049,7 +3055,9 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	key.sessionGeneration = req.sessionGeneration
-	key.oauthReuseScope = req.oauthReuseScope
+	if req.oauthReuseScope != "" {
+		key.oauthReuseScope = hashOpenAIWSEdgeDialParts(req.oauthReuseScope, req.Headers.Get("Authorization"), req.Headers.Get("Cookie"), req.Headers.Get("Chatgpt-Account-Id"), req.Headers.Get("OpenAI-Beta"))
+	}
 	return key
 }
 

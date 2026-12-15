@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	openAIClientCancelBillingKey  = "openai_client_cancel_billing"
 	openAIWSReadDiagnosticKey     = "openai_ws_read_diagnostic"
 	openAIWSReadDiagnosticKind    = "stream_read_diagnostic"
 	openAIWSReadDiagnosticStage   = "ws_response"
@@ -34,12 +35,12 @@ func openAIWSReadDiagnosticContextEligible(c *gin.Context) bool {
 // This producer belongs only to the existing nonretryable HTTP->WS reader
 // exit. It keeps an immutable value outside the outcome list and never runs
 // error rules, changes scalar attribution, or creates an Ops row.
-func recordOpenAIWSReadDiagnostic(c *gin.Context, account *Account, boundary OpsReplayBoundary) {
+func recordOpenAIWSReadDiagnostic(c *gin.Context, account *Account, boundary OpsReplayBoundary, diagnostics ...*OpsOverloadBilling) bool {
 	if !openAIWSReadDiagnosticContextEligible(c) || account == nil || !account.IsOpenAIOAuthLike() {
-		return
+		return false
 	}
 	if _, exists := c.Get(openAIWSReadDiagnosticKey); exists {
-		return
+		return false
 	}
 	proxyID, proxyName := opsUpstreamWSProxyAttribution(account)
 	event := cloneOpenAIWSReadDiagnostic(&OpsUpstreamErrorEvent{
@@ -51,8 +52,14 @@ func recordOpenAIWSReadDiagnostic(c *gin.Context, account *Account, boundary Ops
 		ReplayBoundary: &boundary,
 	})
 	if event != nil {
+		if len(diagnostics) > 0 {
+			event.Billing = cloneOpsOverloadBilling(diagnostics[0])
+			decorateOpsBilling(c, event.Billing, OpenAIAttemptEvents(c)+1, false)
+		}
 		c.Set(openAIWSReadDiagnosticKey, event)
+		return true
 	}
+	return false
 }
 
 // AttachOpenAIWSReadDiagnostic runs only after an existing HTTP Ops row has
@@ -60,6 +67,15 @@ func recordOpenAIWSReadDiagnostic(c *gin.Context, account *Account, boundary Ops
 // The sidecar becomes JSON during queue sanitization; outcome consumers never
 // see it. A consumed tombstone prevents a second row from borrowing the value.
 func AttachOpenAIWSReadDiagnostic(c *gin.Context, entry *OpsInsertErrorLogInput) {
+	if entry != nil && c != nil && entry.StatusCode >= 400 && entry.UpstreamErrorsJSON == nil && entry.upstreamReadDiagnostic == nil &&
+		!IsOpsRequestScopedError(c) && GetOpsCyberPolicy(c) == nil {
+		raw, _ := c.Get(openAIClientCancelBillingKey)
+		if ev, _ := raw.(*OpsUpstreamErrorEvent); ev != nil && (entry.AccountID == nil || *entry.AccountID == ev.AccountID) {
+			c.Set(openAIClientCancelBillingKey, nil)
+			entry.upstreamReadDiagnostic = cloneOpenAIWSReadDiagnostic(ev)
+			return
+		}
+	}
 	if entry == nil || !openAIWSReadDiagnosticContextEligible(c) {
 		return
 	}
@@ -81,6 +97,14 @@ func AttachOpenAIWSReadDiagnostic(c *gin.Context, entry *OpsInsertErrorLogInput)
 }
 
 func cloneOpenAIWSReadDiagnostic(event *OpsUpstreamErrorEvent) *OpsUpstreamErrorEvent {
+	if event != nil && event.Kind == "client_cancel" && event.Stage == "response_body" && event.Reason == "client_cancel" {
+		d := cloneOpsOverloadBilling(event.Billing)
+		if d == nil || d.Terminal != "client_cancel" || !d.ReviewRequired {
+			return nil
+		}
+		return &OpsUpstreamErrorEvent{AtUnixMs: max(event.AtUnixMs, 0), Platform: PlatformOpenAI, AccountID: max(event.AccountID, 0),
+			Kind: "client_cancel", Stage: "response_body", Reason: "client_cancel", Message: "Client request canceled", Billing: d}
+	}
 	if event == nil || event.Kind != openAIWSReadDiagnosticKind ||
 		event.Stage != openAIWSReadDiagnosticStage || event.Reason != openAIWSReadDiagnosticReason {
 		return nil
@@ -98,7 +122,7 @@ func cloneOpenAIWSReadDiagnostic(event *OpsUpstreamErrorEvent) *OpsUpstreamError
 		ProxyName: truncateString(strings.TrimSpace(event.ProxyName), 128),
 		Kind:      openAIWSReadDiagnosticKind, Stage: openAIWSReadDiagnosticStage,
 		Reason: openAIWSReadDiagnosticReason, Message: openAIWSReadDiagnosticMessage,
-		ReplayBoundary: boundary,
+		ReplayBoundary: boundary, Billing: cloneOpsOverloadBilling(event.Billing),
 	}
 	if event.ProxyID != nil {
 		proxyID := *event.ProxyID

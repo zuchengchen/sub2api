@@ -729,7 +729,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 	refreshIngressRouteState(firstPayload)
 
-	runHTTPBridge := func(edgeRecovery bool) error {
+	runHTTPBridge := func(edgeFailure *UpstreamFailoverError) error {
+		edgeRecovery := edgeFailure != nil
 		bridgeThreshold, bridgeThresholdSource := s.openAIWSHTTPBridgeThreshold(account)
 		logOpenAIWSModeInfo(
 			"ingress_ws_http_bridge_start account_id=%d account_type=%s payload_bytes=%d threshold_bytes=%d threshold_source=%s has_session_hash=%v store_disabled=%v",
@@ -995,7 +996,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return ctx.Err()
 				}
 				if !cacheTurn || !turnHistoryComplete || !bridgeReplayProven {
-					return openAIWSNativeEdgeBackoffError()
+					edgeFailure.WSRecovery.BridgeDenied = "unproven_history"
+					return edgeFailure
+				}
+				if s.nativeOpenAIWSBridgeBudgetExpired(hooks, bridgePayloadRaw) {
+					edgeFailure.WSRecovery.BridgeDenied = "budget_exhausted"
+					return edgeFailure
 				}
 				recordOpenAIWSRecoveryEvent("bridge_attempt")
 			}
@@ -1147,7 +1153,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	if useHTTPBridge && passthroughBridge == nil {
-		return runHTTPBridge(false)
+		return runHTTPBridge(nil)
 	}
 
 	// The downstream reader is connection-owned and survives account failover.
@@ -1176,7 +1182,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// The passthrough handshake was denied before its relay owned a reader.
 	// Watch for a disconnected peer before attempting the alternate transport.
 	if passthroughBridge != nil {
-		return runHTTPBridge(true)
+		return runHTTPBridge(passthroughBridge.failure)
 	}
 
 	if cookieWS {
@@ -1225,9 +1231,6 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		},
 		ProxyURL:     resolveAccountProxyURL(account),
 		ForceNewConn: false,
-	}
-	if !cookieWS {
-		baseAcquireReq.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, baseAcquireReq.ProxyURL)
 	}
 	pool := s.getOpenAIWSConnPool()
 	if pool == nil {
@@ -1291,6 +1294,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
+		if !cookieWS {
+			req.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, req.ProxyURL, currentUpstreamModel, ingressMode)
+		}
 		if initialAcquire && turn == 1 && !forceNewConn && !forcePreferredConn && !cookieWS && ingressMode == OpenAIWSIngressModeCtxPool && account.IsOpenAIOAuth() {
 			req.BeforeFreshDial = s.nativeOpenAIWSEdgeDialHook(c, currentUpstreamModel, ingressMode, req.Headers)
 		}
@@ -1326,10 +1332,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		acquireCancel()
 		if errors.Is(acquireErr, errOpenAIWSEdgeBackoff) {
-			return nil, errOpenAIWSEdgeBackoff
+			return nil, acquireErr
 		}
 		var localFailure *UpstreamFailoverError
 		if errors.As(acquireErr, &localFailure) && localFailure.Reason == OpenAIWSEdgeForbiddenReason {
+			recordOpenAIWSLocalRecovery(c, account, localFailure.WSRecovery)
 			return nil, localFailure
 		}
 		var dialErr *openAIWSDialError
@@ -1507,6 +1514,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
+		if !openAIWSBridgePrewarm(upstreamPayload, true) {
+			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
+				return nil, blocked
+			}
+		}
 		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
@@ -1531,6 +1543,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		var firstTokenMs *int
 		var observedFirstOutput bool
 		turnBilling := newOpenAIOverloadBilling(account)
+		// Hold the snapshot, not the client frame: a response.failed after a
+		// bare capacity error can contain the only counters for this turn.
+		bareOverloadWritten := false
+		defer func() {
+			if bareOverloadWritten && turnBilling.overloaded {
+				turnBilling.recordWS(c, account, lease.HandshakeHeader("x-request-id"), responseID, &usage)
+				markOpenAIBareOverload(c)
+			}
+		}()
 		reqStream := openAIWSPayloadBoolFromRaw(payload, "stream", true)
 		turnPreviousResponseID := openAIWSPayloadStringFromRaw(payload, "previous_response_id")
 		turnPreviousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(turnPreviousResponseID)
@@ -1717,6 +1738,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					turnInterruptFailure = NewOpenAIWSClientCloseError(coderws.StatusProtocolError, "websocket interruption acknowledgement missing", readErr)
 					return settledTerminal(), nil
 				}
+				if !bareOverloadWritten {
+					turnBilling.classifyReadFailure(c, readErr, clientDisconnected || ctx.Err() != nil)
+					auditOpenAIReadFailure(c, account, OpenAIAttemptEvents(c), "", turnBilling.wsDiagnostic(responseID, &usage))
+				}
 				return partialResultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", fmt.Errorf("read upstream websocket event: %w", readErr), !canReplayTurn())
 			}
 			if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
@@ -1777,10 +1802,17 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 			}
 			turnBilling.observe(upstreamMessage, eventType)
-			if eventType == "error" || eventType == "response.failed" {
-				turnBilling.recordWS(c, account, lease.HandshakeHeader("x-request-id"), &usage)
+			if eventType == "response.failed" {
+				turnBilling.recordWS(c, account, lease.HandshakeHeader("x-request-id"), responseID, &usage)
+				if bareOverloadWritten && turnBilling.overloaded {
+					markOpenAIBareOverload(c)
+				}
+				bareOverloadWritten = false
 			}
 			replayGuard.Observe(upstreamMessage, eventType)
+			if turnBilling.effectiveOutput {
+				replayGuard.progressed = true
+			}
 			if account.Platform == PlatformOpenAI && missingContext.observe(eventType, upstreamMessage) {
 				imageCounter.AddSSEData(upstreamMessage)
 				if eventType == "error" {
@@ -1990,7 +2022,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 				} else {
 					wroteDownstream = true
-					markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
+					if eventType == "error" && turnBilling.overloaded {
+						bareOverloadWritten = true
+					} else {
+						markOpenAIWSClientVisibleFailure(c, eventType, upstreamMessage)
+					}
 				}
 			}
 			if rejectedParentErr != nil {
@@ -2055,6 +2091,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					OpenAIWSMode:                  true,
 					ClientDisconnect:              clientDisconnected,
 					UpstreamTerminalEvent:         terminalEvent,
+					SkipFailureBilling:            turnBilling.skipEstimate() && !openAIUsageHasTokens(&usage) && imageCount == 0,
 					ProviderOverloaded:            turnBilling.overloaded,
 					ResponseHeaders:               lease.HandshakeHeaders(),
 					Duration:                      time.Since(turnStart),
@@ -2572,16 +2609,26 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					if turn != 1 || turnRetry != 0 || forcePreferredConn || !currentTurnHistoryComplete || currentTurnHistoryFiltered || !bytes.Equal(firstPayload.payloadRaw, currentPayload) ||
-						!s.canBridgeNativeOpenAIWSEdge(ctx, c, account, hooks, firstClientMessage, currentPayload) {
-						if initialEdgeTripped {
-							return acquireErr
+					failure := openAIWSNativeEdgeFailure(c, account, acquireErr)
+					if failure == nil {
+						return acquireErr
+					}
+					denied := s.nativeOpenAIWSBridgeDenied(ctx, c, account, hooks, firstClientMessage, currentPayload)
+					if denied == "" {
+						switch {
+						case turn != 1 || turnRetry != 0 || forcePreferredConn:
+							denied = "retry_or_continuation"
+						case !currentTurnHistoryComplete || currentTurnHistoryFiltered || !bytes.Equal(firstPayload.payloadRaw, currentPayload):
+							denied = "unproven_history"
 						}
-						return openAIWSNativeEdgeBackoffError()
+					}
+					if denied != "" {
+						failure.WSRecovery.BridgeDenied = denied
+						return failure
 					}
 					useHTTPBridge = true
 					refreshIngressRouteState(firstPayload)
-					return runHTTPBridge(true)
+					return runHTTPBridge(failure)
 				}
 				if cookieWS && turn > 1 {
 					acquireErr = wrapOpenAICookieWSCurrentTurnFailover(acquireErr, currentIdentitySourceRaw, currentTurnReplayInput, currentTurnReplayInputExists, currentOriginalModel)

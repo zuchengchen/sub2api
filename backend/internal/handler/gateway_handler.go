@@ -1612,6 +1612,23 @@ func (h *GatewayHandler) usageQuotaLimited(c *gin.Context, ctx context.Context, 
 	c.JSON(http.StatusOK, resp)
 }
 
+func usageBalanceFailure(ctx context.Context, err error) (int, string) {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return 499, "request_canceled"
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "request_timeout"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusServiceUnavailable, "query_timeout"
+	case errors.Is(err, context.Canceled):
+		return http.StatusServiceUnavailable, "query_canceled"
+	case errors.Is(err, service.ErrUserNotFound):
+		return http.StatusUnauthorized, "user_unavailable"
+	default:
+		return http.StatusInternalServerError, "unknown"
+	}
+}
+
 // usageUnrestricted 处理 unrestricted 模式的响应（向后兼容）
 func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, apiKey *service.APIKey, subject middleware2.AuthSubject, usageData gin.H, dailyUsage any, modelStats any) {
 	// 订阅模式
@@ -1654,9 +1671,19 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 	}
 
 	// 余额模式
-	latestUser, err := h.userService.GetByID(ctx, subject.UserID)
+	balance, err := h.userService.UsageBalance(ctx, subject.UserID)
 	if err != nil {
-		h.errorResponse(c, http.StatusInternalServerError, "api_error", "Failed to get user info")
+		status, kind := usageBalanceFailure(ctx, err)
+		logger.FromContext(ctx).Warn("gateway.usage_balance_read_failed", zap.String("stage", "user_balance"), zap.String("cause", kind), zap.Int("status", status))
+		if status == http.StatusUnauthorized {
+			h.errorResponse(c, status, "authentication_error", userfacing.InvalidAPIKey)
+			return
+		}
+		if status == 499 {
+			c.Status(status)
+			return
+		}
+		h.errorResponse(c, status, "api_error", "Failed to get user balance")
 		return
 	}
 
@@ -1664,9 +1691,9 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 		"mode":      "unrestricted",
 		"isValid":   true,
 		"planName":  "钱包余额",
-		"remaining": latestUser.Balance,
+		"remaining": balance,
 		"unit":      "USD",
-		"balance":   latestUser.Balance,
+		"balance":   balance,
 	}
 	if usageData != nil {
 		resp["usage"] = usageData

@@ -209,6 +209,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	failedAccountIDs := make(map[int64]struct{})
 	sameAccountRetryCount := make(map[int64]int)
 	var overloadWait openAIOverloadWaitBudget
+	var modelPlan *modelRetryPlan
+	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
 	var lastFailoverErr *service.UpstreamFailoverError
 	var oauth429FailoverState service.OpenAIOAuth429FailoverState
 	queueReselection := openAIQueueReselection{enabled: previousResponseID == "" && openAITextQueueReselectionAllowed(requestPlatform, reqModel)}
@@ -395,6 +397,24 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return
 		}
 
+		pressureRoute := overloadTarget(apiKey.GroupID, account, attemptForwardModel, "chat", false)
+		if !modelPlan.allowedAccount(pressureRoute, account) {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+			return
+		}
+		if pressureRoute.group > 0 && !isPoolAttempt && !compositeContinuation && previousResponseID == "" {
+			overloadWait.EnableModelRetry(pressureRoute.model)
+		}
+		if reselect, ok := h.admitOverload(c.Request.Context(), pressureRoute, apiKey.UserID, &overloadWait, accountReleaseFunc, reqLog); !ok {
+			h.overloadTimeout(c, streamStarted, false)
+			return
+		} else if reselect {
+			continue
+		}
+
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
 
@@ -418,8 +438,15 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			if isPoolAttempt {
 				forwardCtx = attemptPolicy.AttemptCtx
 			}
+			if blocked := overloadWait.Denied(c.Request.Context()); blocked != nil {
+				return nil, blocked
+			}
 			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
+		if err == nil {
+			h.modelSupport.observe(pressureRoute, account, result)
+		}
+		h.pressure.result(c, attemptStart, pressureRoute, account, result, err)
 		var cyberBlockBodyChat []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyChat = body
@@ -510,6 +537,18 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, attemptForwardModel, false, nil), false, nil, err)
 					}
+					if modelPlan != nil {
+						// A model fallback is the final permitted attempt.
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					if failoverErr.ModelAccountRetry {
+						modelPlan = h.modelSupport.plan(pressureRoute, account, body)
+						if modelPlan == nil || result != nil {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+					}
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -518,7 +557,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					if failoverErr.RetryableOnSameAccount {
 						retryLimit := effectiveSameAccountRetryLimit(failoverErr, account)
 						if sameAccountRetryAllowed(failoverErr, sameAccountRetryCount[account.ID], retryLimit) &&
-							overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1) {
+							(account.Platform != service.PlatformOpenAI || overloadWait.reserve(c.Request.Context(), failoverErr, sameAccountRetryCount[account.ID]+1)) {
 							sameAccountRetryCount[account.ID]++
 							retryDelay := sameAccountRetryDelayFor(failoverErr, sameAccountRetryCount[account.ID])
 							retryFields := appendUpstreamRetryAfterField([]zap.Field{
@@ -540,6 +579,10 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					}
 					if compositeContinuation || (isResponsesShape && requestPlatform == service.PlatformOpenAI && !service.OpenAIContinuationMaySwitchAccount(body)) {
 						h.prepareBoundHistoryFailure(c, failoverErr, switchCount+1)
+						h.handleFailoverExhausted(c, failoverErr, streamStarted)
+						return
+					}
+					if !overloadWait.switchAllowed(c.Request.Context(), account, failoverErr) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}

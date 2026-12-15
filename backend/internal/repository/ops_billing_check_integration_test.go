@@ -1,0 +1,38 @@
+//go:build integration
+
+package repository
+
+import (
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/stretchr/testify/require"
+	"testing"
+)
+
+func TestOpsErrorBillingEvidenceLookup(t *testing.T) {
+	ctx := t.Context()
+	client := testEntClient(t)
+	u := mustCreateUser(t, client, &service.User{})
+	a := mustCreateAccount(t, client, &service.Account{Name: "evidence"})
+	key := mustCreateApiKey(t, client, &service.APIKey{UserID: u.ID})
+	defer func() {
+		_, err := integrationDB.ExecContext(ctx, "DELETE FROM usage_billing_dedup WHERE api_key_id=$1", key.ID)
+		require.NoError(t, err)
+		_, err = integrationDB.ExecContext(ctx, "DELETE FROM usage_logs WHERE api_key_id=$1", key.ID)
+		require.NoError(t, err)
+	}()
+	_, err := integrationDB.ExecContext(ctx, `INSERT INTO usage_logs(user_id,api_key_id,account_id,model,request_id,actual_cost) VALUES ($1,$2,$3,'gpt-synthetic','client:fixture',0.012345)`, u.ID, key.ID, a.ID)
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `INSERT INTO usage_billing_dedup(request_id,api_key_id,request_fingerprint) VALUES('client:fixture',$1,'fixture')`, key.ID)
+	require.NoError(t, err)
+	repo := NewOpsRepository(integrationDB).(*opsRepository)
+	rows, err := repo.LookupBillingEvidence(ctx, key.ID, []string{"client:fixture", "client:missing"})
+	require.NoError(t, err)
+	require.Equal(t, a.ID, rows["client:fixture"].AccountID)
+	require.Equal(t, 1, rows["client:fixture"].DedupRows)
+	require.Contains(t, rows["client:fixture"].Cost, "0.012345")
+	require.Zero(t, rows["client:missing"].UsageRows)
+	other, err := repo.LookupBillingEvidence(ctx, key.ID+1, []string{"client:fixture"})
+	require.NoError(t, err)
+	require.Zero(t, other["client:fixture"].UsageRows)
+	require.Zero(t, other["client:fixture"].DedupRows)
+}

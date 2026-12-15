@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -65,7 +66,8 @@ func LogFailure(reqLog *zap.Logger, req *http.Request, err error) {
 		return
 	}
 	fields := map[string]any{
-		"error_kind":       httputil.RequestBodyReadErrorKind(err),
+		"error_kind":       uploadFailureKind(err),
+		"upload_phase":     "unknown",
 		"content_encoding": "identity",
 		"content_length":   int64(-1),
 	}
@@ -93,6 +95,14 @@ func LogFailure(reqLog *zap.Logger, req *http.Request, err error) {
 	}
 	if measured, ok := httputil.RequestBodyReadDiagnostics(err); ok {
 		fields["received_bytes"] = measured.ReceivedBytes
+		switch {
+		case measured.ReceivedBytes == 0:
+			fields["upload_phase"] = "no_bytes"
+		case req != nil && req.ContentLength > 0 && measured.ReceivedBytes >= req.ContentLength:
+			fields["upload_phase"] = "declared_size_received"
+		default:
+			fields["upload_phase"] = "partial"
+		}
 		fields["read_elapsed_ms"] = measured.ReadElapsedMS
 		fields["read_idle_ms"] = measured.ReadIdleMS
 	}
@@ -114,6 +124,19 @@ func LogFailure(reqLog *zap.Logger, req *http.Request, err error) {
 	}
 	logFields = append(logFields, zap.String("component", Component), zap.Bool(logger.OpsSystemLogSkipField, true))
 	reqLog.Warn("read request body failed", logFields...)
+}
+
+func uploadFailureKind(err error) string {
+	switch {
+	case httputil.IsRequestBodyReadTimeout(err):
+		return "read_timeout"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "peer_reset"
+	case errors.Is(err, context.Canceled):
+		return "client_cancel"
+	default:
+		return httputil.RequestBodyReadErrorKind(err)
+	}
 }
 
 func validCorrelationID(value string) bool {

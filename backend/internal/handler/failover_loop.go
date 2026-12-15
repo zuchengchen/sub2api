@@ -90,32 +90,42 @@ func sameAccountRetryDelayFor(failoverErr *service.UpstreamFailoverError, retryC
 	return delay
 }
 
-// Share the overload sleep budget across account selections. Pool retries
-// and OAuth windows can otherwise restart a full backoff for each account.
-// A longer provider hint is never shortened to fit the remaining budget.
+// Account retry policies are only eligibility checks. The per-turn budget
+// bounds total attempts even if another request reopens the OAuth window.
 type openAIOverloadWaitBudget struct {
-	waited  time.Duration
-	retries int
+	permit overloadRoute
+	service.OpenAIRecoveryBudget
 }
 
 func (b *openAIOverloadWaitBudget) reserve(ctx context.Context, failure *service.UpstreamFailoverError, attempt int) bool {
-	if !failure.IsOpenAICapacityShed() {
+	return b.ReserveRetry(ctx, failure, sameAccountRetryDelayFor(failure, attempt))
+}
+
+// Reserve a switch only when the next account may actually be tried.
+// The per-account OAuth deadline does not constrain a different account.
+func (b *openAIOverloadWaitBudget) switchAllowed(ctx context.Context, account *service.Account, failure *service.UpstreamFailoverError) bool {
+	if !failure.ShouldRetryNextAccount() || ctx.Err() != nil {
+		return false
+	}
+	if account.Platform != service.PlatformOpenAI {
 		return true
 	}
-	delay := sameAccountRetryDelayFor(failure, attempt)
-	if ctx.Err() != nil || b.retries >= 2 || delay < failure.UpstreamRetryAfter || delay > maxRequestScopedRetryDelay-b.waited {
+	other := *failure
+	other.SameAccountRetryDeadline = time.Time{}
+	delay := other.UpstreamRetryAfter
+	if !b.ReserveRetry(ctx, &other, delay) {
 		return false
 	}
-	next := time.Now().Add(delay)
-	if deadline, ok := ctx.Deadline(); ok && !next.Before(deadline) {
-		return false
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+		}
 	}
-	if deadline := failure.SameAccountRetryDeadline; !deadline.IsZero() && !next.Before(deadline) {
-		return false
-	}
-	b.retries++
-	b.waited += delay
-	return true
+	return ctx.Err() == nil && b.Denied(ctx) == nil
 }
 
 // wsSameAccountRetryAllowed preserves the WebSocket retry contract: an OAuth

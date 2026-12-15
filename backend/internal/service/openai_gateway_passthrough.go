@@ -395,6 +395,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	rejectedFieldRetryState := s.openAIResponsesRetryState(c, account, body)
 	var resp *http.Response
 	var usage *OpenAIUsage
+	var estimatedUsage bool
 	var responseErr error
 	var firstTokenMs *int
 	responseID := ""
@@ -494,6 +495,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if shouldFailoverOpenAIPassthroughResponse(account, resp.StatusCode, probeBody) {
 				return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 			}
+			if f := s.accountModelRejection(c, account, resp, probeBody); f != nil {
+				return nil, f
+			}
 			handleErr := s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
 			if actualUsage := openAIModelUnavailableUsage(resp.StatusCode, probeBody); actualUsage != nil {
 				// A failed request can still carry provider-metered usage. Reuse
@@ -562,6 +566,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			usage = result.usage
 			if responseErr != nil {
 				usage = &result.upstreamUsage
+			} else {
+				estimatedUsage = usage != nil && usage.OutputTokens > 0 && result.upstreamUsage.OutputTokens <= 0
 			}
 			firstTokenMs = result.firstTokenMs
 			responseID = strings.TrimSpace(result.responseID)
@@ -629,6 +635,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	forwardResult := &OpenAIForwardResult{
+		EstimatedUsage:                estimatedUsage,
 		RequestID:                     resp.Header.Get("x-request-id"),
 		UpstreamHeaders:               resp.Header,
 		ResponseID:                    responseID,
@@ -2682,7 +2689,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
 		// Keep upstream metering immutable; failure settlement must not reuse
 		// local estimates that are retained for the existing success path.
-		if billing.overloaded {
+		if billing.overloaded || billing.confirmedInterruption() {
 			*usage = billing.metered
 		}
 		resultUsage := *usage
@@ -2747,6 +2754,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			eventType := effectiveOpenAISSEEventType(dataBytes, rawEventType)
 			replayGuard.Observe(dataBytes, eventType)
 			billing.observe(dataBytes, eventType)
+			if billing.effectiveOutput {
+				replayGuard.progressed = true
+			}
 			if billing.overloaded && eventType == "error" {
 				codexFailureTerminal = true
 			}
@@ -3046,6 +3056,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		if sawFailedEvent {
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
+		defer billing.beginReadFailure(c, account, upstreamRequestID, err, clientDisconnected, nil)()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
 		}
@@ -3075,6 +3086,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	if sawFailedEvent {
 		return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
+	}
+	if !sawDone && !sawTerminalEvent {
+		defer billing.beginReadFailure(c, account, upstreamRequestID, ErrOpenAIUpstreamStreamTruncated, clientDisconnected, nil)()
 	}
 	if !clientDisconnected && !sawDone && !sawTerminalEvent && ctx.Err() == nil {
 		logger.FromContext(ctx).With(

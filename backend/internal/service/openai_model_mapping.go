@@ -183,3 +183,9 @@ func resolveOpenAICompactForwardModel(account *Account, model string) string {
 	}
 	return trimmedModel
 }
+
+// ResolveOpenAIMessagesUpstreamModel mirrors the conversion to Responses.
+// A configured account mapping takes precedence over the dispatch default.
+func ResolveOpenAIMessagesUpstreamModel(account *Account, model, dispatchDefault string) string {
+	return normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, NormalizeOpenAICompatRequestedModel(model), dispatchDefault))
+}

@@ -65,6 +65,20 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	if responses {
 		sentAccount = s.openAITokenProvider.accountForSentOpenAIAccess(request.Context(), account, sentAuthorization)
 	}
+	if !cooldownProbe && (inference || modelRequest) {
+		if blocked := checkOpenAIModelRetry(request.Context(), canonicalModel, responses); blocked != nil {
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return nil, blocked
+		}
+		if blocked := beginOpenAIRecoverySend(request.Context()); blocked != nil {
+			if request.Body != nil {
+				_ = request.Body.Close()
+			}
+			return nil, blocked
+		}
+	}
 	response, err = s.doOpenAIUpstreamOnce(request, proxyURL, account)
 	if err != nil || s.openAITokenProvider == nil || !isOpenAIHTTPAuthRejection(response) {
 		return response, err

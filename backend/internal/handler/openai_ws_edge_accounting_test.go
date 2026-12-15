@@ -116,5 +116,52 @@ func TestOpenAIOverloadWaitBudget(t *testing.T) {
 	require.True(t, budget.reserve(ctx, f, 2))
 	require.False(t, budget.reserve(ctx, f, 1), "bound rapid retries even across accounts")
 	f.RequestScopedTransient = false
-	require.True(t, budget.reserve(ctx, f, 1), "ordinary 429 and credential budgets are independent")
+	require.False(t, budget.reserve(ctx, f, 1), "a change in failure type cannot reset this turn")
+	budget.NewTurn()
+	require.True(t, budget.reserve(ctx, f, 1), "a new turn has an independent budget")
+}
+
+// A local skip has no upstream handshake status. Unverified clients must get
+// only a 1013 close, never a retry frame or an invented account denial.
+func TestOpenAIWSEdgeLocalClose(t *testing.T) {
+	for _, cause := range []string{service.OpenAIWSEdgeCooldown, service.OpenAIWSEdgeProbePending, service.OpenAIWSEdgeConfirmationTimeout, service.OpenAIWSEdgeConfirmationPending} {
+		t.Run(cause, func(t *testing.T) {
+			f := &service.UpstreamFailoverError{StatusCode: 503, Reason: service.OpenAIWSEdgeForbiddenReason, Scope: service.GatewayFailureScopeRequest, WSRecovery: &service.OpenAIWSRecoveryDetail{Cause: cause}}
+			recorded := make(chan service.OpsStreamError, 1)
+			router := gin.New()
+			router.GET("/", func(c *gin.Context) {
+				ws, err := coderws.Accept(c.Writer, c.Request, nil)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				closeOpenAIWSFailoverExhausted(c, ws, f)
+				event, _ := service.GetOpsStreamError(c)
+				recorded <- event
+			})
+			srv := httptest.NewServer(router)
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+			require.NoError(t, err)
+			defer conn.CloseNow()
+			_, _, err = conn.Read(ctx)
+			var closed coderws.CloseError
+			require.ErrorAs(t, err, &closed)
+			require.Equal(t, coderws.StatusTryAgainLater, closed.Code)
+			require.Contains(t, closed.Reason, "retry")
+			require.NotContains(t, closed.Reason, "rejected")
+			require.NotContains(t, closed.Reason, "seconds")
+			require.False(t, f.ShouldReportAccountScheduleFailure())
+			select {
+			case e := <-recorded:
+				require.Equal(t, 503, e.IntendedStatus)
+				require.Equal(t, cause, e.Code)
+				require.Equal(t, closed.Reason, e.Message)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		})
+	}
 }

@@ -128,6 +128,14 @@ func TestOverloadBillingChatOrdinaryInterruptAndRecovery(t *testing.T) {
 			c, _ := gatewayAuditNewContext(tc.cancelled)
 			svc := &OpenAIGatewayService{cfg: &config.Config{}}
 			result, err := svc.handleChatStreamingResponse(overloadBillingResponse(tc.frames...), c, &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeOAuth}, "gpt-5.6-luna", "gpt-5.6-luna", "gpt-5.6-luna", time.Now(), []byte(overloadBillingPrompt))
+			if tc.name == "ordinary_interrupt" {
+				require.Error(t, err)
+				var retry *UpstreamFailoverError
+				require.NotErrorAs(t, err, &retry)
+				require.Nil(t, result, "truncated opaque reasoning carries neither output nor usage")
+				require.Equal(t, "skip_estimate", oauthReplayOpsEvents(t, c)[0].Billing.Decision)
+				return
+			}
 			require.NotNil(t, result)
 			if tc.success {
 				require.Equal(t, 17, result.Usage.InputTokens)
@@ -295,7 +303,7 @@ func TestOverloadBillingBridge503(t *testing.T) {
 	require.NotContains(t, writes[0], "server_is_overloaded")
 	events := oauthReplayOpsEvents(t, c)
 	require.Len(t, events, 1)
-	require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered"}, events[0].Billing)
+	require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered", Outcome: "partial", ReviewRequired: true, Turn: 1, Attempt: 1}, events[0].Billing)
 }
 
 func TestOverloadBillingJSON200Chat(t *testing.T) {

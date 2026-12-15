@@ -74,7 +74,8 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 			return nil, nil
 		}
 		registry := s.getOpenAIWSEdgeBackoff()
-		lease, bypass, wait := registry.acquire(ctx, key, time.Now(), info.native)
+		var decision OpenAIWSRecoveryDetail
+		lease, bypass, wait := registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
 		if wait != nil {
 			// Bound the wait once per acquire. A timeout or a still-pending
 			// confirmation never authorizes fallback on a single strike.
@@ -84,12 +85,17 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-timer.C:
+				decision.Cause = OpenAIWSEdgeConfirmationTimeout
 			case <-wait:
-				lease, bypass, wait = registry.acquire(ctx, key, time.Now(), info.native)
+				lease, bypass, wait = registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
+				if wait != nil {
+					decision.Cause = OpenAIWSEdgeConfirmationPending
+				}
 			}
 			if wait != nil {
 				recordOpenAIWSRecoveryEvent("backoff")
-				return nil, openAIWSNativeEdgeBackoffError()
+				decision.BridgeDenied = "confirmation_required"
+				return nil, openAIWSNativeEdgeBackoffError(&decision)
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -98,7 +104,7 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		}
 		if bypass {
 			recordOpenAIWSRecoveryEvent("backoff")
-			return nil, errOpenAIWSEdgeBackoff
+			return nil, &openAIWSEdgeBlocked{detail: &decision}
 		}
 		if lease != nil && lease.probe {
 			recordOpenAIWSRecoveryEvent("probe")

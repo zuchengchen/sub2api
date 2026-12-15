@@ -17,6 +17,8 @@ type openAIOverloadBilling struct {
 	enabled         bool
 	overloaded      bool
 	effectiveOutput bool
+	terminal        string
+	uncertain       bool
 	source          string
 	metered         OpenAIUsage
 }
@@ -33,25 +35,50 @@ func (b *openAIOverloadBilling) observe(payload []byte, eventType string) {
 		return
 	}
 	eventType = strings.TrimSpace(eventType)
+	if !b.effectiveOutput {
+		b.observeOutput(payload, eventType)
+	}
 	switch eventType {
 	case "error", "response.failed":
 		// A bare error can precede a sparse response.failed with actual usage.
 		// Inspect the original envelope before any client code/status rewrite.
-		b.overloaded = isOpenAIUpstreamCapacityShedEvent(payload) || (b.overloaded && eventType == "response.failed" && openAIStreamFailedEventErrorCode(payload) == "")
+		b.overloaded = isOpenAIUpstreamCapacityShedEvent(payload) || (b.overloaded && eventType == "response.failed" && sparseOpenAIFailedTerminal(payload))
+		if eventType == "response.failed" {
+			b.terminal = "upstream_failure"
+		}
 		if b.overloaded {
 			if hit, _, _ := detectOpenAICyberPolicy(payload); hit {
 				b.overloaded = false
 			}
 		}
 	case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
+		b.terminal = ""
 		b.overloaded = false
 	}
-	if !b.effectiveOutput {
-		b.effectiveOutput = openAIStreamEffectiveOutput(payload, eventType)
-	}
+
 	if bytes.Contains(payload, []byte(`"usage"`)) || bytes.Contains(payload, []byte(`\u`)) {
 		b.observeUsage(payload, eventType)
 	}
+}
+
+// A genuinely sparse terminal inherits the bare overload. An explicit
+// replacement (including message-only errors) must stand on its own; absence
+// of a code alone does not establish that the two failures are identical.
+func sparseOpenAIFailedTerminal(payload []byte) bool {
+	if len(payload) > maxOpenAIErrorNormalizationBytes || !openAIUnambiguousJSONObject(payload) {
+		return false
+	}
+	for _, field := range []string{"error", "response.error", "message", "code", "param", "status_code", "response.status_code"} {
+		value := gjson.GetBytes(payload, field)
+		if !value.Exists() || value.Type == gjson.Null {
+			continue
+		}
+		if value.IsObject() && len(value.Map()) == 0 {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (b *openAIOverloadBilling) observeUsage(payload []byte, eventType string) {
@@ -106,7 +133,12 @@ func (b *openAIOverloadBilling) observeUsage(payload []byte, eventType string) {
 		return
 	}
 	b.source = "invalid"
-	for _, field := range []string{"input_tokens", "output_tokens", "prompt_tokens", "completion_tokens", "total_tokens"} {
+	// Output-only zero says nothing about input consumption. In particular
+	// it cannot suppress an existing partial-output estimate by itself.
+	if value.Get("total_tokens").Int() > 0 {
+		return
+	}
+	for _, field := range []string{"input_tokens", "prompt_tokens", "total_tokens"} {
 		if v := value.Get(field); v.Type == gjson.Number && v.Int() == 0 {
 			b.source = "upstream_zero"
 			return
@@ -146,29 +178,51 @@ func openAIEffectiveOutputItem(item gjson.Result) bool {
 	case "function_call", "custom_tool_call", "computer_call", "web_search_call", "code_interpreter_call", "file_search_call", "image_generation_call", "mcp_call", "tool_search_call":
 		// Invocation may precede argument bytes and have external effects.
 		return true
-	case "message":
-		return openAIResponsesMessageItemHasVisibleText(item)
-	case "reasoning":
-		return openAIStreamItemHasVisibleOutput(item)
+	case "message", "reasoning":
+		if openAIResponsesMessageItemHasVisibleText(item) {
+			return true
+		}
+		for _, path := range []string{"content", "summary"} {
+			for _, part := range item.Get(path).Array() {
+				if strings.TrimSpace(part.Get("text").Str) != "" || strings.TrimSpace(part.Get("transcript").Str) != "" || openAIBillingMediaPart(part) {
+					return true
+				}
+			}
+		}
+	case "audio", "output_audio", "image", "output_image":
+		return openAIBillingMediaPart(item)
 	}
 	return false
 }
 
 func (b *openAIOverloadBilling) skipEstimate() bool {
-	return b.overloaded && b.source != "upstream" && (!b.effectiveOutput || b.source == "upstream_zero")
+	if b.source == "upstream" || !b.enabled {
+		return false
+	}
+	return (b.overloaded || b.confirmedInterruption()) && (b.source == "upstream_zero" || !b.effectiveOutput && !b.uncertain)
 }
 
 func (b *openAIOverloadBilling) diagnostic(estimated bool) *OpsOverloadBilling {
-	if b == nil || !b.overloaded {
+	if b == nil || !b.enabled || (!b.overloaded && b.terminal == "") {
 		return nil
 	}
-	d := &OpsOverloadBilling{Terminal: "overload", UsageSource: b.source, Decision: "skip_estimate", EffectiveOutput: b.effectiveOutput}
+	terminal := b.terminal
+	if b.overloaded {
+		terminal = "overload"
+	}
+	d := &OpsOverloadBilling{Terminal: terminal, UsageSource: b.source, Decision: "skip_estimate", EffectiveOutput: b.effectiveOutput}
 	if b.source == "upstream" {
 		d.Decision = "metered"
 	} else if !b.skipEstimate() {
 		d.Decision = "preserve_partial"
 		if estimated {
 			d.UsageSource = "estimated"
+		}
+	}
+	if !b.overloaded && !b.confirmedInterruption() || b.uncertain && !b.effectiveOutput {
+		d.ReviewRequired = true
+		if d.Decision == "preserve_partial" {
+			d.Decision = "preserve_existing"
 		}
 	}
 	return d
@@ -185,7 +239,7 @@ func openAIHTTPOverloadEvidence(account *Account, body []byte) *openAIOverloadBi
 		return nil
 	}
 	billing.overloaded = true
-	billing.effectiveOutput = openAIStreamEffectiveOutput(body, "response.failed")
+	billing.observeOutput(body, "response.failed")
 	billing.observeUsage(body, "response.failed")
 	return &billing
 }
@@ -224,7 +278,7 @@ func OpenAIAttemptOverloaded(c *gin.Context, start int, accountID int64) bool {
 
 // Native WS uses observed counters only. Snapshot the decision before
 // MarkOpsStreamFailure freezes a copy of the upstream event list.
-func (b *openAIOverloadBilling) recordWS(c *gin.Context, account *Account, requestID string, usage *OpenAIUsage) {
+func (b *openAIOverloadBilling) recordWS(c *gin.Context, account *Account, requestID, responseID string, usage *OpenAIUsage) {
 	if !b.overloaded || account == nil {
 		return
 	}
@@ -235,7 +289,7 @@ func (b *openAIOverloadBilling) recordWS(c *gin.Context, account *Account, reque
 		ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 		Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 		UpstreamStatusCode: http.StatusServiceUnavailable, UpstreamRequestID: requestID,
-		Kind: "ws_error", Message: "Upstream is overloaded", Billing: b.diagnostic(false),
+		Kind: "ws_error", Message: "Upstream is overloaded", Billing: b.wsDiagnostic(responseID, usage),
 	})
 }
 
@@ -293,6 +347,16 @@ func openAIRawChatEffectiveOutput(payload string) bool {
 		delta := choice.Get("delta")
 		for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal", "audio.data", "audio.transcript", "function_call.name", "function_call.arguments"} {
 			if strings.TrimSpace(delta.Get(field).Str) != "" {
+				return true
+			}
+		}
+		for _, part := range delta.Get("content").Array() {
+			if openAIBillingMediaPart(part) || strings.TrimSpace(part.Get("text").Str) != "" {
+				return true
+			}
+		}
+		for _, image := range delta.Get("images").Array() {
+			if openAIBillingMediaPart(image) {
 				return true
 			}
 		}

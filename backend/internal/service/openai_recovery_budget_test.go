@@ -1,0 +1,83 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestOpenAIRecoveryRetryAcrossAccountsAndTurns(t *testing.T) {
+	var b OpenAIRecoveryBudget
+	now := time.Now()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	bound := b.Bind(ctx)
+	ctx = context.WithoutCancel(bound)
+	f := &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, RetryableOnSameAccount: true}
+	require.NoError(t, beginOpenAIRecoverySend(bound))
+	require.True(t, b.reserveAt(bound, f, 2*time.Second, now))
+	require.NoError(t, beginOpenAIRecoverySend(ctx))
+	// A concurrent success can clear the shared account cooldown. Neither
+	// that nor switching accounts buys another window for this request.
+	second := *f
+	second.SameAccountRetryDeadline = now.Add(time.Hour)
+	require.False(t, b.reserveAt(bound, &second, time.Second, now.Add(29*time.Second)))
+	require.Equal(t, now.Add(30*time.Second), b.deadline)
+	require.Same(t, &second, b.denied(ctx, now.Add(30*time.Second)))
+	require.True(t, b.reserveAt(bound, &second, time.Second, now.Add(29*time.Second-time.Nanosecond)))
+	require.NoError(t, beginOpenAIRecoverySend(ctx))
+	require.Error(t, beginOpenAIRecoverySend(ctx))
+	require.False(t, b.Denied(ctx).ShouldRetryNextAccount())
+	require.False(t, b.ReserveRetry(bound, f, 0))
+	b.NewTurn()
+	require.NoError(t, beginOpenAIRecoverySend(ctx))
+	require.True(t, b.ReserveRetry(bound, f, 0))
+	cancel()
+	require.Error(t, beginOpenAIRecoverySend(ctx))
+	require.False(t, allowOpenAIRecoveryWait(ctx, 0))
+}
+
+func TestOpenAIRecoveryWaitAndFairnessBoundaries(t *testing.T) {
+	var b OpenAIRecoveryBudget
+	now := time.Now()
+	ctx := b.Bind(t.Context())
+	f := &UpstreamFailoverError{StatusCode: http.StatusTooManyRequests, UpstreamRetryAfter: time.Second}
+	require.Equal(t, 2*time.Second, b.QueueAllowance(now))
+	b.ChargeQueue(1200 * time.Millisecond)
+	require.Equal(t, 800*time.Millisecond, b.QueueAllowance(now))
+	b.ChargeQueue(800 * time.Millisecond)
+	require.Zero(t, b.QueueAllowance(now))
+	require.False(t, b.reserveAt(ctx, f, time.Second-time.Nanosecond, now))
+	require.False(t, b.reserveAt(ctx, f, 6*time.Second+1, now))
+	require.True(t, b.reserveAt(ctx, f, 5*time.Second, now))
+	require.True(t, allowOpenAIRecoveryWait(ctx, time.Second))
+	require.False(t, allowOpenAIRecoveryWait(ctx, 1))
+	require.False(t, b.reserveAt(ctx, f, time.Second, now))
+	b.NewTurn()
+	require.True(t, b.reserveAt(ctx, f, 8*time.Second, now))
+	require.Zero(t, b.QueueAllowance(now))
+	b.NewTurn()
+	f.Reason = OpenAIQuotaExhaustedReason
+	require.True(t, b.reserveAt(ctx, f, 0, now))
+	require.Nil(t, b.failure)
+}
+
+func TestOpenAIRecoveryRetryHintCannotWrap(t *testing.T) {
+	for _, name := range []string{"Retry-After", "Retry-After-Ms"} {
+		headers := http.Header{name: {"1e20"}}
+		delay, ok := parseUpstreamRetryAfterDelay(headers, nil)
+		require.True(t, ok)
+		require.Greater(t, delay, 8*time.Second)
+		b := &OpenAIRecoveryBudget{}
+		require.False(t, b.ReserveRetry(t.Context(), &UpstreamFailoverError{StatusCode: 429, UpstreamRetryAfter: delay}, delay))
+		headers.Set(name, "0.0000000001")
+		delay, ok = parseUpstreamRetryAfterDelay(headers, nil)
+		require.True(t, ok)
+		require.Equal(t, time.Nanosecond, delay)
+	}
+}
