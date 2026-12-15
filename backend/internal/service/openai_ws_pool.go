@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -2852,6 +2853,16 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	// what was actually sent, never the stale bearer on the acquire request.
 	if req.oauthReuseScope != "" {
 		req.Headers = headers
+		if req.Account.IsOpenAIAgentIdentity() {
+			if openAIWSAgentAssertionMatches(req.Account, headers.Get("Authorization")) {
+				// Checkout precedes assertion creation. Only strip the verified
+				// assertion from the local copy, preserving the wire headers.
+				req.Headers = headers.Clone()
+				req.Headers.Del("Authorization")
+			} else {
+				req.oauthReuseScope = uuid.NewString()
+			}
+		}
 	}
 	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
 	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
@@ -3057,6 +3068,10 @@ func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeComp
 	key.sessionGeneration = req.sessionGeneration
 	if req.oauthReuseScope != "" {
 		key.oauthReuseScope = hashOpenAIWSEdgeDialParts(req.oauthReuseScope, req.Headers.Get("Authorization"), req.Headers.Get("Cookie"), req.Headers.Get("Chatgpt-Account-Id"), req.Headers.Get("OpenAI-Beta"))
+		if req.Account.IsOpenAIAgentIdentity() {
+			key.oauthReuseScope = hashOpenAIWSEdgeDialParts(key.oauthReuseScope, req.Account.GetCredential("agent_runtime_id"),
+				req.Account.GetCredential("task_id"), req.Account.GetCredential("agent_private_key"))
+		}
 	}
 	return key
 }

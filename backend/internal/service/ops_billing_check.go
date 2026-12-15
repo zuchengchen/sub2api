@@ -25,6 +25,10 @@ type opsBillingReader interface {
 	LookupBillingEvidence(context.Context, int64, []string) (map[string]OpsBillingCheck, error)
 }
 
+type opsBillingDigestReader interface {
+	FindUsageByDigest(context.Context, int64, time.Time, []string) ([]string, error)
+}
+
 func (s *OpsService) checkFailureBilling(ctx context.Context, d *OpsErrorLogDetail) {
 	repo, ok := s.opsRepo.(opsBillingReader)
 	if !ok || d.APIKeyID == nil || *d.APIKeyID <= 0 || !strings.Contains(d.UpstreamErrors, "usage_request_id_sha256") {
@@ -35,22 +39,24 @@ func (s *OpsService) checkFailureBilling(ctx context.Context, d *OpsErrorLogDeta
 		UpstreamRequestID string `json:"upstream_request_id"`
 		Billing           *struct {
 			Digest  string `json:"usage_request_id_sha256"`
+			Turn    int    `json:"turn"`
 			Outcome string `json:"outcome"`
 		} `json:"billing"`
 	}
-	if json.Unmarshal([]byte(d.UpstreamErrors), &events) != nil || len(events) > 128 {
+	if json.Unmarshal([]byte(d.UpstreamErrors), &events) != nil || len(events) > 256 {
 		return
 	}
 	var requests []string
 	byEvent := map[int]string{}
 	counts := map[string]int{}
+	unmatched := map[string][]int{}
 	for i, e := range events {
-		if e.Billing == nil || len(e.Billing.Digest) != 64 || e.AccountID <= 0 {
+		if e.Billing == nil || len(e.Billing.Digest) != 64 || !validBillingDigest(e.Billing.Digest) || e.AccountID <= 0 {
 			continue
 		}
 		candidates := []string{strings.TrimSpace(e.UpstreamRequestID)}
 		if id := strings.TrimSpace(d.ClientRequestID); id != "" {
-			candidates = append(candidates, "client:"+id)
+			candidates = append(candidates, "client:"+id, meteredWSTurnID(id, e.Billing.Turn))
 		}
 		if id := strings.TrimSpace(d.RequestID); id != "" {
 			candidates = append(candidates, "local:"+id)
@@ -70,12 +76,40 @@ func (s *OpsService) checkFailureBilling(ctx context.Context, d *OpsErrorLogDeta
 			byEvent[i] = id
 			break
 		}
+		if _, ok := byEvent[i]; !ok {
+			unmatched[e.Billing.Digest] = append(unmatched[e.Billing.Digest], i)
+		}
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	// Per-turn WS response IDs are intentionally absent from the handshake
+	// metadata. Ask for exact digest matches only and recheck them locally.
+	// An empty bounded scan proves nothing about the absence of a charge.
+	if finder, ok := s.opsRepo.(opsBillingDigestReader); ok && len(unmatched) > 0 && !d.CreatedAt.IsZero() {
+		var hashes []string
+		for digest := range unmatched {
+			hashes = append(hashes, digest)
+		}
+		ids, err := finder.FindUsageByDigest(readCtx, *d.APIKeyID, d.CreatedAt, hashes)
+		if err == nil {
+			for _, id := range ids {
+				if id == "" || len(id) > 512 || id != strings.TrimSpace(id) {
+					continue
+				}
+				digest := BillingRequestIDSHA256(id)
+				for _, i := range unmatched[digest] {
+					if counts[id] == 0 {
+						requests = append(requests, id)
+					}
+					counts[id]++
+					byEvent[i] = id
+				}
+			}
+		}
 	}
 	if len(requests) == 0 {
 		return
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
 	evidence, err := repo.LookupBillingEvidence(readCtx, *d.APIKeyID, requests)
 	for i, e := range events {
 		id, ok := byEvent[i]

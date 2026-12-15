@@ -64,6 +64,13 @@ func decorateOpsBilling(c *gin.Context, d *OpsOverloadBilling, attempt int, retr
 	if d.UsageRequestIDSHA256 == "" && (clientID != "" || localID != "") && GetOpenAIClientTransport(c) != OpenAIClientTransportWS && d.Outcome == "" {
 		d.UsageRequestIDSHA256 = BillingRequestIDSHA256(resolveUsageBillingRequestID(ctx, ""))
 	}
+	if d.UsageRequestIDSHA256 == "" && d.Outcome == "partial" && d.UsageSource == "upstream" {
+		if GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
+			d.UsageRequestIDSHA256 = BillingRequestIDSHA256(meteredWSTurnID(clientID, turn))
+		} else if clientID != "" || localID != "" {
+			d.UsageRequestIDSHA256 = BillingRequestIDSHA256(resolveUsageBillingRequestID(ctx, ""))
+		}
+	}
 	if retry {
 		// A recovered HTTP request shares a downstream ID with the later
 		// successful attempt. Never associate that debit with an earlier failure.
@@ -262,4 +269,32 @@ func (b *openAIOverloadBilling) wsDiagnostic(responseID string, usage *OpenAIUsa
 
 func markOpenAIBareOverload(c *gin.Context) {
 	MarkOpsStreamFailure(c, "upstream_error", "server_is_overloaded", "Upstream is overloaded", 503)
+}
+
+// The middleware assigns one UUID per connection. An upstream response ID
+// still wins. Without one, independently admitted, metered turns must not
+// collide on the connection ID, and duplicate notifications must converge.
+func meteredWSTurnID(connection string, turn int) string {
+	connection = strings.TrimSpace(connection)
+	if connection == "" || turn <= 0 {
+		return ""
+	}
+	return "ws-turn:" + BillingRequestIDSHA256(connection+"\x00"+strconv.Itoa(turn))
+}
+
+// OpenAIWSTurnForSettlement makes a private copy for the billing worker. The
+// relay must never use a local billing ID as a provider continuation anchor.
+func OpenAIWSTurnForSettlement(ctx context.Context, turn int, result *OpenAIForwardResult) *OpenAIForwardResult {
+	if ctx == nil || result == nil || !result.OpenAIWSMode || strings.TrimSpace(result.RequestID) != "" || result.EstimatedUsage ||
+		result.SkipFailureBilling || !openAIUsageHasTokens(&result.Usage) {
+		return result
+	}
+	clientID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
+	id := meteredWSTurnID(clientID, turn)
+	if id == "" {
+		return result
+	}
+	copy := *result
+	copy.RequestID = id
+	return &copy
 }

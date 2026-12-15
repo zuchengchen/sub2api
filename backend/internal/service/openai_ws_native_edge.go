@@ -2,13 +2,15 @@ package service
 
 import (
 	"context"
-
+	"crypto/ed25519"
+	"encoding/base64"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -26,17 +28,57 @@ func (*openAIWSPassthroughEdgeBridge) Error() string {
 	return "use admitted websocket frame for HTTP recovery"
 }
 
-// Keep healthy socket reuse scoped to the authenticated caller and the same
-// egress. This digest is local pool state, never a header or a metric label.
+// The pool serves every WS credential kind. The edge hook and preconnect
+// have narrower eligibility and must never be enabled based on this digest.
+// An incomplete identity gets a private scope instead of the shared empty key.
 func openAIWSOAuthReuseScope(c *gin.Context, account *Account, url, proxy, model, protocol string) string {
-	if c == nil || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAIAgentIdentity() {
-		return ""
+	if c == nil || account == nil || account.ID <= 0 || strings.TrimSpace(url) == "" ||
+		strings.TrimSpace(model) == "" || strings.TrimSpace(protocol) == "" {
+		return uuid.NewString()
 	}
 	key := getAPIKeyFromContext(c)
 	if key == nil || key.ID <= 0 || key.UserID <= 0 {
-		return ""
+		return uuid.NewString()
 	}
-	return hashOpenAIWSEdgeDialParts(strconv.FormatInt(key.UserID, 10), strconv.FormatInt(key.ID, 10), strconv.FormatInt(getOpenAIGroupIDFromContext(c), 10), strconv.FormatInt(account.ID, 10), url, proxy, strings.TrimSpace(model), protocol)
+	groupID := getOpenAIGroupIDFromContext(c)
+	if key.GroupID == nil && key.Group != nil {
+		groupID = key.Group.ID
+	}
+	if groupID < 0 {
+		return uuid.NewString()
+	}
+	return hashOpenAIWSEdgeDialParts(strconv.FormatInt(key.UserID, 10), strconv.FormatInt(key.ID, 10),
+		strconv.FormatInt(groupID, 10), strconv.FormatInt(account.ID, 10), account.Platform, account.Type,
+		url, proxy, strings.TrimSpace(model), protocol)
+}
+
+// Agent Identity signs a fresh assertion only at dial time. Verify that the
+// actual timestamped assertion belongs to the current task and signing key
+// before replacing it with their stable local identity for pool lookup.
+func openAIWSAgentAssertionMatches(account *Account, authorization string) bool {
+	encoded, ok := strings.CutPrefix(authorization, "AgentAssertion ")
+	if !ok {
+		return false
+	}
+	envelope, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return false
+	}
+	key, err := agentIdentityKeyFromAccount(account)
+	if err != nil || key.taskID == "" {
+		return false
+	}
+	fields := gjson.ParseBytes(envelope)
+	if fields.Get("agent_runtime_id").String() != key.runtimeID || fields.Get("task_id").String() != key.taskID {
+		return false
+	}
+	timestamp := fields.Get("timestamp").String()
+	if _, err := time.Parse(time.RFC3339, timestamp); err != nil {
+		return false
+	}
+	signature, err := base64.StdEncoding.DecodeString(fields.Get("signature").String())
+	message := []byte(key.runtimeID + ":" + key.taskID + ":" + timestamp)
+	return err == nil && ed25519.Verify(key.privateKey.Public().(ed25519.PublicKey), message, signature)
 }
 
 // Use a separate registry namespace for native ingress and HTTP-originated

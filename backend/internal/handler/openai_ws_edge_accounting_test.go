@@ -165,3 +165,25 @@ func TestOpenAIWSEdgeLocalClose(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIWSEdgeAuditContinuationAcrossRetries(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	service.SetOpenAIClientTransport(c, service.OpenAIClientTransportWS)
+	service.BeginOpsStreamTurn(c, 1)
+	var turns openAIWSAuditTurns
+	turns.resume()
+	service.MarkOpsStreamFailure(c, "upstream_error", "server_is_overloaded", "overloaded", 503)
+	turns.begin(c, 2)
+	turns.resume()
+	turns.begin(c, 1)
+	require.Equal(t, 2, c.GetInt(service.OpsStreamTurnKey))
+	service.MarkOpsStreamFailure(c, "upstream_error", "upstream_timeout", "timeout", 504)
+	turns.begin(c, 2)
+	turns.begin(c, 2)
+	service.MarkOpsStreamFailure(c, "upstream_error", "upstream_reset", "reset", 502)
+	events := service.GetOpsStreamErrors(c)
+	require.Len(t, events, 3)
+	for i, e := range events {
+		require.Equal(t, i+1, e.Turn)
+	}
+}

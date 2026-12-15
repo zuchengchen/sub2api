@@ -56,6 +56,20 @@ type OpenAIGatewayHandler struct {
 	cfg                        *config.Config
 }
 
+// One ingress can span multiple proxies. Local turn one on a new proxy
+// resumes the existing request. Only a new response.create advances the
+// audit and settlement sequence, never a second upstream terminal event.
+type openAIWSAuditTurns struct{ local int }
+
+func (a *openAIWSAuditTurns) resume() { a.local = 1 }
+func (a *openAIWSAuditTurns) begin(c *gin.Context, local int) {
+	if local <= a.local {
+		return
+	}
+	a.local = local
+	service.BeginOpsStreamTurn(c, c.GetInt(service.OpsStreamTurnKey)+1)
+}
+
 type openAIWSTurnChannelMappingSnapshot struct {
 	forwardModel string
 	turn         int
@@ -3275,6 +3289,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		return
 	}
 	setOpenAIClientTransportWS(c)
+	service.BeginOpsStreamTurn(c, 1)
 
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -4018,6 +4033,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			return
 		}
 		lastAdmittedTurn := 1
+		var auditTurns openAIWSAuditTurns
 		hooks := &service.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         reqModel,
@@ -4038,7 +4054,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			},
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
 				c.Set(contentModerationWSTurnContextKey, turn)
-				service.BeginOpsStreamTurn(c, turn)
+				auditTurns.begin(c, turn)
 				setCyberTurnBody(turn, payload)
 				// 连接级 cyber session gate 也在 BeforeRequest 先执行，使 native 与
 				// passthrough ingress 都能在 BeforeTurn 及上游写入前无副作用地拒绝。
@@ -4294,6 +4310,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				turnRecordPricingAt := turnPricing.currentOr(turnStart)
 				turnBillingAPIKey := turnBillingAPIKeys.forTurn(turn, apiKey)
 				cyberBlocked := service.GetOpsCyberPolicy(c) != nil
+				result = service.OpenAIWSTurnForSettlement(ctx, c.GetInt(service.OpsStreamTurnKey), result)
 				h.submitOpenAIUsageRecordTask(ctx, result, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &service.OpenAIRecordUsageInput{
 						Result:             result,
@@ -4364,6 +4381,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				closeOpenAIWSFailoverExhausted(c, wsConn, blocked)
 				return
 			}
+			lastAdmittedTurn = 1
+			auditTurns.resume()
 			err := h.gatewayService.ProxyResponsesWebSocketFromClient(wsAttemptCtx, c, wsConn, account, token, wsFirstMessage, hooks)
 			if err != nil && !overloadedTurnFailed.Load() {
 				h.pressure.result(c, attemptStart, turnRoute(0), account, nil, err)

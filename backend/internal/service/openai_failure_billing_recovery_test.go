@@ -308,3 +308,29 @@ func TestBillingRecoveryChatAttemptKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestBillingMeteredWSMissingResponseIDUsesOnlyAdmittedTurn(t *testing.T) {
+	c, _ := gatewayAuditNewContext(false)
+	SetOpenAIClientTransport(c, OpenAIClientTransportWS)
+	ctx := context.WithValue(c.Request.Context(), ctxkey.ClientRequestID, "synthetic-connection")
+	c.Request = c.Request.WithContext(ctx)
+	result := &OpenAIForwardResult{OpenAIWSMode: true, Usage: OpenAIUsage{InputTokens: 13}}
+	first := OpenAIWSTurnForSettlement(ctx, 1, result)
+	require.NotEmpty(t, first.RequestID)
+	require.Empty(t, result.RequestID)
+	require.Equal(t, first.RequestID, OpenAIWSTurnForSettlement(ctx, 1, result).RequestID)
+	second := OpenAIWSTurnForSettlement(ctx, 2, result)
+	require.NotEqual(t, first.RequestID, second.RequestID)
+	require.Same(t, second, OpenAIWSTurnForSettlement(ctx, 3, second))
+	BeginOpsStreamTurn(c, 2)
+	d := wsBillingDiagnostic(&OpsOverloadBilling{UsageSource: "upstream", Decision: "metered", Terminal: "upstream_failure"}, "", true)
+	decorateOpsBilling(c, d, 1, false)
+	require.Equal(t, BillingRequestIDSHA256(second.RequestID), d.UsageRequestIDSHA256)
+	require.Same(t, result, OpenAIWSTurnForSettlement(t.Context(), 2, result))
+	require.Same(t, result, OpenAIWSTurnForSettlement(ctx, 0, result))
+	result.EstimatedUsage = true
+	require.Same(t, result, OpenAIWSTurnForSettlement(ctx, 2, result))
+	result.EstimatedUsage = false
+	result.RequestID = "resp_actual"
+	require.Same(t, result, OpenAIWSTurnForSettlement(ctx, 2, result))
+}

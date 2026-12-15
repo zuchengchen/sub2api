@@ -6,8 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"github.com/stretchr/testify/require"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type opsEvidenceStub struct {
@@ -46,4 +49,32 @@ func TestOpsErrorBillingCheckRequiresExactKeyAndDigest(t *testing.T) {
 		require.Equal(t, "conflict", v.State)
 		require.Empty(t, v.Cost)
 	}
+}
+
+type wsDigestReader struct {
+	*opsEvidenceStub
+	matches []string
+}
+
+func (r *wsDigestReader) FindUsageByDigest(context.Context, int64, time.Time, []string) ([]string, error) {
+	return r.matches, nil
+}
+
+func TestOpsErrorBillingCheckWSDigestWithoutResponseID(t *testing.T) {
+	const id = "resp_per_turn"
+	repo := &wsDigestReader{opsEvidenceStub: &opsEvidenceStub{rows: map[string]OpsBillingCheck{id: {UsageRows: 1, AccountID: 5, DedupRows: 1}}}}
+	svc := &OpsService{opsRepo: repo}
+	key := int64(46)
+	event := fmt.Sprintf(`{"account_id":5,"upstream_request_id":"handshake","billing":{"outcome":"partial","usage_request_id_sha256":"%s"}}`, BillingRequestIDSHA256(id))
+	d := &OpsErrorLogDetail{OpsErrorLog: OpsErrorLog{CreatedAt: time.Now(), APIKeyID: &key}, UpstreamErrors: "[" + strings.Repeat("{},", 255) + event + "]"}
+	repo.matches = []string{"resp_other"}
+	svc.checkFailureBilling(t.Context(), d)
+	require.Empty(t, d.BillingChecks)
+	require.Empty(t, repo.requests)
+	repo.matches = append(repo.matches, id)
+	svc.checkFailureBilling(t.Context(), d)
+	require.Equal(t, []string{id}, repo.requests)
+	require.Len(t, d.BillingChecks, 1)
+	require.Equal(t, 255, d.BillingChecks[0].Event)
+	require.Equal(t, "matched", d.BillingChecks[0].State)
 }

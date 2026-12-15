@@ -3,9 +3,11 @@
 package repository
 
 import (
+	"testing"
+	"time"
+
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestOpsErrorBillingEvidenceLookup(t *testing.T) {
@@ -25,6 +27,16 @@ func TestOpsErrorBillingEvidenceLookup(t *testing.T) {
 	_, err = integrationDB.ExecContext(ctx, `INSERT INTO usage_billing_dedup(request_id,api_key_id,request_fingerprint) VALUES('client:fixture',$1,'fixture')`, key.ID)
 	require.NoError(t, err)
 	repo := NewOpsRepository(integrationDB).(*opsRepository)
+	digests := []string{service.BillingRequestIDSHA256("client:fixture")}
+	for _, tc := range []struct {
+		key     int64
+		digests []string
+		ids     []string
+	}{{key.ID, digests, []string{"client:fixture"}}, {key.ID + 1, digests, nil}, {key.ID, []string{service.BillingRequestIDSHA256("resp_other")}, nil}} {
+		ids, err := repo.FindUsageByDigest(ctx, tc.key, time.Now(), tc.digests)
+		require.NoError(t, err)
+		require.Equal(t, tc.ids, ids)
+	}
 	rows, err := repo.LookupBillingEvidence(ctx, key.ID, []string{"client:fixture", "client:missing"})
 	require.NoError(t, err)
 	require.Equal(t, a.ID, rows["client:fixture"].AccountID)
