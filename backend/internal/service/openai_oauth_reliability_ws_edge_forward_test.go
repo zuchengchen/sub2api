@@ -28,7 +28,15 @@ func (r *oauthReliabilityEdgeLocalTransport) RoundTrip(req *http.Request) (*http
 	target.Scheme = r.target.Scheme
 	target.Host = r.target.Host
 	next.URL = &target
-	return r.base.RoundTrip(next)
+	resp, err := r.base.RoundTrip(next)
+	// Expose the logical request to the outer transport, like a local
+	// proxy. Translate only this hop's loopback address. A real redirect
+	// still changes req.URL on the next RoundTrip, and auth drift is
+	// deliberately left visible to the production handshake validator.
+	if resp != nil && sameOpenAIResponsesAuthAttempt(next, resp.Request, req.Header.Get("Authorization")) {
+		resp.Request = req
+	}
+	return resp, err
 }
 
 func TestOAuthReliabilityWSEdgeForwardBypassesOnlyFreshDialAndRecovers(t *testing.T) {

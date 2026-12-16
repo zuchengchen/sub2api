@@ -131,8 +131,10 @@ func (s *OpenAIGatewayService) forwardWithoutHostedWebSearch(ctx context.Context
 // forwardOpenAIResponsesAttempt is one Forward attempt on account. When Tibo
 // route selection applies it stores the route plan in *tiboRunOut so Forward
 // can stamp the result after any return path.
-func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context, c *gin.Context, account *Account, body []byte, tiboRunOut **openAITiboRun) (*OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context, c *gin.Context, account *Account, body []byte, tiboRunOut **openAITiboRun) (attemptResult *OpenAIForwardResult, attemptErr error) {
 	beginOpenAIResponsesValidation(c, body)
+	originalHTTPBody := body
+	var httpFallbackSelected, httpFallbackStarted bool
 	var inputProof OpenAIContinuationReplayProof
 	if account != nil && account.Platform == PlatformOpenAI {
 		inputProof = AnalyzeOpenAIContinuationReplayProof(body)
@@ -1339,13 +1341,17 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		retryStartedAt := time.Now()
 		wsRejectedFieldRetryState := s.openAIResponsesRetryState(c, account, body)
 		wsAuthAttempt := &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount}
+		// Normalization replaces the input slice. Only evaluate the original
+		// request for this transport, never for ordinary HTTP forwarding.
+		originalHTTPRoot := account.IsOpenAIOAuth() && s.openAIWSSessionDisableEnabled() && openAIWSHTTPRoot(originalHTTPBody, inputProof)
+		wsCtx := context.WithValue(ctx, openAIWSHTTPRootKey{}, originalHTTPRoot)
 	wsRetryLoop:
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			wsAttempts = attempt
 			wsAuthAttempt.rejected = nil
 			wsResult, wsErr = withOpenAIRejectedFieldRetryAttempt(c, body, wsRejectedFieldRetryState, func() (*OpenAIForwardResult, error) {
 				return s.forwardOpenAIWSV2(
-					ctx,
+					wsCtx,
 					c,
 					account,
 					wsReqBody,
@@ -1380,6 +1386,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				}
 				// Field repairs use their shared budget, independently of the
 				// existing bounded transport reconnect attempts.
+				wsCtx = context.WithValue(ctx, openAIWSHTTPRootKey{}, false)
 				attempt--
 				continue
 			}
@@ -1388,6 +1395,11 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			}
 			if c != nil && c.Writer != nil && c.Writer.Written() {
 				break
+			}
+			var localEdge *UpstreamFailoverError
+			if errors.As(wsErr, &localEdge) && localEdge.Reason == OpenAIWSEdgeForbiddenReason && localEdge.WSRecovery != nil && localEdge.NextAccountAction == NextAccountStop {
+				recordOpenAIWSEdgeAction("http_denied_reason")
+				return wsResult, localEdge
 			}
 			var taskRecoveredErr *agentIdentityTaskRecoveredError
 			if errors.As(wsErr, &taskRecoveredErr) {
@@ -1517,8 +1529,17 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		// 的合法变异）。本地池争用只回本请求，超大帧触发临时回退。
 		// Cookie WS 保留既有语义：不可用即 failover 到其他账号，不走本路径。
 		wsHTTPFallback := false
+		fallbackAction := openAIWSSessionFallbackActionFor(openAIWSSessionFallbackReason(wsErr))
+		switch {
+		case cookieWS || (!s.openAIWSSessionDisableEnabled() && fallbackAction.reason != "payload_too_large"):
+			recordOpenAIWSEdgeAction("http_denied_disabled")
+		case !fallbackAction.fallbackHTTP:
+			recordOpenAIWSEdgeAction("http_denied_reason")
+		case wsResult != nil || openAIStreamClientOutputStarted(c, false):
+			recordOpenAIWSEdgeAction("http_denied_output")
+		}
 		if !cookieWS && (s.openAIWSSessionDisableEnabled() || openAIWSSessionFallbackReason(wsErr) == "payload_too_large") {
-			action := openAIWSSessionFallbackActionFor(openAIWSSessionFallbackReason(wsErr))
+			action := fallbackAction
 			if errors.Is(wsErr, errOpenAIWSLocalBridgeThreshold) {
 				// Nothing was sent. Keep this socket and its last acknowledged
 				// checkpoint usable for a smaller branch or a compacted window.
@@ -1530,12 +1551,14 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			}
 			if action.fallbackHTTP && wsResult == nil && !openAIStreamClientOutputStarted(c, false) {
 				if account.Platform == PlatformOpenAI && !account.IsOpenAIApiKey() && openAIWSPayloadString(wsReqBody, "previous_response_id") != "" {
+					recordOpenAIWSEdgeAction("http_denied_continuation")
 					contextErr := &OpenAIContinuationContextError{Param: "previous_response_id"}
 					writeOpenAIContinuationContextError(c, contextErr)
 					return wsResult, contextErr
 				}
 				// Changing transport cannot bypass the server's retry deadline.
 				if !openAIWSWaitForFallback(ctx, c, retryStartedAt, retryBudget, advice) {
+					recordOpenAIWSEdgeAction("http_denied_deadline")
 					if ctx.Err() != nil {
 						return wsResult, ctx.Err()
 					}
@@ -1580,7 +1603,20 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 						tiboRun.commit(c, openAITiboRouteHTTP)
 					}
 					wsHTTPFallback = true
+					httpFallbackSelected = true
+					recordOpenAIWSEdgeAction("http_allowed")
+					defer func() {
+						switch {
+						case !httpFallbackStarted:
+							recordOpenAIWSEdgeAction("http_not_sent")
+						case attemptErr != nil || attemptResult == nil || attemptResult.ClientDisconnect || attemptResult.ProviderOverloaded:
+							recordOpenAIWSEdgeAction("http_failure")
+						default:
+							recordOpenAIWSEdgeAction("http_success")
+						}
+					}()
 				} else {
+					recordOpenAIWSEdgeAction("http_denied_marshal")
 					logOpenAIWSModeInfo(
 						"ws_http_fallback_skipped account_id=%d reason=marshal_failed cause=%s",
 						account.ID,
@@ -1697,6 +1733,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		traceOpenAIUpstream(ctx, c, account, diagnosticUpstreamAttempt, upstreamReq)
 		upstreamStart := time.Now()
 		attemptOutputSizeBefore := OpenAICompactKeepaliveAdjustedWrittenSize(c)
+		if httpFallbackSelected && !httpFallbackStarted {
+			httpFallbackStarted = true
+			recordOpenAIWSEdgeAction("http_attempt")
+		}
 		resp, err := s.doOpenAIResponsesUpstream(c, upstreamReq, proxyURL, account, reqStream, upstreamModel)
 		traceOpenAIUpstreamResult(c, account, diagnosticUpstreamAttempt, resp, err)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())

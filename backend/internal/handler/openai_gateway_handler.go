@@ -5454,7 +5454,7 @@ func closeOpenAIWSFailoverExhausted(c *gin.Context, conn *coderws.Conn, failover
 			closeStatus = coderws.StatusTryAgainLater
 			message = "upstream websocket handshake rejected, please retry later"
 			if failoverErr.Reason == service.OpenAIWSEdgeForbiddenReason {
-				service.RecordOpenAIWSTerminalEdge()
+				service.RecordOpenAIWSTerminalEdge(failoverErr.WSRecovery)
 				message = "upstream edge rejected the websocket handshake, please retry later"
 				if detail := failoverErr.WSRecovery; detail != nil {
 					switch detail.Cause {

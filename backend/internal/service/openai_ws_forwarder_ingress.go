@@ -1003,6 +1003,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					edgeFailure.WSRecovery.BridgeDenied = "budget_exhausted"
 					return edgeFailure
 				}
+				recordOpenAIWSEdgeAction("native_allowed")
 				recordOpenAIWSRecoveryEvent("bridge_attempt")
 			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
@@ -1294,8 +1295,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	var acquireTurnLease func(int, string, bool, bool) (*openAIWSConnLease, error)
 	acquireTurnLease = func(turn int, preferred string, forcePreferredConn bool, forceNewConn bool) (*openAIWSConnLease, error) {
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
+		req.reconnecting = !initialAcquire || turn > 1 || forceNewConn
 		if !cookieWS {
 			req.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, req.ProxyURL, currentUpstreamModel, ingressMode)
+			req.reuseModelProtocol = hashOpenAIWSEdgeDialParts(currentUpstreamModel, ingressMode)
 		}
 		if initialAcquire && turn == 1 && !forceNewConn && !forcePreferredConn && !cookieWS && ingressMode == OpenAIWSIngressModeCtxPool && account.IsOpenAIOAuth() {
 			req.BeforeFreshDial = s.nativeOpenAIWSEdgeDialHook(c, currentUpstreamModel, ingressMode, req.Headers)
@@ -1315,6 +1318,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
 		req.ForceNewConn = dedicatedMode || forceNewConn
 		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+		if req.BeforeFreshDial != nil {
+			acquireCtx = withOpenAIWSEdgeWait(acquireCtx, s, hooks, firstPayload.payloadRaw)
+		}
 		if !cookieWS {
 			req.captureUnauthorizedAttempt = &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount}
 		}
@@ -1514,7 +1520,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
-		if !openAIWSNonGeneratingPrewarm(upstreamPayload) {
+		businessWrite := !openAIWSNonGeneratingPrewarm(upstreamPayload)
+		if businessWrite {
 			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
 				return nil, blocked
 			}
@@ -1525,6 +1532,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				fmt.Errorf("write upstream websocket request: %w", err),
 				false,
 			)
+		}
+		if businessWrite {
+			recordOpenAIWSBusinessWrite(&lease.conn.businessWrites, "ctx_pool")
 		}
 		if debugEnabled {
 			logOpenAIWSModeDebug(

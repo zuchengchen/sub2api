@@ -136,6 +136,9 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	// Do not reuse another connection authenticated with the rejected token.
 	// Active leases belong to other turns and must not be closed by this retry.
 	retry := cloneOpenAIWSAcquireRequest(initial)
+	retry.reconnecting = true
+	retry.adaptiveEligible = false
+	retry.safeHTTPConfirmation = false
 	retry.Headers = headers
 	retry.ForceNewConn = true
 	lease, err = pool.Acquire(ctx, retry)

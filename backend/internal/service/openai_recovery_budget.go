@@ -17,6 +17,8 @@ type OpenAIRecoveryBudget struct {
 	failure        *UpstreamFailoverError
 	sends, retries int
 	waited, queued time.Duration
+	edgeWaitUsed   bool
+	edgeWaitTurn   uint64
 }
 
 const (
@@ -43,6 +45,8 @@ func (b *OpenAIRecoveryBudget) NewTurn() {
 	b.deadline = time.Time{}
 	b.failure = nil
 	b.retryModel = ""
+	b.edgeWaitTurn++
+	b.edgeWaitUsed = false
 	b.sends, b.retries, b.waited, b.queued = 0, 0, 0, 0
 }
 

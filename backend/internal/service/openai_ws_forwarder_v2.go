@@ -426,6 +426,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 
 	acquireRequest := openAIWSAcquireRequest{
 		httpOrigin:        true,
+		httpStream:        reqStream,
+		reconnecting:      attempt > 1,
 		sessionGeneration: openAIWSSessionGeneration(ctx),
 		Account:           account,
 		WSURL:             wsURL,
@@ -440,6 +442,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	if !cookieWS {
 		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL, mappedModel, "http_responses")
+		acquireRequest.reuseModelProtocol = hashOpenAIWSEdgeDialParts(mappedModel, "http_responses")
 	}
 	if !cookieWS && len(unauthorizedAttempt) != 0 {
 		acquireRequest.captureUnauthorizedAttempt = unauthorizedAttempt[0]
@@ -452,9 +455,34 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		(c == nil || c.Writer == nil || !c.Writer.Written()) && (&openAIResponseReplayGuard{}).CanReplay(c)
 	if c != nil {
 		acquireRequest.BeforeFreshDial = s.openAIWSEdgeDialHook(getAPIKeyFromContext(c), mappedModel, eligibleHTTPFallback)
+		if acquireRequest.BeforeFreshDial != nil {
+			var deadline time.Time
+			if timeout := s.openAIFirstOutputTimeout(gjson.GetBytes(bodyRaw, "reasoning.effort").Str); reqStream && timeout > 0 {
+				deadline = startTime.Add(timeout)
+			}
+			// Recheck the normalized body and live replay state only after a
+			// pool miss. A refresh may already have revoked early selection.
+			acquireRequest.safeHTTPConfirmation = turnState == "" && attempt == 1
+			checkDial := acquireRequest.BeforeFreshDial
+			acquireRequest.BeforeFreshDial = func(dialCtx context.Context, info openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
+				info.Request.safeHTTPConfirmation = info.Request.safeHTTPConfirmation &&
+					openAIWSHTTPFresh(dialCtx, c, account, attempt, bodyRaw) && (deadline.IsZero() || time.Now().Before(deadline))
+				info.Request.adaptiveEligible = info.Request.safeHTTPConfirmation && s.cfg != nil && s.cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled
+				return checkDial(dialCtx, info)
+			}
+			acquireCtx = withOpenAIWSEdgeHTTPWait(acquireCtx, deadline)
+		}
 	}
 	lease, err := s.acquireOpenAIWSWithAuthRecovery(acquireCtx, s.getOpenAIWSConnPool(), &acquireRequest)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var local *UpstreamFailoverError
+		if errors.As(err, &local) && local.Reason == OpenAIWSEdgeForbiddenReason && local.WSRecovery != nil {
+			recordOpenAIWSLocalRecovery(c, account, local.WSRecovery)
+			return nil, local
+		}
 		var agentDialErr *openAIWSDialError
 		if s.isAgentIdentityAccount(ctx, account) && errors.As(err, &agentDialErr) && isAgentIdentityTaskInvalidWSDialError(agentDialErr) && agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried {
 			*agentTaskRecoveryTried = true
@@ -815,6 +843,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		)
 		return nil, wrapOpenAIWSFallback("write_request", writeErr)
 	}
+	recordOpenAIWSBusinessWrite(&lease.conn.businessWrites, openAIWSDialOrigin(ctx, acquireRequest))
 	if prewarmTrial != nil && prewarmTrial.skipped {
 		c.Set(responsesStatelessCacheActionKey, "full_input_written")
 	}

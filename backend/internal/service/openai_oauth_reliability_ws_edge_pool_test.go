@@ -138,7 +138,7 @@ func TestOAuthReliabilityWSEdgePoolHealthyReuseBypassesHook(t *testing.T) {
 	require.False(t, conn.isClosed())
 }
 
-func TestOAuthReliabilityWSEdgePoolPersistentSnapshotsDropOnlyDialHook(t *testing.T) {
+func TestOAuthReliabilityWSEdgePoolPersistentSnapshotsDropForegroundHooks(t *testing.T) {
 	pool := oauthReliabilityEdgePool(t)
 	account := &Account{ID: 9204, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://fixture.invalid/responses", Headers: make(http.Header),
@@ -147,7 +147,13 @@ func TestOAuthReliabilityWSEdgePoolPersistentSnapshotsDropOnlyDialHook(t *testin
 			return nil, errOpenAIWSEdgeBackoff
 		},
 	}
-	require.NotNil(t, cloneOpenAIWSAcquireRequest(req).BeforeFreshDial, "ordinary retry clones retain the request scope")
+	retry := cloneOpenAIWSAcquireRequest(req)
+	require.NotNil(t, retry.BeforeFreshDial, "ordinary retry clones retain the request scope")
+	require.NotNil(t, retry.HeadersFactory)
+	_, _, err := retry.HeadersFactory(t.Context(), retry.Headers)
+	require.NoError(t, err)
+	_, err = retry.BeforeFreshDial(t.Context(), openAIWSFreshDialInfo{})
+	require.ErrorIs(t, err, errOpenAIWSEdgeBackoff)
 	ap := pool.getOrCreateAccountPool(account.ID)
 	pool.recordLastSuccessfulAcquire(account.ID, ap.generation, req)
 	ap.mu.Lock()
@@ -155,7 +161,7 @@ func TestOAuthReliabilityWSEdgePoolPersistentSnapshotsDropOnlyDialHook(t *testin
 	ap.mu.Unlock()
 	require.NotNil(t, stored)
 	require.Nil(t, stored.BeforeFreshDial)
-	require.NotNil(t, stored.HeadersFactory)
+	require.Nil(t, stored.HeadersFactory)
 	req.Headers.Set(openAICookieWSGenerationHeader, "fixture-candidate-generation")
 	pool.recordLastSuccessfulAcquire(account.ID, ap.generation, req)
 	ap.mu.Lock()
@@ -166,7 +172,7 @@ func TestOAuthReliabilityWSEdgePoolPersistentSnapshotsDropOnlyDialHook(t *testin
 		if candidate != nil {
 			candidates++
 			require.Nil(t, candidate.BeforeFreshDial)
-			require.NotNil(t, candidate.HeadersFactory)
+			require.Nil(t, candidate.HeadersFactory)
 		}
 	}
 	require.Equal(t, 1, candidates)

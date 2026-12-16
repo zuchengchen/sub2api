@@ -364,6 +364,7 @@ func (l *openAIWSPassthroughTurnLifecycle) finishTerminalWrite(succeeded bool, o
 }
 
 type openAIWSPassthroughFirstOutputFrameConn struct {
+	businessWrites    atomic.Uint64
 	inner             openaiwsv2.FrameConn
 	resolveDeadline   func(payload []byte) openAIWSPassthroughFirstOutputDeadline
 	activeReadTimeout time.Duration
@@ -469,17 +470,22 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) WriteFrame(ctx context.Context
 		return errOpenAIWSConnClosed
 	}
 	generation := uint64(0)
+	businessWrite := false
 	if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
 		if !openAIWSNonGeneratingPrewarm(payload) {
 			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
 				return blocked
 			}
+			businessWrite = true
 		}
 		generation = c.armDeadline(payload)
 	}
 	if err := c.inner.WriteFrame(ctx, msgType, payload); err != nil {
 		c.disarmDeadline(generation)
 		return err
+	}
+	if businessWrite {
+		recordOpenAIWSBusinessWrite(&c.businessWrites, "passthrough")
 	}
 	return nil
 }
@@ -919,7 +925,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if pre := s.takeSourcePreconnection(ctx, c, account, initialUpstreamModel, OpenAIWSIngressModePassthrough, wsURL, headers, originalFirstClientMessage); pre != nil {
 		dialResult = pre.dial
 	} else {
-		dialResult, err = s.dialOpenAIWSPassthrough(ctx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
+		waitCtx := withOpenAIWSEdgeWait(ctx, s, hooks, firstClientMessage)
+		dialResult, err = s.dialOpenAIWSPassthrough(waitCtx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
 		if err != nil {
 			if failure := openAIWSNativeEdgeFailure(c, account, err); failure != nil {
 				if failure.WSRecovery.BridgeDenied != "" {
@@ -1856,6 +1863,14 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 				Request:         openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
 				Headers:         headers, Config: s.cfg, Dialer: dialer,
 			})
+			var pending *openAIWSEdgeWait
+			if errors.As(err, &pending) {
+				err = pending.resume(dialCtx)
+				if err == nil {
+					cancelDial()
+					continue
+				}
+			}
 			if err != nil {
 				cancelDial()
 				return result, err
@@ -1868,6 +1883,9 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 		attempted := s.openAIInferenceAuthAttemptAccount(dialCtx, account, sentHeaders)
 		modelAttempt = openAIWSModelAttemptForDial(account, attempted, sentHeaders)
 		upstreamConn, statusCode, handshakeHeaders, err = dialOpenAIWSForAccount(dialCtx, s.cfg, openAIWSAcquireRequest{
+			passthrough: true, preconnect: originalFirstClientMessage == nil,
+			reconnecting: oauthRecoveryStep > 0 || agentTaskRecoveryTried,
+			edgeProbe:    edgeLease != nil && edgeLease.probe, edgeConfirm: edgeLease != nil && edgeLease.confirm,
 			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
 		}, headers, dialer)
 		modelAttempt = modelAttempt.verified(upstreamConn, err)

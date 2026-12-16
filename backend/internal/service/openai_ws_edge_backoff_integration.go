@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexwire"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/tidwall/gjson"
 )
 
 // This view exists only during the actual fresh dial, after HeadersFactory.
@@ -97,27 +99,35 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		}
 		registry := s.getOpenAIWSEdgeBackoff()
 		var decision OpenAIWSRecoveryDetail
-		lease, bypass, wait := registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
-		if wait != nil {
-			// Bound the wait once per acquire. A timeout or a still-pending
-			// confirmation never authorizes fallback on a single strike.
-			timer := time.NewTimer(250 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-timer.C:
-				decision.Cause = OpenAIWSEdgeConfirmationTimeout
-			case <-wait:
-				lease, bypass, wait = registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
-				if wait != nil {
-					decision.Cause = OpenAIWSEdgeConfirmationPending
-				}
+		safeHTTP := !info.native && req.httpOrigin && req.safeHTTPConfirmation
+		adaptive := safeHTTP && req.adaptiveEligible && s.cfg != nil && s.cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled
+		lease, bypass, wait := registry.acquireTransport(ctx, key, time.Now(), info.native, adaptive, &decision)
+		if !info.native && wait != nil && !safeHTTP {
+			opts, ok := ctx.Value(openAIWSEdgeWaitKey{}).(openAIWSEdgeWaitOptions)
+			if !ok {
+				// Without a turn-scoped marker a repeated checkout could
+				// create a fresh allowance. Do not infer replay permission.
+				return nil, (&openAIWSEdgeWait{http: true, decision: decision}).blocked(false)
 			}
-			if wait != nil {
-				recordOpenAIWSRecoveryEvent("backoff")
-				decision.BridgeDenied = "confirmation_required"
-				return nil, openAIWSNativeEdgeBackoffError(&decision)
+			return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision, http: true}
+		}
+		if info.native && (wait != nil || (decision.Cause == OpenAIWSEdgeCooldown && time.Until(decision.retryAt) <= openAIWSEdgeWaitLimit)) {
+			// Production callers release dial reservations before waiting and
+			// restart normal checkout, including auth refresh, on notification.
+			if opts, ok := ctx.Value(openAIWSEdgeWaitKey{}).(openAIWSEdgeWaitOptions); ok {
+				return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision}
+			}
+			if !bypass {
+				// Direct hook callers without a checkout loop can wait only for
+				// the original confirmation. Never infer a bridge on one strike.
+				w := openAIWSEdgeWait{opts: newOpenAIWSEdgeWaitOptions(ctx), changed: wait, decision: decision}
+				if err := w.resume(ctx); err != nil {
+					return nil, err
+				}
+				lease, bypass, wait = registry.acquireForDial(ctx, key, time.Now(), true, &decision)
+				if wait != nil && !bypass {
+					return nil, w.blocked(false)
+				}
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -125,6 +135,12 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 			return nil, err
 		}
 		if bypass {
+			if decision.Cause == OpenAIWSEdgeConfirmationPending {
+				recordOpenAIWSEdgeAction("http_confirmation_shared")
+			}
+			if decision.HTTPBackoff == "adaptive" {
+				recordOpenAIWSEdgeAction("adaptive_hit")
+			}
 			recordOpenAIWSRecoveryEvent("backoff")
 			return nil, &openAIWSEdgeBlocked{detail: &decision}
 		}
@@ -133,6 +149,201 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		}
 		return lease, nil
 	}
+}
+
+// Leave a scheduling margin inside the 250ms per-turn ceiling. There is
+// only one notification wait, even across auth retries and account changes.
+const openAIWSEdgeWaitLimit = 240 * time.Millisecond
+
+type openAIWSEdgeWaitKey struct{}
+
+type openAIWSEdgeWaitOptions struct {
+	budget      *OpenAIRecoveryBudget
+	client      context.Context
+	firstOutput time.Time
+}
+
+func newOpenAIWSEdgeWaitOptions(ctx context.Context) openAIWSEdgeWaitOptions {
+	budget, _ := ctx.Value(openAIRecoveryKey{}).(*OpenAIRecoveryBudget)
+	if budget == nil {
+		if previous, ok := ctx.Value(openAIWSEdgeWaitKey{}).(openAIWSEdgeWaitOptions); ok {
+			budget = previous.budget
+		}
+	}
+	if budget == nil {
+		budget = &OpenAIRecoveryBudget{}
+	}
+	return openAIWSEdgeWaitOptions{budget: budget, client: ctx}
+}
+
+func withOpenAIWSEdgeHTTPWait(ctx context.Context, firstOutputDeadline time.Time) context.Context {
+	opts := newOpenAIWSEdgeWaitOptions(ctx)
+	opts.firstOutput = firstOutputDeadline
+	return context.WithValue(ctx, openAIWSEdgeWaitKey{}, opts)
+}
+
+func withOpenAIWSEdgeWait(ctx context.Context, s *OpenAIGatewayService, hooks *OpenAIWSIngressHooks, admitted []byte) context.Context {
+	opts := newOpenAIWSEdgeWaitOptions(ctx)
+	start := time.Now()
+	if hooks != nil {
+		if !hooks.InitialTurnStartedAt.IsZero() {
+			start = hooks.InitialTurnStartedAt
+		}
+		if hooks.ClientLifecycleContext != nil {
+			opts.client = hooks.ClientLifecycleContext
+		}
+	}
+	if timeout := s.openAIFirstOutputTimeout(gjson.GetBytes(admitted, "reasoning.effort").Str); timeout > 0 {
+		opts.firstOutput = start.Add(timeout)
+	}
+	return context.WithValue(ctx, openAIWSEdgeWaitKey{}, opts)
+}
+
+// A notification is not a lease. Waiters can neither execute business
+// requests nor adopt a socket, an identity or a reply from the notifying dial.
+type openAIWSEdgeWait struct {
+	http     bool
+	opts     openAIWSEdgeWaitOptions
+	changed  <-chan struct{}
+	decision OpenAIWSRecoveryDetail
+}
+
+func (*openAIWSEdgeWait) Error() string { return "pending websocket recovery check" }
+
+func (w *openAIWSEdgeWait) blocked(timeout bool) error {
+	d := w.decision
+	recordOpenAIWSRecoveryEvent("backoff")
+	if d.Cause == OpenAIWSEdgeConfirmationPending {
+		if timeout {
+			d.Cause = OpenAIWSEdgeConfirmationTimeout
+		}
+		d.BridgeDenied = "confirmation_required"
+		return w.failure(&d)
+	}
+	return &openAIWSEdgeBlocked{detail: &d}
+}
+
+func (w *openAIWSEdgeWait) failure(d *OpenAIWSRecoveryDetail) error {
+	f := openAIWSNativeEdgeBackoffError(d)
+	if w.http {
+		f.NextAccountAction = NextAccountStop
+		f.ClientStatusCode = http.StatusServiceUnavailable
+		f.ClientMessage = "upstream websocket unavailable, please retry later"
+	}
+	return f
+}
+
+func (w *openAIWSEdgeWait) record(action string) {
+	if w.http {
+		recordOpenAIWSEdgeAction("http_" + action)
+	} else {
+		recordOpenAIWSEdgeAction("native_" + action)
+	}
+}
+
+// resume runs outside the connection pool and the registry. Reserve at most
+// the remaining turn allowance, stop on the original client even if the
+// transport context has been detached, and settle actual wait once.
+func (w *openAIWSEdgeWait) resume(ctx context.Context) error {
+	b := w.opts.budget
+	b.mu.Lock()
+	client := b.client
+	if client == nil {
+		client = ctx
+	}
+	lifecycle := w.opts.client
+	if lifecycle == nil {
+		lifecycle = ctx
+	}
+	start := time.Now()
+	allowance := min(openAIWSEdgeWaitLimit, openAIRecoveryWait-b.waited)
+	var sameAccountDeadline time.Time
+	if b.failure != nil {
+		sameAccountDeadline = b.failure.SameAccountRetryDeadline
+	}
+	for _, deadline := range []time.Time{w.opts.firstOutput, b.deadline, sameAccountDeadline} {
+		if !deadline.IsZero() {
+			allowance = min(allowance, deadline.Sub(start))
+		}
+	}
+	for _, parent := range []context.Context{ctx, client, lifecycle} {
+		if err := parent.Err(); err != nil {
+			b.mu.Unlock()
+			return err
+		}
+		if deadline, ok := parent.Deadline(); ok {
+			allowance = min(allowance, deadline.Sub(start))
+		}
+	}
+	if allowance <= 0 || b.denied(ctx, start) != nil {
+		b.mu.Unlock()
+		return w.exhausted()
+	}
+	cooldown := w.decision.Cause == OpenAIWSEdgeCooldown
+	if b.edgeWaitUsed || (cooldown && w.decision.retryAt.Sub(start) >= allowance) {
+		b.mu.Unlock()
+		return w.blocked(false)
+	}
+	if cooldown {
+		allowance = max(0, w.decision.retryAt.Sub(start))
+	}
+	b.edgeWaitUsed = true
+	turn := b.edgeWaitTurn
+	b.waited += allowance
+	b.mu.Unlock()
+
+	w.record("wait")
+	timer := time.NewTimer(time.Until(start.Add(allowance)))
+	defer timer.Stop()
+	ready := false
+	select {
+	case <-ctx.Done():
+	case <-client.Done():
+	case <-lifecycle.Done():
+	case <-w.changed:
+		ready = true
+	case <-timer.C:
+		ready = cooldown
+	}
+
+	b.mu.Lock()
+	now := time.Now()
+	if b.edgeWaitTurn != turn {
+		b.mu.Unlock()
+		w.record("wait_canceled")
+		return context.Canceled
+	}
+	b.waited -= max(0, allowance-now.Sub(start))
+	exhausted := b.denied(ctx, now) != nil ||
+		(!w.opts.firstOutput.IsZero() && !now.Before(w.opts.firstOutput)) ||
+		(!sameAccountDeadline.IsZero() && !now.Before(sameAccountDeadline))
+	b.mu.Unlock()
+	for _, parent := range []context.Context{ctx, client, lifecycle} {
+		if err := parent.Err(); err != nil {
+			w.record("wait_canceled")
+			return err
+		}
+		if deadline, ok := parent.Deadline(); ok && !now.Before(deadline) {
+			w.record("wait_canceled")
+			return context.DeadlineExceeded
+		}
+	}
+	if exhausted || !ready || (!cooldown && now.Sub(start) >= allowance) {
+		w.record("wait_timeout")
+		if exhausted {
+			return w.exhausted()
+		}
+		return w.blocked(true)
+	}
+	w.record("resumed")
+	return nil
+}
+
+func (w *openAIWSEdgeWait) exhausted() error {
+	d := w.decision
+	d.BridgeDenied = "budget_exhausted"
+	recordOpenAIWSRecoveryEvent("backoff")
+	return w.failure(&d)
 }
 
 // This function derives only hashes from the actual auth/route/transport inputs.
@@ -184,7 +395,7 @@ func openAIWSEdgeDialKey(ctx context.Context, info openAIWSFreshDialInfo, owner 
 		AccountID: req.Account.ID, CredentialOwnerID: owner.ID,
 		CredentialNamespace: hashOpenAIWSEdgeDialParts(owner.Platform, owner.Type, owner.GetChatGPTAccountID(), owner.GetChatGPTUserID(), owner.GetCredential("client_id"), owner.GetCredential(openAIAuthModeCredentialKey), owner.GetCredential(openAIAuthModeLegacyCredentialKey)),
 		UserID:              userID, APIKeyID: apiKeyID, GroupID: groupID,
-		Egress: egress, Target: hashOpenAIWSEdgeDialParts(target.String(), strings.TrimSpace(model)),
+		Egress: egress, Target: hashOpenAIWSEdgeDialParts(target.String(), strings.TrimSpace(model), strconv.FormatBool(info.native)),
 		CredentialGeneration: hashOpenAIWSEdgeDialParts(string(revision[:]), authorization, info.Headers.Get("Cookie"), info.Headers.Get("Chatgpt-Account-Id")),
 		Transport:            transport,
 	})
@@ -226,7 +437,7 @@ func openAIWSEdgeTransportFingerprint(ctx context.Context, info openAIWSFreshDia
 		}
 	}
 	return hashOpenAIWSEdgeDialParts(lane, profileID, strconv.FormatBool(openAIWSCompressionDisabled(ctx)),
-		info.Headers.Get("User-Agent"), info.Headers.Get("OpenAI-Beta"), normalizeOpenAIWSBetaFeatures(info.Headers),
+		info.Headers.Get("User-Agent"), info.Headers.Get("Version"), info.Headers.Get("OpenAI-Beta"), normalizeOpenAIWSBetaFeatures(info.Headers),
 		info.Headers.Get("Originator"), info.Headers.Get("Origin"), info.Headers.Get("Accept-Language"),
 		codexExclusionKey(info.Headers.Values(codexExcludeStreamFields)), codexExclusionKey(info.Headers.Values(codexExcludeResponse)),
 		req.Account.headerOverrideReportedIdentity(info.Headers), strconv.FormatUint(req.sessionGeneration, 10)), true
@@ -241,4 +452,17 @@ func hashOpenAIWSEdgeDialParts(parts ...string) string {
 		_, _ = hash.Write([]byte(part))
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// A checkout timeout is ordinarily eligible for fallback. An unresolved
+// HTTP confirmation cannot grant that permission.
+func resumeOpenAIWSCheckout(ctx context.Context, wait *openAIWSEdgeWait) error {
+	err := wait.resume(ctx)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if wait.http && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		return wait.exhausted()
+	}
+	return err
 }
