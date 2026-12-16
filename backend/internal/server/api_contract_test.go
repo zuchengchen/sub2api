@@ -1821,6 +1821,18 @@ func (stubGroupRepo) DeleteCascade(ctx context.Context, id int64) ([]int64, erro
 	return nil, errors.New("not implemented")
 }
 
+func (stubGroupRepo) GroupDeleteImpact(ctx context.Context, id int64) (*service.GroupDeleteImpact, error) {
+	return &service.GroupDeleteImpact{GroupID: id, ImpactToken: "empty"}, nil
+}
+
+func (s stubGroupRepo) DeleteCascadeReviewed(ctx context.Context, id int64, requireEmpty bool, confirmation *service.GroupDeleteConfirmation) (*service.GroupDeletion, error) {
+	impact, err := s.GroupDeleteImpact(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return &service.GroupDeletion{Impact: *impact}, impact.Validate(confirmation)
+}
+
 func (stubGroupRepo) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([]int64, error) {
 	return nil, errors.New("not implemented")
 }

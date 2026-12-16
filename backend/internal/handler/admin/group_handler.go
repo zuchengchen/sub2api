@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -896,6 +898,47 @@ func (h *GroupHandler) Update(c *gin.Context) {
 	response.Success(c, dto.GroupFromServiceAdmin(group))
 }
 
+// GetDeleteImpact returns counts and a review token, never the individual members.
+func (h *GroupHandler) GetDeleteImpact(c *gin.Context) {
+	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || groupID <= 0 {
+		response.BadRequest(c, "Invalid group ID")
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	impact, err := h.adminService.GetGroupDeleteImpact(c.Request.Context(), groupID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, impact)
+}
+
+// Decode the exact confirmation fields once each. This avoids duplicate or
+// case-folded names changing the meaning of an administrator's confirmation.
+func decodeGroupDeleteConfirmation(body io.Reader) (*service.GroupDeleteConfirmation, bool) {
+	d := json.NewDecoder(body)
+	tok, err := d.Token()
+	if err == io.EOF && d.InputOffset() == 0 {
+		return nil, true
+	}
+	if err != nil || tok != json.Delim('{') {
+		return nil, false
+	}
+	var confirmation service.GroupDeleteConfirmation
+	fields := map[string]any{"confirm": &confirmation.Confirm, "group_id": &confirmation.GroupID, "impact_token": &confirmation.ImpactToken}
+	for d.More() {
+		tok, err = d.Token()
+		name, ok := tok.(string)
+		if err != nil || !ok || fields[name] == nil || d.Decode(fields[name]) != nil {
+			return nil, false
+		}
+		delete(fields, name)
+	}
+	tok, err = d.Token()
+	return &confirmation, err == nil && tok == json.Delim('}') && d.Decode(new(any)) == io.EOF
+}
+
 // Delete handles deleting a group
 // DELETE /api/v1/admin/groups/:id
 func (h *GroupHandler) Delete(c *gin.Context) {
@@ -903,22 +946,31 @@ func (h *GroupHandler) Delete(c *gin.Context) {
 		return
 	}
 	groupID, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil {
+	if err != nil || groupID <= 0 {
 		response.BadRequest(c, "Invalid group ID")
 		return
 	}
-
-	if h.isSimpleMode() {
-		err = h.adminService.DeleteGroupIfEmpty(c.Request.Context(), groupID)
-	} else {
-		err = h.adminService.DeleteGroup(c.Request.Context(), groupID)
+	var confirmation *service.GroupDeleteConfirmation
+	// An empty legacy request is accepted only if the locked membership is empty.
+	if c.Request.Body != nil && c.Request.Body != http.NoBody {
+		var valid bool
+		confirmation, valid = decodeGroupDeleteConfirmation(http.MaxBytesReader(c.Writer, c.Request.Body, 2048))
+		if !valid {
+			response.BadRequest(c, "Invalid group deletion confirmation")
+			return
+		}
 	}
+	impact, err := h.adminService.DeleteGroupReviewed(c.Request.Context(), groupID, h.isSimpleMode(), confirmation)
 	if err != nil {
-		response.ErrorFrom(c, err)
+		if impact != nil {
+			statusCode, status := infraerrors.ToHTTP(err)
+			c.JSON(statusCode, response.Response{Code: statusCode, Reason: status.Reason, Message: status.Message, Data: impact})
+		} else {
+			response.ErrorFrom(c, err)
+		}
 		return
 	}
-
-	response.Success(c, gin.H{"message": "Group deleted successfully"})
+	response.Success(c, gin.H{"message": "Group deleted successfully", "impact": impact})
 }
 
 // GetStats handles getting group statistics

@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -156,5 +159,28 @@ func TestDiagnosticCorrelationIDIsBounded(t *testing.T) {
 	}
 	if !validCorrelationID("request-1.client_2:3") {
 		t.Fatal("rejected bounded correlation ID")
+	}
+}
+
+func TestRequestBodyUploadFailurePhase(t *testing.T) {
+	for _, tc := range []struct {
+		prefix      string
+		err         error
+		kind, phase string
+	}{
+		{"", os.ErrDeadlineExceeded, "read_timeout", "no_bytes"},
+		{"abc", os.ErrDeadlineExceeded, "read_timeout", "partial"},
+		{"abc", syscall.ECONNRESET, "peer_reset", "partial"},
+		{"abc", context.Canceled, "client_cancel", "partial"},
+	} {
+		sink := installTestLogger(t, "error")
+		req := httptest.NewRequest(http.MethodPost, "/", io.MultiReader(strings.NewReader(tc.prefix), iotest.ErrReader(tc.err)))
+		req.ContentLength = 100
+		_, err := httputil.ReadRequestBodyWithPrealloc(req)
+		LogFailure(nil, req, err)
+		events := sink.snapshot()
+		if len(events) != 1 || events[0].Fields["error_kind"] != tc.kind || events[0].Fields["upload_phase"] != tc.phase {
+			t.Fatalf("wrong upload diagnostic for %s/%s: %v", tc.kind, tc.phase, events)
+		}
 	}
 }

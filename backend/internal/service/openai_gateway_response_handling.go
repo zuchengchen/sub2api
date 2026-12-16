@@ -422,7 +422,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	resultWithUsage := func() *openaiStreamingResult {
 		// Keep upstream metering immutable; failure settlement must not reuse
 		// local estimates that are retained for the existing success path.
-		if billing.overloaded {
+		if billing.overloaded || billing.confirmedInterruption() {
 			*usage = billing.metered
 		}
 		resultUsage := *usage
@@ -508,6 +508,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if sawTerminalEvent && !sawFailedEvent {
 			s.clearOpenAIProxyStreamDisconnect(account)
 		}
+		if !sawTerminalEvent {
+			defer billing.beginReadFailure(c, account, upstreamRequestID, ErrOpenAIUpstreamStreamTruncated, clientDisconnected, nil)()
+		}
 		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && replayGuard.CanReplay(c) {
 			return resultWithUsage(), s.newOpenAIStreamFailoverError(
 				c,
@@ -578,6 +581,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
+		defer billing.beginReadFailure(c, account, upstreamRequestID, scanErr, clientDisconnected, nil)()
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
 			if eventShouldFlush {
 				flushPending("Client disconnected during canceled stream flush, returning collected usage")
@@ -663,6 +667,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			}
 			replayGuard.Observe(dataBytes, eventType)
 			billing.observe(dataBytes, eventType)
+			if billing.effectiveOutput {
+				replayGuard.progressed = true
+			}
 			if billing.overloaded && eventType == "error" {
 				codexFailureTerminal = true
 			}
@@ -1249,6 +1256,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				_ = resp.Body.Close()
 				return finalizeStream()
 			}
+			defer billing.beginReadFailure(c, account, upstreamRequestID, context.DeadlineExceeded, clientDisconnected, nil)()
 			if clientDisconnected {
 				if grokProgress != nil {
 					_ = resp.Body.Close()

@@ -259,43 +259,118 @@ func TestOAuthReliabilityModelUnavailableTerminalNativeWSMetered(t *testing.T) {
 	}
 }
 
-func TestOpenAIModelUnavailablePooledWebSocketPreservesReplacementAccount(t *testing.T) {
-	cfg := newOpenAIWSExecutionScopeTestConfig()
-	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
-	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
-	cfg.Gateway.OpenAIWS.StoreDisabledConnMode = openAIWSStoreDisabledConnModeOff
-	completed := []byte(`{"type":"response.completed","response":{"id":"resp_model_anchor","status":"completed","model":"gpt-5.6-sol","output":[],"usage":{"input_tokens":1,"output_tokens":0}}}`)
-	failed := []byte(`{"type":"response.failed","response":{"status":"failed","output":[],"error":` + oauthReliabilityModelError + `,"usage":` + oauthReliabilityModelUsage + `}}`)
-	dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{&openAIWSCaptureConn{events: [][]byte{completed, failed}}}}
-	pool := newOpenAIWSConnPool(cfg)
-	pool.setClientDialerForTest(dialer)
-	t.Cleanup(pool.Close)
-	account := newOpenAIOAuthNamespaceTestAccount()
-	account.Credentials["chatgpt_user_id"] = "synthetic-model-user"
-	account.Extra["responses_websockets_v2_enabled"] = true
-	account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
-	repo := newOpenAIModelUnavailableAccountRepo(account)
-	svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openaiWSPool: pool, httpUpstream: &httpUpstreamRecorder{}, toolCorrector: NewCodexToolCorrector(), tiboRouteDisabled: true}
-	request := []byte(`{"model":"gpt-5.6-sol","stream":false,"input":"hi","prompt_cache_key":"model-credential-test"}`)
-	headers := map[string]string{"session-id": "model-credential-session"}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	result, err := svc.Forward(ctx, newOpenAIWSExecutionScopeTestContext(headers), account, request)
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.True(t, repo.accounts[0].IsSchedulable())
+type openAIModelRotationConn struct {
+	*openAIWSCaptureConn
+	beforeFailure func()
+}
 
-	current := snapshotOAuthRefreshAccount(account)
-	current.Credentials["refresh_token"] = "replacement-refresh-token"
-	repo.accounts[0] = *current
-	result, err = svc.Forward(ctx, newOpenAIWSExecutionScopeTestContext(headers), current, request)
-	require.Error(t, err)
-	require.Equal(t, 1, dialer.DialCount(), "the second turn used the first turn's connection: %v", err)
-	require.NotNil(t, result, "the second turn must reach its upstream model rejection: %v", err)
-	require.Equal(t, 11, result.Usage.InputTokens)
-	require.Empty(t, repo.attempts)
-	require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot cool down the replacement credential")
-	require.Equal(t, current.Credentials, repo.accounts[0].Credentials)
+func (c *openAIModelRotationConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	message, err := c.openAIWSCaptureConn.ReadMessage(ctx)
+	if err == nil && gjson.GetBytes(message, "type").String() == "response.failed" && c.beforeFailure != nil {
+		c.beforeFailure()
+	}
+	return message, err
+}
+
+func TestOpenAIModelUnavailablePooledWebSocketPreservesReplacementAccount(t *testing.T) {
+	for _, scenario := range []string{"refresh_token", "token_version", "in_flight_rejection"} {
+		t.Run(scenario, func(t *testing.T) {
+			cfg := newOpenAIWSExecutionScopeTestConfig()
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.StoreDisabledConnMode = openAIWSStoreDisabledConnModeOff
+			completed := []byte(`{"type":"response.completed","response":{"id":"resp_model_anchor","status":"completed","model":"gpt-5.6-sol","output":[],"usage":{"input_tokens":1,"output_tokens":0}}}`)
+			failed := []byte(`{"type":"response.failed","response":{"status":"failed","output":[],"error":` + oauthReliabilityModelError + `,"usage":` + oauthReliabilityModelUsage + `}}`)
+			old := &openAIModelRotationConn{openAIWSCaptureConn: &openAIWSCaptureConn{events: [][]byte{completed, failed}}}
+			newConn := &openAIWSCaptureConn{events: [][]byte{bytes.ReplaceAll(completed, []byte("resp_model_anchor"), []byte("resp_model_replacement"))}}
+			dialer := &openAIWSQueueDialer{conns: []openAIWSClientConn{old, newConn}}
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(dialer)
+			t.Cleanup(pool.Close)
+			account := newOpenAIOAuthNamespaceTestAccount()
+			account.Credentials["chatgpt_user_id"] = "synthetic-model-user"
+			account.Extra["responses_websockets_v2_enabled"] = true
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
+			repo := newOpenAIModelUnavailableAccountRepo(account)
+			upstream := &httpUpstreamRecorder{}
+			svc := &OpenAIGatewayService{cfg: cfg, accountRepo: repo, openaiWSPool: pool, httpUpstream: upstream, toolCorrector: NewCodexToolCorrector(), tiboRouteDisabled: true}
+			request := []byte(`{"model":"gpt-5.6-sol","stream":false,"input":"hi","prompt_cache_key":"model-credential-test"}`)
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			forward := func(selected *Account) (*OpenAIForwardResult, error) {
+				c := newOpenAIWSExecutionScopeTestContext(map[string]string{"session-id": "model-credential-session"})
+				c.Set("api_key", &APIKey{ID: 61, UserID: 62})
+				return svc.Forward(ctx, c, selected, request)
+			}
+			result, err := forward(account)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, "resp_model_anchor", result.RequestID)
+			require.True(t, repo.accounts[0].IsSchedulable())
+			require.Equal(t, 1, dialer.DialCount())
+
+			current := snapshotOAuthRefreshAccount(account)
+			if scenario == "token_version" {
+				current.Credentials["_token_version"] = int64(2)
+			} else {
+				current.Credentials["refresh_token"] = "replacement-refresh-token"
+			}
+			swap := func() { repo.accounts[0] = *snapshotOpenAIInferenceAttemptAccount(current) }
+			wantOldWrites := 1
+			if scenario == "in_flight_rejection" {
+				wantOldWrites = 2
+				// Reuse while authorized. Replace the repository record only
+				// after turn two was written and before its metered rejection.
+				old.beforeFailure = swap
+				result, err = forward(account)
+				require.Error(t, err)
+				var retry *UpstreamFailoverError
+				require.False(t, errors.As(err, &retry))
+				require.Equal(t, 1, dialer.DialCount(), "the second turn must reuse the still-current socket")
+				require.NotNil(t, result, "the old request must reach its upstream model rejection: %v", err)
+				require.Equal(t, 11, result.Usage.InputTokens)
+				require.Equal(t, 4, result.Usage.CacheReadInputTokens)
+				require.Equal(t, 3, result.Usage.OutputTokens)
+				// The unchanged-attempt CAS only sees the old credential. Its
+				// guard must reject the write against the new repository row.
+				require.Len(t, repo.attempts, 1)
+				require.Equal(t, account.Credentials, repo.attempts[0].Credentials)
+				require.NotEqual(t, current.Credentials, repo.attempts[0].Credentials)
+			} else {
+				// A delayed rejection paired with a new selection must not
+				// even attempt a write against the replacement account.
+				swap()
+				ap := pool.getOrCreateAccountPool(account.ID)
+				ap.mu.Lock()
+				var oldAttempt openAIWSModelAttempt
+				for _, conn := range ap.conns {
+					oldAttempt = conn.modelAttempt
+				}
+				ap.mu.Unlock()
+				require.Equal(t, openAIWSModelAttemptDigest(account), oldAttempt)
+				svc.cooldownOpenAIWSModelUnavailable(ctx, current, oldAttempt, "gpt-5.6-sol")
+				require.Empty(t, repo.attempts)
+			}
+			require.Equal(t, current.Credentials, repo.accounts[0].Credentials)
+			require.True(t, repo.accounts[0].IsSchedulable(), "an old connection cannot cool down the replacement credential")
+			require.True(t, repo.accounts[0].IsSchedulableForModel("gpt-5.6-sol"))
+			result, err = forward(current)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, "resp_model_replacement", result.RequestID)
+			require.Equal(t, 2, dialer.DialCount(), "new credentials require a new handshake, even with the same bearer")
+			countWrites := func(c *openAIWSCaptureConn) int {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				return len(c.writes)
+			}
+			require.Equal(t, wantOldWrites, countWrites(old.openAIWSCaptureConn))
+			require.Equal(t, 1, countWrites(newConn))
+			require.Empty(t, upstream.bodies)
+			require.True(t, repo.accounts[0].IsSchedulableForModel("gpt-5.6-sol"))
+			require.Equal(t, current.Credentials, repo.accounts[0].Credentials)
+		})
+	}
 }
 
 func TestOAuthReliabilityModelUnavailableTerminalOutboundMetadata(t *testing.T) {

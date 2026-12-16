@@ -917,11 +917,13 @@ retryHTTPBridge:
 		// replay. Only actual usage creates a billable partial result.
 		if billing := openAIHTTPOverloadBilling(account, respBody); completeBody && billing != nil {
 			var partial *OpenAIForwardResult
+			var usageID string
 			if billing.source == "upstream" {
 				partial = openAIMeteredErrorPartialResult(c, resp, respBody, originalModel, &billing.metered)
 				stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, originalModel, actualModel, true, turnStart)
 				partial.OpenAIWSMode = true
 				partial.ProviderOverloaded = true
+				usageID = partial.RequestID
 			}
 			_ = s.handleOpenAIInferenceHTTPError(ctx, account, resp, respBody, actualModel)
 			const msg = "Upstream is overloaded"
@@ -930,7 +932,7 @@ retryHTTPBridge:
 				ProxyID: opsUpstreamProxyID(account), ProxyName: opsUpstreamProxyName(account),
 				Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
 				UpstreamStatusCode: resp.StatusCode, UpstreamRequestID: resp.Header.Get("x-request-id"),
-				Kind: "http_error", Message: msg, Billing: billing.diagnostic(false), Passthrough: true,
+				Kind: "http_error", Message: msg, Billing: billing.wsDiagnostic(usageID, &billing.metered), Passthrough: true,
 			})
 			if canceled := openAINativeWSCanceled(ctx); canceled != nil {
 				return partial, canceled
@@ -1015,6 +1017,11 @@ retryHTTPBridge:
 		if completeBody && upstreamMsg == OpenAIModelUnavailableClientMessage {
 			s.cooldownOpenAIHTTPModelUnavailable(resp)
 		}
+		if completeBody {
+			if evidence := openAIHTTPOverloadEvidence(account, respBody); evidence != nil {
+				s.recordOpenAIStreamBillingError(c, account, true, resp.Header.Get("x-request-id"), "http_error", respBody, upstreamMsg, evidence.wsDiagnostic("", nil))
+			}
+		}
 		clientError := buildOpenAIWSHTTPBridgeErrorEvent(resp.StatusCode, upstreamMsg)
 		if writeErr := writeClientMessage(clientError); writeErr == nil {
 			markOpenAIWSClientVisibleFailure(c, "error", clientError)
@@ -1068,10 +1075,19 @@ retryHTTPBridge:
 		}
 	}
 
+	// This is an independent HTTP request per turn. Its request ID is a
+	// valid fallback when a metered failure lacks a response ID. Never use a
+	// shared WS handshake ID to identify a charge.
+	settlementID := func() string {
+		if billing.overloaded || billing.terminal != "" {
+			return firstNonEmpty(responseID, resp.Header.Get("x-request-id"))
+		}
+		return responseID
+	}
 	resultWithUsage := func() *OpenAIForwardResult {
 		imageCount := imageCounter.Count()
 		result := &OpenAIForwardResult{
-			RequestID:                     responseID,
+			RequestID:                     settlementID(),
 			Usage:                         usage,
 			Model:                         originalModel,
 			UpstreamModel:                 mappedModel,
@@ -1084,6 +1100,7 @@ retryHTTPBridge:
 			OpenAIWSMode:                  true,
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			ProviderOverloaded:            billing.overloaded,
+			SkipFailureBilling:            billing.skipEstimate() && !openAIUsageHasTokens(&usage) && imageCount == 0,
 			ResponseHeaders:               cloneHeader(resp.Header),
 			Duration:                      time.Since(turnStart),
 			FirstTokenMs:                  firstTokenMs,
@@ -1170,7 +1187,7 @@ retryHTTPBridge:
 		if len(bareErrorPayload) != 0 && !isOpenAIUpstreamCapacityShedEvent(payload) {
 			payload = bareErrorPayload
 		}
-		s.recordOpenAIStreamBillingError(c, account, true, resp.Header.Get("x-request-id"), "stream_failed", payload, extractOpenAISSEErrorMessage(payload), billing.diagnostic(false))
+		s.recordOpenAIStreamBillingError(c, account, true, resp.Header.Get("x-request-id"), "stream_failed", payload, extractOpenAISSEErrorMessage(payload), billing.wsDiagnostic(settlementID(), &usage))
 	}
 	finalizeBareError := func() error {
 		if !bareErrorPending {
@@ -1266,7 +1283,7 @@ retryHTTPBridge:
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 			}
 		} else if !billing.effectiveOutput {
-			billing.effectiveOutput = openAIStreamEffectiveOutput(upstreamMessage, eventType)
+			billing.observeOutput(upstreamMessage, eventType)
 		}
 		if officialOpenAIResponses && missingContext.observe(eventType, upstreamMessage) {
 			imageCounter.AddSSEData(upstreamMessage)
@@ -1545,6 +1562,15 @@ retryHTTPBridge:
 		}
 		return resultWithUsage(), errors.New(bareErrorMessage)
 	}
+	cause := scanner.Err()
+	if cause == nil {
+		cause = ErrOpenAIUpstreamStreamTruncated
+	}
+	billing.classifyReadFailure(c, cause, clientDisconnected || ctx.Err() != nil)
+	start := OpenAIAttemptEvents(c)
+	defer func() {
+		auditOpenAIReadFailure(c, account, start, resp.Header.Get("x-request-id"), billing.wsDiagnostic(settlementID(), &usage))
+	}()
 	if err := scanner.Err(); err != nil {
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
 		if turn == 1 && canReplayTurn() {

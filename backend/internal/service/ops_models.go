@@ -81,6 +81,7 @@ type OpsErrorLog struct {
 }
 
 type OpsErrorLogDetail struct {
+	BillingChecks []OpsBillingCheck `json:"billing_checks,omitempty"`
 	OpsErrorLog
 
 	ErrorBody string `json:"error_body"`

@@ -1136,12 +1136,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 
 		status := c.Writer.Status()
 		body := w.capturedBytes()
-		parsed := parseOpsErrorResponse(body)
-		if !parsed.StreamFailure {
-			if terminal, ok := w.capturedTerminalError(); ok {
-				parsed = terminal
-			}
-		}
+		parsed := resolveOpsCapturedError(c, w, body)
 		localAdmission := isOpsLocalAdmissionError(c, parsed.Code)
 		if localAdmission {
 			// Responses omits error.type on the wire. Recover the logical 429
@@ -1845,6 +1840,39 @@ type parsedOpsError struct {
 	Code          string
 	StatusCode    int
 	StreamFailure bool
+}
+
+func unresolvedOpsTerminal(p parsedOpsError) bool {
+	return p.StreamFailure && p.StatusCode == 0 && p.Code == "" && (p.ErrorType == "" || p.ErrorType == "api_error" || p.ErrorType == "upstream_error") && (p.Message == "" || p.Message == "upstream stream failed")
+}
+
+// A terminal event line alone is enough to fail closed. The larger, bounded
+// same-frame probe may still contain a complete cause. Never search earlier
+// attempts or reuse arbitrary upstream text when both buffers were truncated.
+func resolveOpsCapturedError(c *gin.Context, w *opsCaptureWriter, body []byte) parsedOpsError {
+	p := parseOpsErrorResponse(body)
+	if !p.StreamFailure || unresolvedOpsTerminal(p) {
+		if terminal, ok := w.capturedTerminalError(); ok && (!p.StreamFailure || !unresolvedOpsTerminal(terminal)) {
+			p = terminal
+		}
+	}
+	if !unresolvedOpsTerminal(p) || len(body) < opsCaptureWriterLimit {
+		return p
+	}
+	mark, ok := service.GetOpsStreamError(c)
+	if !ok || mark.Turn != 0 || mark.NonStream || mark.RequestScoped || !mark.CountTowardsSLA || mark.IntendedStatus != http.StatusServiceUnavailable ||
+		len(mark.UpstreamErrors) == 0 || service.GetOpenAIClientTransport(c) == service.OpenAIClientTransportWS {
+		return p
+	}
+	last := mark.UpstreamErrors[len(mark.UpstreamErrors)-1]
+	if last == nil || last.UpstreamStatusCode != http.StatusServiceUnavailable || last.Billing == nil || last.Billing.Terminal != "overload" ||
+		mark.AccountID != last.AccountID || mark.AccountID <= 0 || (mark.UpstreamStatus != 0 && mark.UpstreamStatus != http.StatusServiceUnavailable) {
+		return p
+	}
+	if service.OpenAIAttemptEvents(c) != len(mark.UpstreamErrors) || !service.OpenAIAttemptOverloaded(c, len(mark.UpstreamErrors)-1, mark.AccountID) {
+		return p
+	}
+	return parsedOpsError{ErrorType: "service_unavailable_error", Code: "server_is_overloaded", Message: "Upstream is overloaded", StatusCode: http.StatusServiceUnavailable, StreamFailure: true}
 }
 
 func parseOpsErrorResponse(body []byte) parsedOpsError {

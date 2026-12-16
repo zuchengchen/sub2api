@@ -433,6 +433,17 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		return &UpstreamFailoverError{StatusCode: statusCode, ResponseBody: responseBody, ResponseHeaders: responseHeaders,
 			Reason: OpenAIQuotaExhaustedReason, Scope: GatewayFailureScopeAccount, QuotaAccountID: account.ID, QuotaResetAt: until}
 	}
+	if statusCode == http.StatusTooManyRequests && account != nil && account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey {
+		if e, ok := openAIExplicitQuotaRejection(responseBody); ok {
+			// An explicit credential quota with a known reset is account-local.
+			// Never retry it on this key. Existing history guards still decide
+			// whether a different credential can service the turn.
+			if until, known := openAIQuotaDeadline(e, classificationHeaders, time.Now()); known {
+				return &UpstreamFailoverError{StatusCode: statusCode, ResponseBody: responseBody, ResponseHeaders: responseHeaders,
+					Reason: OpenAIQuotaExhaustedReason, Scope: GatewayFailureScopeAccount, QuotaAccountID: account.ID, QuotaResetAt: until}
+			}
+		}
+	}
 	oauth429Retry := s.shouldRetryOpenAIOAuth429OnSameAccountWithResponse(account, statusCode, shouldDisable, classificationHeaders, responseBody)
 	if oauth429Retry && isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) {
 		if upstreamRetryAfter, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody); ok && !openAICapacityShedAllowsSameAccountRetry(upstreamRetryAfter) {
@@ -449,6 +460,11 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 	if shouldDisable && account != nil && account.Platform == PlatformOpenAI && failoverErr.RequestScopedTransient {
 		// A configured model cooldown takes precedence over capacity-shed replay.
 		failoverErr.RetryableOnSameAccount = false
+	}
+	if statusCode == http.StatusTooManyRequests && account != nil && account.Platform == PlatformOpenAI {
+		if hint, ok := parseUpstreamRetryAfterDelay(responseHeaders, responseBody); ok {
+			failoverErr.UpstreamRetryAfter = hint
+		}
 	}
 	if oauth429Retry {
 		failoverErr.SameAccountRetryDeadline = s.openAIOAuth429RetryDeadline(account)
@@ -736,6 +752,9 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
+	if f := s.accountModelRejection(c, account, resp, body); f != nil {
+		return nil, f
+	}
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp)
 	if inference401 && !policyChecked {
@@ -1047,6 +1066,9 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
+	if f := s.accountModelRejection(c, account, resp, body); f != nil {
+		return nil, f
+	}
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
 
 	// cyber_policy：兼容路径（Chat Completions / Anthropic）以各自格式回写错误，

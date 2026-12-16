@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -77,6 +78,7 @@ func TestOpenAIOverloadBillingLedger(t *testing.T) {
 				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, f.server.URL+"/v1/chat/completions", bytes.NewBufferString(body))
 				require.NoError(t, err)
 				req.Header = codexIntegrationHeaders(key.Key)
+				dropped := handler.OpsErrorLogDroppedTotal()
 				resp, err := f.server.Client().Do(req)
 				require.NoError(t, err)
 				payload, err := io.ReadAll(resp.Body)
@@ -111,6 +113,8 @@ func TestOpenAIOverloadBillingLedger(t *testing.T) {
 					paid = 1
 				}
 				f.checkOverloadLedger(t, paid, subscription)
+				ingressID := resp.Header.Get("X-Client-Request-ID")
+				f.checkBillingRecoveryAudit(t, ingressID, "client:"+ingressID, tc.source, tc.decision, dropped, len(attempts))
 				t.Logf("source=%s decision=%s attempts=%d charge_rows=%d", tc.source, tc.decision, len(attempts), paid)
 			}
 			// Restart the same production worker with fresh repositories. Race

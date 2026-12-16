@@ -72,7 +72,7 @@ func TestWSHTTPBridgeBillingWriteTimeout(t *testing.T) {
 			require.Equal(t, tc.overload, result.ProviderOverloaded)
 			if tc.overload {
 				require.Len(t, events, 1)
-				require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered"}, events[0].Billing)
+				require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered", Outcome: "partial", UsageRequestIDSHA256: BillingRequestIDSHA256(result.RequestID), Turn: 1, Attempt: 1}, events[0].Billing)
 			}
 		})
 	}
@@ -142,7 +142,7 @@ func TestWSHTTPBridgeBillingOverloadAudit(t *testing.T) {
 			require.Equal(t, tc.terminal == "response.failed", result.ProviderOverloaded)
 			if result.ProviderOverloaded {
 				require.Len(t, events, 1)
-				require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered"}, events[0].Billing)
+				require.Equal(t, &OpsOverloadBilling{Terminal: "overload", UsageSource: "upstream", Decision: "metered", Outcome: "partial", UsageRequestIDSHA256: BillingRequestIDSHA256(result.RequestID), Turn: 1, Attempt: 1}, events[0].Billing)
 			} else {
 				require.Empty(t, events)
 			}

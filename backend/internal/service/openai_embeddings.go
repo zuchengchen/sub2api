@@ -18,6 +18,13 @@ import (
 	"go.uber.org/zap"
 )
 
+// ResolveOpenAIEmbeddingsModels keeps overload admission and the wire model
+// in sync. Embeddings applies account mappings even on passthrough accounts.
+func ResolveOpenAIEmbeddingsModels(account *Account, requestedModel, defaultMappedModel string) (billingModel, upstreamModel string) {
+	billingModel = resolveOpenAIForwardModel(account, strings.TrimSpace(requestedModel), defaultMappedModel)
+	return billingModel, normalizeOpenAIModelForUpstream(account, billingModel)
+}
+
 func (s *OpenAIGatewayService) ForwardEmbeddings(
 	ctx context.Context,
 	c *gin.Context,
@@ -33,8 +40,7 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 		return nil, fmt.Errorf("missing model in request")
 	}
 
-	billingModel := resolveOpenAIForwardModel(account, originalModel, defaultMappedModel)
-	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	billingModel, upstreamModel := ResolveOpenAIEmbeddingsModels(account, originalModel, defaultMappedModel)
 	SetOpsUpstreamModel(c, upstreamModel)
 	upstreamBody := body
 	if upstreamModel != originalModel {
@@ -98,6 +104,10 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 	}
 	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account, upstreamModel)
 	if err != nil {
+		var blocked *UpstreamFailoverError
+		if errors.As(err, &blocked) && blocked.RecoveryDenied {
+			return nil, blocked
+		}
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -131,6 +141,19 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 				}
 				upstreamDetail = truncateString(string(respBody), maxBytes)
 			}
+			shouldDisable := s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, upstreamModel)
+			var failure *UpstreamFailoverError
+			var billing *OpsOverloadBilling
+			if account.Platform == PlatformOpenAI && (resp.StatusCode == http.StatusTooManyRequests || isOpenAIRequestScopedCapacityShed(upstreamMsg, respBody)) {
+				failure, billing = s.newOpenAIToolFailoverError(account, resp, respBody, upstreamMsg, shouldDisable, openAIToolEmbedding)
+			} else {
+				poolRetry := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
+				if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
+					failure = newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, poolRetry)
+				} else {
+					failure = &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: poolRetry}
+				}
+			}
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
@@ -142,16 +165,9 @@ func (s *OpenAIGatewayService) ForwardEmbeddings(
 				Kind:               "failover",
 				Message:            upstreamMsg,
 				Detail:             upstreamDetail,
+				Billing:            billing,
 			})
-			shouldDisable := s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, respBody, upstreamModel)
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.IsOpenAIOAuth() && resp.StatusCode == http.StatusTooManyRequests {
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
-			}
-			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, retryableOnSameAccount)
-			}
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+			return nil, failure
 		}
 		if openAIErrorHasFixedModelMessage(resp.StatusCode, respBody) {
 			s.cooldownOpenAIHTTPModelUnavailable(resp)

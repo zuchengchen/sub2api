@@ -321,6 +321,13 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		}, state)
 	}
 	if scan.Err != nil {
+		defer scan.Billing.beginReadFailure(c, account, requestID, scan.Err, clientDisconnected, nil)()
+		if scan.Billing.skipEstimate() {
+			return nil, fmt.Errorf("stream usage incomplete: %w", scan.Err)
+		}
+		if scan.Billing.confirmedInterruption() {
+			scan.Usage = scan.Billing.metered
+		}
 		return &OpenAIForwardResult{
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,

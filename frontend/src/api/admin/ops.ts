@@ -946,6 +946,14 @@ export interface OpsErrorLog {
 }
 
 export interface OpsErrorDetail extends OpsErrorLog {
+  billing_checks?: Array<{
+    event: number
+    state: 'matched' | 'no_record' | 'review' | 'conflict' | 'pending' | 'unavailable'
+    usage_rows: number
+    dedup_rows: number
+    recorded_cost?: string
+    outbox?: string
+  }>
   error_body: string
 
   // Upstream context (optional; enriched by gateway services)

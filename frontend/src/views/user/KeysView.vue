@@ -152,6 +152,15 @@
                 :title="t('keys.ipRestrictionEnabled')"
               />
             </div>
+            <button
+              v-if="bindingIssue(row)"
+              type="button"
+              class="mt-1 block text-left text-xs font-medium text-amber-700 underline dark:text-amber-300"
+              data-test="recover-key"
+              @click="recoveringKey = row"
+            >
+              {{ bindingIssue(row) }} · {{ t('keys.recovery.open') }}
+            </button>
           </template>
 
           <template #cell-group="{ row }">
@@ -175,7 +184,7 @@
                   :peak-rate-multiplier="row.group.peak_rate_multiplier"
                 />
                 <span v-else class="text-sm text-gray-400 dark:text-dark-500">{{
-                  t('keys.noGroup')
+                  row.group_id ? t('keys.recovery.deleted') : t('keys.noGroup')
                 }}</span>
                 <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('keys.selectGroup') }}</span>
                 <svg
@@ -545,7 +554,10 @@
           </p>
         </fieldset>
 
-        <div>
+        <p v-if="editingInvalidBinding" class="text-sm text-amber-700 dark:text-amber-300">
+          {{ t('keys.recovery.separate') }}
+        </p>
+        <div v-else>
           <label class="input-label" for="key-form-group">{{ t('keys.groupLabel') }}</label>
           <Select
             :key="showEditModal ? 'edit' : createProvider"
@@ -1049,8 +1061,20 @@
       </template>
     </BaseDialog>
 
+    <KeyGroupRecoveryDialog
+      v-if="recoveringKey && recoveringKey.group_id"
+      :key="recoveringKey.id"
+      :key-id="recoveringKey.id"
+      :key-name="recoveringKey.name"
+      :from-group-id="recoveringKey.group_id"
+      :reason="bindingIssue(recoveringKey)"
+      @close="recoveringKey = null"
+      @updated="onKeyRecovered"
+    />
+
     <BulkEditKeysModal
       :show="showBulkEditModal"
+      :requires-recovery="selectedApiKeys.some((key) => bindingIssue(key))"
       :selected-keys="selectedApiKeys"
       :groups="groups"
       @close="showBulkEditModal = false"
@@ -1214,6 +1238,7 @@ import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { resolveApiEndpointFromSettings } from '@/utils/apiEndpoint'
 
 const { t } = useI18n()
+import KeyGroupRecoveryDialog from '@/components/keys/KeyGroupRecoveryDialog.vue'
 import { keysAPI, authAPI, usageAPI, userGroupsAPI } from '@/api'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
@@ -1383,6 +1408,31 @@ const handleBulkUpdated = (succeededIds: number[]) => {
 }
 
 const groups = ref<Group[]>([])
+const groupsLoaded = ref(false)
+const recoveringKey = ref<ApiKey | null>(null)
+
+function bindingIssue(key: ApiKey) {
+  if (!key.group_id) return ''
+  if (!key.group) return t('keys.recovery.deleted')
+  if (key.group.status === 'inactive') return t('keys.recovery.disabled')
+  if (groupsLoaded.value && !groups.value.some((group) => group.id === key.group_id)) {
+    return t(key.group.subscription_type === 'subscription' ? 'keys.recovery.subscription' : 'keys.recovery.permission')
+  }
+  return ''
+}
+
+const editingInvalidBinding = computed(() =>
+  showEditModal.value && selectedKey.value && !!bindingIssue(selectedKey.value)
+)
+
+function onKeyRecovered() {
+  recoveringKey.value = null
+  appStore.showSuccess(t('keys.groupChangedSuccess'))
+  void loadGroups()
+  void loadUserGroupRates()
+  void loadApiKeys()
+}
+
 const loading = ref(false)
 const submitting = ref(false)
 const now = ref(new Date())
@@ -1676,8 +1726,10 @@ const loadUsageStats = async (keyIds: number[], signal: AbortSignal) => {
 const loadGroups = async () => {
   try {
     groups.value = await userGroupsAPI.getAvailable()
-  } catch (error) {
-    console.error('Failed to load groups:', error)
+    groupsLoaded.value = true
+  } catch {
+    groupsLoaded.value = false
+    appStore.showError(t('keys.recovery.unavailable'))
   }
 }
 
@@ -1769,6 +1821,11 @@ const toggleKeyStatus = async (key: ApiKey) => {
 }
 
 const openGroupSelector = (key: ApiKey) => {
+  if (bindingIssue(key)) {
+    groupSelectorKeyId.value = null
+    recoveringKey.value = key
+    return
+  }
   if (groupSelectorKeyId.value === key.id) {
     groupSelectorKeyId.value = null
     dropdownPosition.value = null
@@ -1806,6 +1863,10 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   groupSelectorKeyId.value = null
   dropdownPosition.value = null
   if (key.group_id === newGroupId) return
+  if (bindingIssue(key)) {
+    recoveringKey.value = key
+    return
+  }
 
   try {
     await keysAPI.update(key.id, { group_id: newGroupId })
@@ -1892,7 +1953,7 @@ const handleSubmit = async () => {
     if (showEditModal.value && selectedKey.value) {
       const updates: UpdateApiKeyRequest = {
         name: formData.value.name,
-        group_id: formData.value.group_id,
+        ...(!editingInvalidBinding.value ? { group_id: formData.value.group_id } : {}),
         ip_whitelist: ipWhitelist,
         ip_blacklist: ipBlacklist,
         quota: quota,

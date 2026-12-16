@@ -171,9 +171,11 @@ func TestOAuthReliabilityChatReadFailureDoesNotReplayProgress(t *testing.T) {
 					require.Error(t, err)
 					var failover *UpstreamFailoverError
 					require.NotErrorAs(t, err, &failover)
-					require.NotNil(t, result)
 					require.NotContains(t, h.rec.Body.String(), "[DONE]", "an incomplete turn must not be published as completed")
-					if prior.name == "actual_usage" {
+					if prior.name != "actual_usage" {
+						require.Nil(t, result, "explicit zero counters must not result in an estimate")
+					} else {
+						require.NotNil(t, result)
 						require.Equal(t, 19, result.Usage.InputTokens)
 						require.Equal(t, 7, result.Usage.OutputTokens)
 						require.Equal(t, 4, result.Usage.CacheReadInputTokens)
@@ -325,7 +327,12 @@ func TestOAuthReliabilityChatRecoveryLeavesNonOAuthBehavior(t *testing.T) {
 			require.Error(t, err)
 			var failover *UpstreamFailoverError
 			require.NotErrorAs(t, err, &failover)
-			require.NotNil(t, result)
+			if account.Platform == PlatformOpenAI {
+				require.Nil(t, result, "an interrupted OpenAI turn without output or usage cannot trigger settlement")
+				require.Equal(t, "skip_estimate", oauthReplayOpsEvents(t, h.c)[0].Billing.Decision)
+			} else {
+				require.NotNil(t, result)
+			}
 		})
 	}
 }

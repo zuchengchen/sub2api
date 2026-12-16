@@ -1147,3 +1147,15 @@ func TestWSSameAccountRetryRetainsBoundedRequestScopedCapacityRetry(t *testing.T
 		require.True(t, wsSameAccountRetryAllowed(account, rateLimit, 0))
 	})
 }
+
+func TestOpenAIRecoverySameAccountRetryNeverShortensProviderHint(t *testing.T) {
+	for _, configured := range []time.Duration{0, time.Second} {
+		f := &service.UpstreamFailoverError{StatusCode: 429, RetryableOnSameAccount: true, SameAccountRetryDelay: configured, UpstreamRetryAfter: 30 * time.Second}
+		b := &openAIOverloadWaitBudget{}
+		require.Equal(t, 30*time.Second, sameAccountRetryDelayFor(f, 1))
+		require.False(t, b.reserve(t.Context(), f, 1))
+		f.UpstreamRetryAfter = 2 * time.Second
+		require.Equal(t, 2*time.Second, sameAccountRetryDelayFor(f, 1))
+		require.True(t, b.reserve(t.Context(), f, 1))
+	}
+}

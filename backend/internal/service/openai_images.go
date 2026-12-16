@@ -842,6 +842,22 @@ func (s *OpenAIGatewayService) ForwardImages(
 	}
 }
 
+// ResolveOpenAIImagesUpstreamModel mirrors both image forwarders. The
+// pressure lane uses the sent alias, never the routing or billing name.
+func ResolveOpenAIImagesUpstreamModel(account *Account, requestedModel, channelMappedModel string) string {
+	if account == nil {
+		return ""
+	}
+	model := strings.TrimSpace(channelMappedModel)
+	if model == "" {
+		model = strings.TrimSpace(requestedModel)
+	}
+	if model == "" && (account.Type == AccountTypeOAuth || account.Type == AccountTypeSetupToken) {
+		model = "gpt-image-2"
+	}
+	return resolveOpenAIImageModelAlias(account.GetMappedModel(model))
+}
+
 func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	ctx context.Context,
 	c *gin.Context,
@@ -858,7 +874,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	if err := validateCompatibleImagesModel(requestModel); err != nil {
 		return nil, err
 	}
-	upstreamModel := resolveOpenAIImageModelAlias(account.GetMappedModel(requestModel))
+	upstreamModel := ResolveOpenAIImagesUpstreamModel(account, parsed.Model, channelMappedModel)
 	if err := validateCompatibleImagesModel(upstreamModel); err != nil {
 		return nil, err
 	}
@@ -900,6 +916,10 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	resp, err := s.doOpenAIModelUpstream(upstreamReq, proxyURL, account, upstreamModel)
 	SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 	if err != nil {
+		var blocked *UpstreamFailoverError
+		if errors.As(err, &blocked) && blocked.RecoveryDenied {
+			return nil, blocked
+		}
 		safeErr := sanitizeUpstreamErrorMessage(err.Error())
 		setOpsUpstreamError(c, 0, safeErr, "")
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -939,6 +959,8 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			return nil, newOpenAIImagesInsufficientBalanceFailoverError(resp.StatusCode, resp.Header, respBody)
 		}
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
+			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
+			failure, billing := s.newOpenAIToolFailoverError(account, resp, respBody, upstreamMsg, shouldDisable, openAIToolImage)
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
 				ProxyName:          opsUpstreamProxyName(account),
@@ -950,16 +972,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 				UpstreamURL:        safeUpstreamURL(upstreamReq.URL.String()),
 				Kind:               "failover",
 				Message:            upstreamMsg,
+				Billing:            billing,
 			})
-			shouldDisable := s.handleFailoverSideEffects(upstreamCtx, resp, account, respBody, upstreamModel)
-			retryableOnSameAccount := !shouldDisable && account.IsPoolMode() && account.IsPoolModeRetryableStatus(resp.StatusCode)
-			if account.IsOpenAIOAuthLike() && resp.StatusCode == http.StatusTooManyRequests {
-				return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, respBody, upstreamMsg, shouldDisable, retryableOnSameAccount)
-			}
-			if isOpenAIHTTPUpstreamAccessStateError(resp.StatusCode, upstreamMsg, respBody) {
-				return nil, newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, respBody, upstreamMsg, retryableOnSameAccount)
-			}
-			return nil, &UpstreamFailoverError{StatusCode: resp.StatusCode, ResponseBody: respBody, RetryableOnSameAccount: retryableOnSameAccount}
+			return nil, failure
 		}
 		return s.handleOpenAIImagesErrorResponse(upstreamCtx, resp, c, account, upstreamModel)
 	}

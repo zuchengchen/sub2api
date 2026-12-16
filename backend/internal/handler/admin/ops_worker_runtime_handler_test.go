@@ -104,9 +104,10 @@ func TestOpsHandlerWorkerRuntimeStatusReturnsProcessLocalSnapshots(t *testing.T)
 	var body struct {
 		Code int `json:"code"`
 		Data struct {
-			OpenAIWS map[string]uint64 `json:"openai_ws"`
-			Scope    string            `json:"scope"`
-			Workers  []json.RawMessage `json:"workers"`
+			OpenAIWS        map[string]uint64 `json:"openai_ws"`
+			GatewayRecovery map[string]uint64 `json:"gateway_recovery"`
+			Scope           string            `json:"scope"`
+			Workers         []json.RawMessage `json:"workers"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
@@ -114,6 +115,7 @@ func TestOpsHandlerWorkerRuntimeStatusReturnsProcessLocalSnapshots(t *testing.T)
 	require.Equal(t, "process", body.Data.Scope)
 	require.ElementsMatch(t, []string{"dial", "reused", "forbidden", "backoff", "probe",
 		"bridge_attempt", "bridge_success", "bridge_failure", "terminal_edge", "output_turns", "first_output_ms"}, slices.Collect(maps.Keys(body.Data.OpenAIWS)))
+	require.ElementsMatch(t, []string{"openai_first_send", "openai_extra_send", "openai_recovery_send", "queue_admitted", "queue_denied", "queue_canceled", "queue_wait_us", "usage_request_timeout", "usage_request_canceled", "usage_query_timeout", "usage_query_canceled", "usage_user_unavailable", "usage_unknown"}, slices.Collect(maps.Keys(body.Data.GatewayRecovery)))
 	require.Len(t, body.Data.Workers, 1)
 
 	var worker struct {

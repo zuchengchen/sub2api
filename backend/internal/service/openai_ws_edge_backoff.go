@@ -144,16 +144,18 @@ func newOpenAIWSEdgeBackoff(settings openAIWSEdgeBackoffSettings) *openAIWSEdgeB
 // to call it defensively more than once: repeated results cannot count twice.
 // A lease never retains key-construction inputs or upstream errors.
 type openAIWSEdgeDialLease struct {
-	registry *openAIWSEdgeBackoff
-	key      openAIWSEdgeBackoffKey
-	entry    *openAIWSEdgeBackoffEntry
-	epoch    uint64
-	probe    bool
-	native   bool
-	tripped  bool // published by Finish to the caller responsible for this dial
-	ctx      context.Context
-	cancel   context.CancelFunc
-	once     sync.Once
+	registry     *openAIWSEdgeBackoff
+	key          openAIWSEdgeBackoffKey
+	entry        *openAIWSEdgeBackoffEntry
+	epoch        uint64
+	probe        bool
+	native       bool
+	observed     bool // this rejection was counted in the current epoch
+	tripped      bool // published by Finish to the caller responsible for this dial
+	blockedUntil time.Time
+	ctx          context.Context
+	cancel       context.CancelFunc
+	once         sync.Once
 }
 
 func (l *openAIWSEdgeDialLease) Context() context.Context {
@@ -177,6 +179,12 @@ func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBacko
 // confirm it while concurrent arrivals wait briefly for the same outcome.
 // There is no wait or extra serialization for a healthy route.
 func (b *openAIWSEdgeBackoff) acquire(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native bool) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
+	return b.acquireForDial(ctx, key, now, native, nil)
+}
+
+// Take the reason and deadline under the same lock as admission. Looking up
+// the entry after unlocking could report another caller's probe or cooldown.
+func (b *openAIWSEdgeBackoff) acquireForDial(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native bool, decision *OpenAIWSRecoveryDetail) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -197,6 +205,15 @@ func (b *openAIWSEdgeBackoff) acquire(ctx context.Context, key openAIWSEdgeBacko
 	}
 	entry.lastTouched = now
 	if now.Before(entry.blockedUntil) || now.Before(entry.probeUntil) {
+		if decision != nil {
+			if now.Before(entry.blockedUntil) {
+				*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeCooldown, retryAt: entry.blockedUntil}
+				decision.captureDelay(now)
+			} else {
+				// ProbeTimeout bounds the probe. It does not predict when it will finish.
+				*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeProbePending}
+			}
+		}
 		return nil, true, nil
 	}
 	probe := !entry.blockedUntil.IsZero()
@@ -288,6 +305,7 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			entry.windowStart = now
 		}
 		entry.failures++
+		l.observed = true
 		if l.probe || entry.failures >= openAIWSEdgeBackoffFailureThreshold {
 			l.tripped = true
 			entry.failures = openAIWSEdgeBackoffFailureThreshold
@@ -295,6 +313,7 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			entry.epoch = b.epoch
 			entry.inFlight = 0
 			entry.blockedUntil = now.Add(b.delay(l.key, entry.epoch))
+			l.blockedUntil = entry.blockedUntil
 		}
 	})
 }

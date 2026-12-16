@@ -107,6 +107,7 @@ func recordOpenAIWSDialRejected(c *gin.Context, account *Account, err error) {
 		UpstreamStatusCode: dialErr.StatusCode,
 		UpstreamRequestID:  strings.TrimSpace(headers.Get("x-request-id")),
 		Kind:               "ws_dial_rejected",
+		WSRecovery:         dialErr.edgeRecovery,
 		Stage:              "ws_handshake",
 		Reason:             openAIWSDialRejectClass(dialErr),
 		Message:            strings.TrimSpace(err.Error()),
@@ -129,6 +130,7 @@ func (s *OpenAIGatewayService) newOpenAIWSDialForbiddenFailoverError(ctx context
 	}
 	failure := s.newOpenAIAccountFailoverError(account, dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, message, shouldDisable, false)
 	if failure.Reason == "" && !failure.RequestScopedTransient && (reason == OpenAIWSEdgeForbiddenReason || reason == OpenAIWSUnknownForbiddenReason) {
+		failure.WSRecovery = dialErr.edgeRecovery
 		failure.Reason = reason
 		failure.Scope = GatewayFailureScopeRequest
 	}

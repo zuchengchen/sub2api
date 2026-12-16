@@ -1417,7 +1417,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			}
 			if retryable && attempt < maxAttempts {
 				backoff := max(s.openAIWSRetryBackoff(attempt), time.Until(openAIWSFallbackRetryAt(wsErr)))
-				if retryBudget > 0 && backoff > retryBudget-time.Since(retryStartedAt) {
+				if (retryBudget > 0 && backoff > retryBudget-time.Since(retryStartedAt)) || !allowOpenAIRecoveryWait(ctx, backoff) {
 					s.recordOpenAIWSRetryExhausted()
 					logOpenAIWSModeInfo(
 						"reconnect_budget_exhausted account_id=%d attempts=%d max_retries=%d reason=%s elapsed_ms=%d budget_ms=%d",
@@ -1896,6 +1896,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 
 		// Handle normal response
 		var usage *OpenAIUsage
+		var estimatedUsage bool
 		var responseErr error
 		var firstTokenMs *int
 		responseID := ""
@@ -1978,6 +1979,8 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			usage = streamResult.usage
 			if responseErr != nil {
 				usage = &streamResult.upstreamUsage
+			} else {
+				estimatedUsage = usage != nil && usage.OutputTokens > 0 && streamResult.upstreamUsage.OutputTokens <= 0
 			}
 			firstTokenMs = streamResult.firstTokenMs
 			responseID = strings.TrimSpace(streamResult.responseID)
@@ -2038,6 +2041,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		}
 
 		forwardResult := &OpenAIForwardResult{
+			EstimatedUsage:                estimatedUsage,
 			RequestID:                     resp.Header.Get("x-request-id"),
 			UpstreamHeaders:               resp.Header,
 			ResponseID:                    responseID,

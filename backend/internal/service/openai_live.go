@@ -138,6 +138,15 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 	identity LiveCallIdentity,
 	userMaxConcurrency int,
 ) (*LiveCallCreated, error) {
+	return s.CreateLiveCallWithAdmission(ctx, request, identity, userMaxConcurrency, LiveCreateAdmission{})
+}
+
+// CreateLiveCallWithAdmission applies the request budget only while creating
+// the call. Sideband connections, observer leases and duration billing follow
+// the original call lifecycle after the first successful creation.
+func (s *OpenAIGatewayService) CreateLiveCallWithAdmission(
+	ctx context.Context, request *LiveCallRequest, identity LiveCallIdentity, userMaxConcurrency int, admission LiveCreateAdmission,
+) (*LiveCallCreated, error) {
 	if err := ValidateLiveCallRequest(request); err != nil {
 		return nil, err
 	}
@@ -158,8 +167,26 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 	// Live 按通话时长计费，不属于 token 利润门的语义范围：显式豁免，避免
 	// 防御性装门按文本 D 过滤 Live 账号池且门与计费时刻不同源。
 	ctx = WithOpenAIProfitControlSuppressed(ctx)
+	if admission.Budget == nil {
+		admission.Budget = &OpenAIRecoveryBudget{}
+	}
+	ctx = admission.Budget.Bind(ctx)
+	target := routeOpenAIAstraModel(strings.TrimSpace(gjson.GetBytes(request.Session, "model").String()))
 	var lastErr error
 	for attempt := 0; attempt <= 3; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if blocked := admission.Budget.Denied(ctx); blocked != nil {
+			return nil, blocked
+		}
+		// No selected account, live lease or observer exists while waiting.
+		if admission.Allow != nil && !admission.Allow(target) {
+			return nil, ErrLiveOverloadQueue
+		}
+		if blocked := admission.Budget.Denied(ctx); blocked != nil {
+			return nil, blocked
+		}
 		selection, _, selectErr := s.SelectAccountWithSchedulerForCapability(
 			ctx,
 			identity.GroupID,
@@ -216,7 +243,14 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 		selection.ReleaseFunc()
 		if createErr != nil {
 			s.releaseLiveLease(account.ID, identity.UserID, identity.APIKeyID, leaseID)
-			if !s.shouldFailoverLiveCreateError(account, createErr) {
+			var failure *UpstreamFailoverError
+			if errors.As(createErr, &failure) && !failure.RecoveryDenied {
+				admission.recordFailure(account, target, failure)
+			}
+			if attempt == 3 || !s.shouldFailoverLiveCreateError(account, createErr) {
+				return nil, createErr
+			}
+			if failure != nil && !admission.Budget.WaitForAccountSwitch(ctx, failure) {
 				return nil, createErr
 			}
 			excluded[account.ID] = struct{}{}
@@ -224,6 +258,9 @@ func (s *OpenAIGatewayService) CreateLiveCall(
 			continue
 		}
 
+		if admission.Observe != nil {
+			admission.Observe(target, account, false, true)
+		}
 		now := time.Now()
 		model := strings.TrimSpace(gjson.GetBytes(request.Session, "model").String())
 		if routeOpenAIAstraModel(model) == openAIAstraRouteTarget {
@@ -278,7 +315,7 @@ func (s *OpenAIGatewayService) shouldFailoverLiveCreateError(account *Account, e
 		// 凭证读取和网络传输错误都可能只影响当前账号或代理。
 		return true
 	}
-	return s.shouldFailoverOpenAIUpstreamResponse(account,
+	return upstreamErr.ShouldRetryNextAccount() && s.shouldFailoverOpenAIUpstreamResponse(account,
 		upstreamErr.StatusCode,
 		"",
 		upstreamErr.ResponseBody,
@@ -314,6 +351,7 @@ func (s *OpenAIGatewayService) createUpstreamLiveCall(
 		return nil, err
 	}
 	reqCtx := WithHTTPUpstreamRedirectsDisabled(WithHTTPUpstreamProfile(ctx, HTTPUpstreamProfileOpenAI))
+	reqCtx = context.WithValue(reqCtx, liveCreateRequestKey{}, true)
 	upstreamReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, chatGPTLiveCallsURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -338,30 +376,57 @@ func (s *OpenAIGatewayService) createUpstreamLiveCall(
 	upstreamReq.Header.Set(liveAttestationHeader, attestation)
 	s.applyLiveUpstreamIdentityHeaders(upstreamReq.Header, account)
 
-	resp, err := s.doOpenAIUpstream(upstreamReq, resolveAccountProxyURL(account), account)
+	// Count the business send at the common transport boundary. A rejected
+	// bearer can be reloaded or refreshed within this same attempt.
+	model := strings.TrimSpace(gjson.GetBytes(session, "model").String())
+	if model == "" {
+		model = "gpt-live"
+	}
+	resp, err := s.doOpenAIModelUpstream(upstreamReq, resolveAccountProxyURL(account), account, model)
 	if err != nil {
 		logLiveCreateStageFailure(ctx, account.ID, "upstream_transport", err)
-		return nil, err
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		var failure *UpstreamFailoverError
+		if errors.As(err, &failure) && !failure.ShouldRetryNextAccount() {
+			return nil, err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if resp == nil && liveCreateDialFailed(err) {
+			return nil, err
+		}
+		return nil, liveCreateIncomplete(resp)
+	}
+	if resp == nil || resp.Body == nil {
+		return nil, liveCreateIncomplete(resp)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, liveUpstreamBodyLimit+1))
-	if readErr != nil {
-		return nil, readErr
-	}
-	if len(responseBody) > liveUpstreamBodyLimit {
-		return nil, errors.New("live upstream response is too large")
+	if readErr != nil || len(responseBody) > liveUpstreamBodyLimit {
+		return nil, liveCreateIncomplete(resp)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		logLiveUpstreamFailure(ctx, account.ID, resp.StatusCode, resp.Header, responseBody)
-		return nil, &UpstreamFailoverError{
-			StatusCode:      resp.StatusCode,
-			ResponseBody:    responseBody,
-			ResponseHeaders: resp.Header.Clone(),
+		// Live may only keep its existing next-account policy. Do not open
+		// an OAuth same-account retry window for a call creation.
+		failure := newOpenAIUpstreamFailoverError(resp.StatusCode, resp.Header, responseBody, extractUpstreamErrorMessage(responseBody), false)
+		failure.RetryableOnSameAccount = false
+		if _, hard := openAIQuotaSignal(account, resp.StatusCode, responseBody); hard {
+			failure = s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, responseBody, "", true, false)
+		} else if resp.StatusCode == http.StatusTooManyRequests {
+			failure.UpstreamRetryAfter, _ = parseUpstreamRetryAfterDelay(resp.Header, responseBody)
 		}
+		if liveCreateHasExecutionEvidence(resp.Header, responseBody) {
+			failure.NextAccountAction = NextAccountStop
+		}
+		return nil, failure
 	}
 	callID, err := liveCallIDFromLocation(resp.Header.Get("Location"))
-	if err != nil {
-		return nil, err
+	if err != nil || len(bytes.TrimSpace(responseBody)) == 0 {
+		return nil, liveCreateIncomplete(resp)
 	}
 	// A 401 recovery may have sent a cloned request with fresh credentials.
 	// Snapshot the successful request, not a later read of the account token.
@@ -437,7 +502,8 @@ func liveCallIDFromLocation(location string) (string, error) {
 		return "", fmt.Errorf("parse live Location: %w", err)
 	}
 	callID := strings.TrimSpace(path.Base(strings.TrimSuffix(parsed.Path, "/")))
-	if callID == "" || callID == "." || callID == "codex" {
+	switch callID {
+	case "", ".", "..", "/", "codex", "live", "calls":
 		return "", errors.New("live upstream Location has no call id")
 	}
 	return callID, nil

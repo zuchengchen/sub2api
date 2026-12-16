@@ -176,7 +176,7 @@ func openAIWSWaitForFallback(ctx context.Context, c *gin.Context, started time.T
 	if delay <= 0 {
 		return true
 	}
-	if end, ok := ctx.Deadline(); (ok && deadline.After(end)) || (budget > 0 && deadline.After(started.Add(budget))) {
+	if end, ok := ctx.Deadline(); (ok && deadline.After(end)) || (budget > 0 && deadline.After(started.Add(budget))) || !allowOpenAIRecoveryWait(ctx, delay) {
 		// Preserve the upstream retry boundary without occupying a slot past
 		// the configured retry budget.
 		if c != nil && c.Writer != nil && !c.Writer.Written() {

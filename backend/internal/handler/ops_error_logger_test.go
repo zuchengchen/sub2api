@@ -2269,3 +2269,44 @@ func TestOpsErrorLoggerMiddleware_RecordsClientClosedWhenIgnoreContextCanceledDi
 	job := <-opsErrorLogQueue
 	require.Equal(t, statusClientClosedRequest, job.entry.StatusCode)
 }
+
+func TestOpsErrorTruncatedTerminalProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		size        int
+		code        string
+		mark, stale bool
+		want        int
+	}{
+		{"same frame", opsCaptureWriterLimit, "server_is_overloaded", false, false, 503},
+		{"same attempt", opsTerminalSSEFrameProbeLimit * 2, "server_is_overloaded", true, false, 503},
+		{"unrelated prior attempt", opsTerminalSSEFrameProbeLimit * 2, "unknown", true, true, 502},
+		{"unknown", opsTerminalSSEFrameProbeLimit * 2, "server_is_overloaded", false, false, 502},
+		{"stronger frame", opsCaptureWriterLimit, "permission_denied", true, false, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			w := acquireOpsCaptureWriter(c.Writer)
+			defer releaseOpsCaptureWriter(w)
+			w.setContext(c)
+			w.WriteHeader(http.StatusOK)
+			if tc.mark {
+				setOpsSelectedAccount(c, 1, service.PlatformOpenAI)
+				events := []*service.OpsUpstreamErrorEvent{{AccountID: 1, UpstreamStatusCode: 503, Billing: &service.OpsOverloadBilling{Terminal: "overload", UsageSource: "absent", Decision: "skip_estimate"}}}
+				c.Set(service.OpsUpstreamErrorsKey, events)
+				service.MarkOpsStreamFailure(c, "server_error", "server_is_overloaded", "private", 503)
+				if tc.stale {
+					c.Set(service.OpsUpstreamErrorsKey, append(events, &service.OpsUpstreamErrorEvent{AccountID: 1, UpstreamStatusCode: 502}))
+				}
+			}
+			_, err := w.WriteString("event: response.failed\ndata: {\"padding\":\"" + strings.Repeat("x", tc.size) + "\",\"type\":\"response.failed\",\"error\":{\"code\":\"" + tc.code + "\",\"message\":\"busy\"}}\n\n")
+			require.NoError(t, err)
+			w.finalizeCapture()
+			require.Len(t, w.capturedBytes(), opsCaptureWriterLimit)
+			p := resolveOpsCapturedError(c, w, w.capturedBytes())
+			require.Equal(t, tc.want, inferStreamFailureStatus(c, p))
+			require.NotContains(t, p.Message, "private")
+		})
+	}
+}

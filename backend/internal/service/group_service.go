@@ -53,6 +53,7 @@ type AdminGroupRepository interface {
 	GroupRepository
 	GroupDuplicateRepository
 	EmptyGroupDeleteRepository
+	GroupDeleteReviewRepository
 }
 
 // EmptyGroupDeleteRepository provides the guarded cascade used by simple mode.

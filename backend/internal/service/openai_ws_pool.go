@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -53,6 +55,7 @@ type openAIWSDialError struct {
 	Err                  error
 	modelAttempt         openAIWSModelAttempt
 	edgeBackoffActivated bool
+	edgeRecovery         *OpenAIWSRecoveryDetail
 }
 
 func (e *openAIWSDialError) Error() string {
@@ -83,6 +86,7 @@ type openAIWSAcquireRequest struct {
 	// Local request metadata. Never sent on the wire.
 	sessionGeneration uint64
 	oauthReuseScope   string
+	httpOrigin        bool // diagnostic only, including when a dial has no backoff lease
 	preconnect        bool // reserve a fresh, private socket pending first-frame admission
 	Account           *Account
 	WSURL             string
@@ -2770,7 +2774,8 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	var edgeLease *openAIWSEdgeDialLease
 	if req.BeforeFreshDial != nil {
 		edgeLease, err = req.BeforeFreshDial(ctx, openAIWSFreshDialInfo{
-			Request: req, Headers: headers, Config: p.cfg, Dialer: p.clientDialer,
+			credentialOwner: credentialOwner,
+			Request:         req, Headers: headers, Config: p.cfg, Dialer: p.clientDialer,
 		})
 		if err != nil {
 			edgeLease.Finish(err, time.Now())
@@ -2801,8 +2806,15 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	modelOwner := credentialOwner
 	if attempted != nil {
 		modelOwner = attempted
+		// capture.resolve may return the old selection when a refresh
+		// rotated credentials without changing the access token.
+		if req.oauthReuseScope != "" && credentialOwner != nil && credentialOwner != req.Account &&
+			sameOpenAIModelAttemptRoute(req.Account, credentialOwner) && openAIInferenceBearerMatches(credentialOwner, headers) {
+			modelOwner = credentialOwner
+		}
 	}
 	modelAttempt := openAIWSModelAttemptForDial(req.Account, modelOwner, headers)
+	dialCompatibility := req.compatibilityAtDial(modelOwner, headers)
 	conn, status, handshakeHeaders, err = dialOpenAIWSForAccount(ctx, p.cfg, req, headers, p.clientDialer)
 	modelAttempt = modelAttempt.verified(conn, err)
 	if err != nil {
@@ -2827,7 +2839,11 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			modelAttempt:    modelAttempt,
 		}
 		edgeLease.Finish(dialErr, time.Now())
-		dialErr.edgeBackoffActivated = edgeLease != nil && edgeLease.tripped
+		if req.httpOrigin {
+			dialErr.setHTTPEdgeRecovery(edgeLease)
+		} else {
+			dialErr.setEdgeRecovery(edgeLease)
+		}
 		return nil, dialErr
 	}
 	if conn == nil {
@@ -2847,8 +2863,11 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
-	pooledConn.handshakeCompatibility = req.handshakeCompatibility()
+	pooledConn.handshakeCompatibility = dialCompatibility
 	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
+	if req.oauthReuseScope != "" {
+		req.Headers = headers
+	}
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	pooledConn.cookieExpiresAt = cookieExpiry
 	return pooledConn, nil
@@ -3044,12 +3063,50 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 		a.handshakeCompatibility() == b.handshakeCompatibility()
 }
 
+// Bind the exact credentials before handing control to a network dial.
+// A rotation during the handshake must not relabel the old connection.
+func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
+	if req.oauthReuseScope == "" {
+		return req.handshakeCompatibility()
+	}
+	req.Headers = headers
+	if owner != nil && owner != req.Account {
+		if !sameOpenAIModelAttemptRoute(req.Account, owner) || !openAIInferenceBearerMatches(owner, headers) {
+			req.oauthReuseScope = uuid.NewString()
+		} else {
+			req.Account = owner
+		}
+	}
+	if req.Account.IsOpenAIAgentIdentity() {
+		if openAIWSAgentAssertionMatches(req.Account, headers.Get("Authorization")) {
+			// Checkout precedes assertion creation. Only strip the verified
+			// assertion from the local copy, preserving the wire headers.
+			req.Headers = headers.Clone()
+			req.Headers.Del("Authorization")
+		} else {
+			req.oauthReuseScope = uuid.NewString()
+		}
+	}
+	return req.handshakeCompatibility()
+}
+
 // An in-flight dial or prewarm from before recovery cannot provide a socket,
 // cached response ID or delta checkpoint to the new generation.
 func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	key.sessionGeneration = req.sessionGeneration
-	key.oauthReuseScope = req.oauthReuseScope
+	if req.oauthReuseScope != "" {
+		// A new refresh token or token version can leave both the bearer
+		// and OAuth owner unchanged. Compare the same local credential
+		// digest used for conditional rejection updates, never raw secrets.
+		revision := openAICredentialAttemptDigest(req.Account)
+		if revision == ([sha256.Size]byte{}) {
+			key.oauthReuseScope = uuid.NewString()
+			return key
+		}
+		key.oauthReuseScope = hashOpenAIWSEdgeDialParts(req.oauthReuseScope, string(revision[:]), req.Headers.Get("Authorization"),
+			req.Headers.Get("Cookie"), req.Headers.Get("Chatgpt-Account-Id"), req.Headers.Get("OpenAI-Beta"))
+	}
 	return key
 }
 
