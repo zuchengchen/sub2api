@@ -23,6 +23,7 @@ import (
 // It must never be stored in the registry or in a delayed prewarm snapshot.
 type openAIWSFreshDialInfo struct {
 	native          bool
+	nativeModel     string
 	credentialOwner *Account
 	Request         openAIWSAcquireRequest
 	Headers         http.Header
@@ -109,13 +110,15 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 				// create a fresh allowance. Do not infer replay permission.
 				return nil, (&openAIWSEdgeWait{http: true, decision: decision}).blocked(false)
 			}
-			return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision, http: true}
+			return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision, http: true,
+				recheck: s.openAIWSResumeCheck(req.Account, owner, groupID, finalModel)}
 		}
 		if info.native && (wait != nil || (decision.Cause == OpenAIWSEdgeCooldown && time.Until(decision.retryAt) <= openAIWSEdgeWaitLimit)) {
 			// Production callers release dial reservations before waiting and
 			// restart normal checkout, including auth refresh, on notification.
 			if opts, ok := ctx.Value(openAIWSEdgeWaitKey{}).(openAIWSEdgeWaitOptions); ok {
-				return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision}
+				return nil, &openAIWSEdgeWait{opts: opts, changed: wait, decision: decision,
+					recheck: s.openAIWSResumeCheck(req.Account, owner, groupID, info.nativeModel)}
 			}
 			if !bypass {
 				// Direct hook callers without a checkout loop can wait only for
@@ -203,9 +206,41 @@ func withOpenAIWSEdgeWait(ctx context.Context, s *OpenAIGatewayService, hooks *O
 // requests nor adopt a socket, an identity or a reply from the notifying dial.
 type openAIWSEdgeWait struct {
 	http     bool
+	recheck  func(context.Context) bool
 	opts     openAIWSEdgeWaitOptions
 	changed  <-chan struct{}
 	decision OpenAIWSRecoveryDetail
+}
+
+// A notification may lead straight to a pooled socket, without calling a
+// header factory. Revalidate the admitted route before resuming. The check
+// belongs only to this waiter, never to the registry or a pooled connection.
+func (s *OpenAIGatewayService) openAIWSResumeCheck(selected, owner *Account, groupID int64, model string) func(context.Context) bool {
+	if s.accountRepo == nil {
+		return nil
+	}
+	revision := openAICredentialAttemptDigest(owner)
+	profile := codexWireTLSProfileName(selected)
+	proxy := resolveAccountProxyURL(selected)
+	resolver := NewOpenAIWSProtocolResolver(s.cfg)
+	original := resolver.Resolve(selected)
+	var group *int64
+	if groupID > 0 {
+		group = &groupID
+	}
+	return func(ctx context.Context) bool {
+		fresh, err := s.accountRepo.GetByID(ctx, selected.ID)
+		if err != nil || fresh == nil || !fresh.IsSchedulable() || fresh.Concurrency != selected.Concurrency ||
+			!sameOpenAIModelAttemptRoute(selected, fresh) ||
+			!s.openAIAccountMatchesSchedulingGroup(fresh, group) || !fresh.IsOpenAIOAuth() ||
+			owner.ID != selected.ID || revision == ([sha256.Size]byte{}) || openAICredentialAttemptDigest(fresh) != revision ||
+			openAICredentialAttemptDigest(selected) != revision || codexWireTLSProfileName(fresh) != profile ||
+			resolveAccountProxyURL(fresh) != proxy || (fresh.ProxyID != nil && fresh.Proxy == nil) ||
+			s.quotaCooldownFailure(fresh) != nil || openAIModelCooldownFailure(fresh, model) != nil {
+			return false
+		}
+		return original.Transport == OpenAIUpstreamTransportResponsesWebsocketV2 && resolver.Resolve(fresh) == original
+	}
 }
 
 func (*openAIWSEdgeWait) Error() string { return "pending websocket recovery check" }
@@ -284,16 +319,25 @@ func (w *openAIWSEdgeWait) resume(ctx context.Context) error {
 		b.mu.Unlock()
 		return w.blocked(false)
 	}
+	limit := start.Add(allowance)
+	reserved := allowance
 	if cooldown {
 		allowance = max(0, w.decision.retryAt.Sub(start))
 	}
 	b.edgeWaitUsed = true
 	turn := b.edgeWaitTurn
-	b.waited += allowance
+	b.waited += reserved
 	b.mu.Unlock()
 
 	w.record("wait")
-	timer := time.NewTimer(time.Until(start.Add(allowance)))
+	wake := start.Add(allowance)
+	probe := w.decision.Cause == OpenAIWSEdgeProbePending
+	if probe && w.recheck != nil {
+		// Even a probe timeout can lead to an already permitted bridge.
+		// Reserve part of the same allowance to verify it is still safe.
+		wake = wake.Add(-min(20*time.Millisecond, allowance/2))
+	}
+	timer := time.NewTimer(time.Until(wake))
 	defer timer.Stop()
 	ready := false
 	select {
@@ -306,6 +350,19 @@ func (w *openAIWSEdgeWait) resume(ctx context.Context) error {
 		ready = cooldown
 	}
 
+	// Include a fresh account read in the same turn budget. Never hold the
+	// budget or pool locks while reading. A detached ingress still observes
+	// both the admitted client's cancellation and the socket lifetime.
+	valid := true
+	if (ready || probe) && w.recheck != nil {
+		checkCtx, cancel := context.WithDeadline(ctx, limit)
+		stopClient := context.AfterFunc(client, cancel)
+		stopLifecycle := context.AfterFunc(lifecycle, cancel)
+		valid = client.Err() == nil && lifecycle.Err() == nil && checkCtx.Err() == nil && w.recheck(checkCtx) && checkCtx.Err() == nil
+		stopClient()
+		stopLifecycle()
+		cancel()
+	}
 	b.mu.Lock()
 	now := time.Now()
 	if b.edgeWaitTurn != turn {
@@ -313,7 +370,7 @@ func (w *openAIWSEdgeWait) resume(ctx context.Context) error {
 		w.record("wait_canceled")
 		return context.Canceled
 	}
-	b.waited -= max(0, allowance-now.Sub(start))
+	b.waited -= max(0, reserved-now.Sub(start))
 	exhausted := b.denied(ctx, now) != nil ||
 		(!w.opts.firstOutput.IsZero() && !now.Before(w.opts.firstOutput)) ||
 		(!sameAccountDeadline.IsZero() && !now.Before(sameAccountDeadline))
@@ -327,6 +384,13 @@ func (w *openAIWSEdgeWait) resume(ctx context.Context) error {
 			w.record("wait_canceled")
 			return context.DeadlineExceeded
 		}
+	}
+	if !valid {
+		d := w.decision
+		d.BridgeDenied = "account_ineligible"
+		w.record("wait_canceled")
+		recordOpenAIWSRecoveryEvent("backoff")
+		return w.failure(&d)
 	}
 	if exhausted || !ready || (!cooldown && now.Sub(start) >= allowance) {
 		w.record("wait_timeout")

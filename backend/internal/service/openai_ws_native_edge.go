@@ -107,6 +107,7 @@ func (s *OpenAIGatewayService) nativeOpenAIWSEdgeDialHook(c *gin.Context, model,
 			return nil, nil
 		}
 		info.native = true
+		info.nativeModel = model
 		return hook(ctx, info)
 	}
 }

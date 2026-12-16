@@ -220,7 +220,7 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	var rejection *openAIWSDialError
 	switch mode {
 	case OpenAIWSIngressModePassthrough:
-		p.dial, err = s.dialOpenAIWSPassthrough(dialCtx, view, account, url, h, model, model, nil)
+		p.dial, err = s.dialOpenAIWSPassthrough(dialCtx, view, account, url, h, model, model, nil, nil)
 		rejection = p.dial.dialErr
 		p.binding.digest = p.dial.handshakeDigest
 	case OpenAIWSIngressModeCtxPool:

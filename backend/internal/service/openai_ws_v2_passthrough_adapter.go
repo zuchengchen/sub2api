@@ -926,7 +926,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		dialResult = pre.dial
 	} else {
 		waitCtx := withOpenAIWSEdgeWait(ctx, s, hooks, firstClientMessage)
-		dialResult, err = s.dialOpenAIWSPassthrough(waitCtx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
+		dialResult, err = s.dialOpenAIWSPassthrough(waitCtx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage, clientConn)
 		if err != nil {
 			if failure := openAIWSNativeEdgeFailure(c, account, err); failure != nil {
 				if failure.WSRecovery.BridgeDenied != "" {
@@ -1828,6 +1828,7 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 	headers http.Header,
 	capturedSessionModel, initialUpstreamModel string,
 	originalFirstClientMessage []byte,
+	clientConn *coderws.Conn,
 ) (openAIWSPassthroughDialResult, error) {
 	var result openAIWSPassthroughDialResult
 	var err error
@@ -1845,6 +1846,7 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 	var modelAttempt openAIWSModelAttempt
 	statusCode := 0
 	var handshakeHeaders http.Header
+	var downstream *openAIWSInterruptClientReader
 	var beforeFreshDial openAIWSFreshDialHook
 	if originalFirstClientMessage != nil && account.IsOpenAIOAuth() {
 		beforeFreshDial = s.nativeOpenAIWSEdgeDialHook(c, initialUpstreamModel, OpenAIWSIngressModePassthrough, headers)
@@ -1865,7 +1867,28 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 			})
 			var pending *openAIWSEdgeWait
 			if errors.As(err, &pending) {
+				// After Upgrade, a peer close needs a socket read. Start the existing
+				// single connection reader only on deferral. The relay and any later
+				// bridge or account attempt consume its bounded lookahead in order.
+				if downstream == nil && clientConn != nil && c != nil {
+					downstream = openAIWSGetInterruptClientReader(c, clientConn, pending.opts.client)
+					var stop context.CancelFunc
+					ctx, stop = context.WithCancel(ctx)
+					defer stop()
+					defer context.AfterFunc(downstream.closed, stop)()
+					// Preserve the current dial deadline while attaching peer cancellation
+					// to this wait and any subsequent authentication or handshake.
+					deadline, _ := dialCtx.Deadline()
+					cancelDial()
+					dialCtx, cancelDial = context.WithDeadline(ctx, deadline)
+					if downstream.closed.Err() != nil {
+						stop()
+					}
+				}
 				err = pending.resume(dialCtx)
+				if downstream != nil && downstream.closed.Err() != nil {
+					err = context.Canceled
+				}
 				if err == nil {
 					cancelDial()
 					continue
@@ -1888,6 +1911,14 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 			edgeProbe:    edgeLease != nil && edgeLease.probe, edgeConfirm: edgeLease != nil && edgeLease.confirm,
 			Account: codexAccountIdentitySource(c, account), WSURL: wsURL, ProxyURL: proxyURL,
 		}, headers, dialer)
+		if downstream != nil && downstream.closed.Err() != nil {
+			cancelDial()
+			edgeLease.Finish(context.Canceled, time.Now())
+			if upstreamConn != nil {
+				_ = upstreamConn.Close()
+			}
+			return result, context.Canceled
+		}
 		modelAttempt = modelAttempt.verified(upstreamConn, err)
 		result = openAIWSPassthroughDialResult{
 			conn:             upstreamConn,

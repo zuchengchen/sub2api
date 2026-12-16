@@ -443,6 +443,15 @@ func TestOpenAIWSConnPoolFillGuardlessLeaseRecheckedOnLocalDeferral(t *testing.T
 		l.Finish(oauthReliabilityEdge403("<html>synthetic</html>"), time.Now())
 	}
 	req.Headers.Set(openAICodexRoutingHintHeader, "model=fixture;tier=priority")
+	// Carry the actual scoped decision, as the production hook does.
+	req.BeforeFreshDial = func(ctx context.Context, _ openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
+		var detail OpenAIWSRecoveryDetail
+		admission, blocked, _ := registry.acquireForDial(ctx, key, time.Now(), false, &detail)
+		if blocked {
+			return nil, &openAIWSEdgeBlocked{detail: &detail}
+		}
+		return admission, nil
+	}
 	next, err := pool.Acquire(t.Context(), req)
 	require.NoError(t, err)
 	require.True(t, next.Reused())

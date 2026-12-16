@@ -444,6 +444,7 @@ func TestOpenAIWSEdgeCapacityProtectsFillGuardAndConfirmation(t *testing.T) {
 		require.True(t, first.confirm)
 		pressure()
 		time.Sleep(time.Second)
+		synctest.Wait()
 		require.ErrorIs(t, first.Context().Err(), context.DeadlineExceeded)
 		active := acquire()
 		require.True(t, active.confirm)
@@ -503,4 +504,160 @@ func TestOpenAIWSEdgeHTTPCheckoutDeadlineCannotAuthorizeFallback(t *testing.T) {
 	require.Equal(t, "budget_exhausted", failure.WSRecovery.BridgeDenied)
 	require.NoError(t, parent.Err())
 	require.False(t, openAIWSSessionFallbackActionFor(openAIWSSessionFallbackReason(err)).fallbackHTTP)
+}
+
+func TestOpenAIWSEdgeExpiredProbeCannotReleaseReplacement(t *testing.T) {
+	for _, late := range []string{"success", "rejection", "cancellation"} {
+		t.Run(late, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newOpenAIWSEdgeBackoff(openAIWSEdgeBackoffSettings{MaxEntries: 1, ProbeTimeout: time.Second})
+				key, other := openAIWSEdgeBackoffKey{1}, openAIWSEdgeBackoffKey{2}
+				acquire := func() *openAIWSEdgeDialLease {
+					t.Helper()
+					lease, blocked, _ := b.acquireTransport(t.Context(), key, time.Now(), false, true, nil)
+					require.False(t, blocked)
+					require.NotNil(t, lease)
+					return lease
+				}
+				reject := oauthReliabilityEdge403("<html>synthetic</html>")
+				acquire().Finish(reject, time.Now())
+				first := acquire()
+				first.Finish(reject, time.Now())
+				time.Sleep(time.Until(first.entry.blockedUntil))
+				expired := acquire()
+				require.True(t, expired.probe)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.ErrorIs(t, expired.Context().Err(), context.DeadlineExceeded)
+				active := acquire()
+				require.True(t, active.probe)
+				require.NotEqual(t, expired.epoch, active.epoch)
+				require.Same(t, expired.entry, active.entry)
+
+				// The old callback may arrive after the replacement owns the
+				// same entry. It must not wake waiters, release that slot or
+				// clear protection even when the registry is under pressure.
+				changed := active.entry.changed()
+				until := active.entry.probeUntil
+				var result error
+				switch late {
+				case "rejection":
+					result = reject
+				case "cancellation":
+					result = context.Canceled
+				}
+				expired.Finish(result, time.Now())
+				select {
+				case <-changed:
+					t.Fatal("late probe notified current generation")
+				default:
+				}
+				pressure, bypass := b.Acquire(t.Context(), other, time.Now())
+				require.False(t, bypass)
+				require.NotNil(t, pressure)
+				require.Nil(t, pressure.registry)
+				pressure.Finish(nil, time.Now())
+				require.Same(t, active.entry, b.entries[key])
+				require.Equal(t, active.epoch, active.entry.epoch)
+				require.Equal(t, until, active.entry.probeUntil)
+				require.Equal(t, 1, active.entry.inFlight)
+				var decision OpenAIWSRecoveryDetail
+				blocked, bypass, _ := b.acquireTransport(t.Context(), key, time.Now(), false, true, &decision)
+				require.Nil(t, blocked)
+				require.True(t, bypass)
+				require.Equal(t, OpenAIWSEdgeProbePending, decision.Cause)
+
+				active.Finish(reject, time.Now())
+				require.True(t, active.tripped)
+				require.Zero(t, active.entry.inFlight)
+				require.True(t, active.entry.adaptiveUntil.After(active.entry.blockedUntil))
+				time.Sleep(time.Until(active.entry.adaptiveUntil))
+				recovery := acquire()
+				require.True(t, recovery.probe)
+				recovery.Finish(nil, time.Now())
+				require.Empty(t, b.entries)
+			})
+		})
+	}
+}
+
+func TestOpenAIWSEdgeWaitChecksLiveRouteBeforeResume(t *testing.T) {
+	for _, change := range []string{"same", "group", "inactive", "credentials", "tls", "quota", "mode", "read_timeout", "probe_timeout"} {
+		t.Run(change, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, hook, info := newEdgeConfirmationFixture()
+				ws := &s.cfg.Gateway.OpenAIWS
+				ws.Enabled, ws.OAuthEnabled, ws.ResponsesWebsocketsV2, ws.ModeRouterV2Enabled = true, true, true, true
+				a := info.Request.Account
+				a.Status, a.Schedulable, a.Concurrency = StatusActive, true, 2
+				a.Credentials = map[string]any{"access_token": "synthetic"}
+				const setting = "openai_oauth_responses_websockets_v2_mode"
+				a.Extra = map[string]any{setting: OpenAIWSIngressModeCtxPool}
+				info.native, info.nativeModel, info.Request.httpOrigin = true, "gpt-fixture", false
+				reads := 0
+				s.accountRepo = openAIWSFillRepo{current: func(ctx context.Context, id int64) (*Account, error) {
+					reads++
+					require.Equal(t, a.ID, id)
+					fresh := snapshotOpenAIInferenceAttemptAccount(a)
+					switch change {
+					case "group":
+						fresh.GroupIDs = []int64{9}
+					case "inactive", "probe_timeout":
+						fresh.Schedulable = false
+					case "credentials":
+						fresh.Credentials["refresh_token"] = "changed"
+					case "tls":
+						fresh.Extra["codex_tls_profile"] = "none"
+					case "quota":
+						until := time.Now().Add(time.Minute)
+						fresh.RateLimitResetAt = &until
+					case "mode":
+						fresh.Extra[setting] = OpenAIWSIngressModePassthrough
+					case "read_timeout":
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return fresh, nil
+				}}
+				b := &OpenAIRecoveryBudget{}
+				ctx := withOpenAIWSEdgeWait(b.Bind(t.Context()), s, nil, nil)
+				dial := func() *openAIWSEdgeDialLease {
+					t.Helper()
+					l, err := hook(ctx, info)
+					require.NoError(t, err)
+					require.NotNil(t, l)
+					return l
+				}
+				reject := oauthReliabilityEdge403("<html>synthetic</html>")
+				dial().Finish(reject, time.Now())
+				active := dial()
+				if change == "probe_timeout" {
+					active.Finish(reject, time.Now())
+					time.Sleep(time.Until(active.entry.blockedUntil))
+					active = dial()
+					require.True(t, active.probe)
+					defer func() { active.Finish(nil, time.Now()) }()
+				} else {
+					time.AfterFunc(10*time.Millisecond, func() { active.Finish(nil, time.Now()) })
+				}
+				_, err := hook(ctx, info)
+				var pending *openAIWSEdgeWait
+				require.ErrorAs(t, err, &pending)
+				require.Zero(t, reads)
+				start := time.Now()
+				err = pending.resume(ctx)
+				require.Equal(t, 1, reads)
+				require.Equal(t, b.waited, time.Since(start))
+				require.LessOrEqual(t, b.waited, openAIWSEdgeWaitLimit)
+				if change == "same" {
+					require.NoError(t, err)
+					return
+				}
+				var f *UpstreamFailoverError
+				require.ErrorAs(t, err, &f)
+				require.Equal(t, "account_ineligible", f.WSRecovery.BridgeDenied)
+				require.NotErrorIs(t, err, errOpenAIWSEdgeBackoff)
+			})
+		})
+	}
 }

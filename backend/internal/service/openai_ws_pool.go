@@ -1321,10 +1321,13 @@ func (p *openAIWSConnPool) runBackgroundCleanupSweep(now time.Time) {
 // openAIWSAcquireQueueWait 跨广播重选与递归重试累计一次获取的排队耗时，
 // 由 Acquire 在统一出口写入租约与指标，任何成功路径都不会漏记。
 type openAIWSAcquireQueueWait struct {
-	miss    string
-	queued  bool
-	rewoken bool
-	total   time.Duration
+	// Carries a pending admission across a soft-hint rescan, including
+	// health-check retries that reenter acquire with the same checkout.
+	pendingHTTP *openAIWSEdgeWait
+	miss        string
+	queued      bool
+	rewoken     bool
+	total       time.Duration
 }
 
 func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireRequest) (*openAIWSConnLease, error) {
@@ -1344,11 +1347,22 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	if (lease == nil || !lease.reused) && queueWait.miss != "" {
 		recordOpenAIWSReuseMiss(queueWait.miss)
 	}
-	if lease != nil && queueWait.rewoken {
+	// A canceled, closed or otherwise interrupted rescan cannot turn an
+	// unresolved HTTP confirmation into a fallback-eligible pool error.
+	if wait := queueWait.pendingHTTP; wait != nil && err != nil {
+		if ctx.Err() != nil {
+			return nil, wait.exhausted()
+		}
+		return nil, wait.blocked(false)
+	}
+	if lease != nil && (queueWait.rewoken || queueWait.pendingHTTP != nil) {
 		// 广播重选经 tryAcquire 拿令牌，不像排队分支那样在取得令牌后检查取消，
 		// 这里补上复查：上下文已取消就归还令牌并按取消返回。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lease.Release()
+			if wait := queueWait.pendingHTTP; wait != nil {
+				return nil, wait.exhausted()
+			}
 			return nil, ctxErr
 		}
 	}
@@ -1396,6 +1410,9 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	// detects local protection, recheck the pool once without the soft
 	// routing preference, keeping every handshake compatibility check.
 	var localDeferral error
+	if queueWait.pendingHTTP != nil {
+		localDeferral = queueWait.pendingHTTP
+	}
 retryAcquire:
 	accountID := req.Account.ID
 	compatibility := req.handshakeCompatibility()
@@ -1654,6 +1671,7 @@ retryAcquire:
 		if !errors.As(localDeferral, &wait) {
 			return nil, localDeferral
 		}
+		queueWait.pendingHTTP = nil
 		if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
 			return nil, err
 		}
@@ -1779,6 +1797,10 @@ retryAcquire:
 			}
 		}
 		conn, dialErr := p.dialConnBeforeOpen(ctx, req, beforeDial)
+		var wait *openAIWSEdgeWait
+		if dialErr != nil && errors.As(dialErr, &wait) && wait != nil && wait.http {
+			queueWait.pendingHTTP = wait
+		}
 		if replacement != nil {
 			// A refused/canceled admission must make the original socket
 			// available again. On admission it has already been retired.
@@ -1808,23 +1830,26 @@ retryAcquire:
 			if conn != nil {
 				conn.close()
 			}
-			if retry < 1 {
+			if retry < 1 && queueWait.pendingHTTP == nil {
 				return p.acquire(ctx, req, retry+1, queueWait)
 			}
 			return nil, errOpenAIWSConnClosed
 		}
 		if dialErr != nil {
-			var wait *openAIWSEdgeWait
-			if errors.As(dialErr, &wait) || errors.Is(dialErr, errOpenAIWSEdgeBackoff) {
+			if wait != nil || errors.Is(dialErr, errOpenAIWSEdgeBackoff) {
 				ap.signalChangedLocked()
 				ap.mu.Unlock()
-				if allowReuse && !forcePreferredConn && routingAffinity != "" && req.oauthReuseScope != "" && compatibility.cookieGeneration == "" {
+				// A bare error has no scope evidence for relaxing affinity.
+				var blocked *openAIWSEdgeBlocked
+				if allowReuse && !forcePreferredConn && routingAffinity != "" && req.oauthReuseScope != "" && compatibility.cookieGeneration == "" &&
+					(wait != nil || (errors.As(dialErr, &blocked) && blocked != nil && blocked.detail != nil)) {
 					localDeferral = dialErr
 					goto retryAcquire
 				}
 				if wait == nil {
 					return nil, dialErr
 				}
+				queueWait.pendingHTTP = nil
 				if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
 					return nil, err
 				}
