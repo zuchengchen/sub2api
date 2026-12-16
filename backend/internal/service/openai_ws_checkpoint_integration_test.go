@@ -58,7 +58,7 @@ func httpBridgeContext(session string) (*gin.Context, *httptest.ResponseRecorder
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request.Header.Set("session-id", session)
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
-	c.Set("api_key", &APIKey{ID: 123})
+	c.Set("api_key", &APIKey{ID: 123, UserID: 321})
 	return c, r
 }
 
@@ -302,7 +302,7 @@ func TestHTTPToWSAutoContinuationRecoveryKeepsFullTools(t *testing.T) {
 }
 
 func TestHTTPToWSAutoContinuationConnectionAndTenantBoundaries(t *testing.T) {
-	for _, mode := range []string{"expired", "closed", "other_account", "other_group", "other_key", "other_thread"} {
+	for _, mode := range []string{"expired", "closed", "other_account", "other_group", "other_key", "other_user", "other_thread"} {
 		t.Run(mode, func(t *testing.T) {
 			requests := make(chan []byte, 4)
 			var dials atomic.Int32
@@ -359,9 +359,11 @@ func TestHTTPToWSAutoContinuationConnectionAndTenantBoundaries(t *testing.T) {
 				a = &other
 			case "other_group":
 				groupID := int64(98)
-				second.Set("api_key", &APIKey{ID: 123, GroupID: &groupID})
+				second.Set("api_key", &APIKey{ID: 123, UserID: 321, GroupID: &groupID})
 			case "other_key":
-				second.Set("api_key", &APIKey{ID: 456})
+				second.Set("api_key", &APIKey{ID: 456, UserID: 321})
+			case "other_user":
+				second.Set("api_key", &APIKey{ID: 123, UserID: 654})
 			case "other_thread":
 				second.Request.Header.Set("thread-id", "thread-b")
 			}
@@ -371,7 +373,7 @@ func TestHTTPToWSAutoContinuationConnectionAndTenantBoundaries(t *testing.T) {
 			require.False(t, second.GetBool("openai_ws_auto_incremental"))
 			require.False(t, gjson.GetBytes(raw, "previous_response_id").Exists())
 			require.Len(t, gjson.GetBytes(raw, "input").Array(), 4)
-			if mode == "closed" {
+			if mode == "closed" || mode == "other_user" || mode == "other_group" || mode == "other_key" {
 				require.Equal(t, int32(2), dials.Load())
 			}
 		})

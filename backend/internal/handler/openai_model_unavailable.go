@@ -61,11 +61,18 @@ func rejectOpenAIGroupClaudeWS(c *gin.Context, conn *coderws.Conn, apiKey *servi
 	if model == "" {
 		return nil
 	}
-	if c.GetInt(service.OpsStreamTurnKey) != turn {
-		service.BeginOpsStreamTurn(c, turn)
+	if turn > c.GetInt(service.OpsStreamTurnKey) {
+		// CheckFrameModel runs before admission and may overlap settlement
+		// of a preceding turn. Do not clear its evidence or move its cursor.
+		message := service.OpenAIGroupClaudeRequestMessage(model)
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+		middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+		service.MarkOpsRejectedWSFrame(c, turn, service.OpsStreamError{RequestScoped: true, Message: message, Code: "model_not_found", ErrType: "invalid_request_error", IntendedStatus: http.StatusBadRequest})
+		sendOpenAIWSModelError(c.Request.Context(), conn, message)
+	} else {
+		message := markOpenAIGroupClaudeRejection(c, model, true)
+		writeOpenAIWSModelError(c, conn, 0, message)
 	}
-	message := markOpenAIGroupClaudeRejection(c, model, true)
-	writeOpenAIWSModelError(c, conn, 0, message)
 	return service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "requested model unavailable", errOpenAIWSUnsupportedModelSwitch)
 }
 
@@ -196,7 +203,11 @@ func writeOpenAIWSModelError(c *gin.Context, conn *coderws.Conn, upstreamStatus 
 	if c != nil {
 		service.MarkResponseCommitted(c)
 	}
-	if conn == nil {
+	return sendOpenAIWSModelError(ctx, conn, message)
+}
+
+func sendOpenAIWSModelError(ctx context.Context, conn *coderws.Conn, message string) bool {
+	if conn == nil || ctx.Err() != nil {
 		return false
 	}
 	payload, _ := json.Marshal(gin.H{"type": "error", "status": http.StatusBadRequest, "error": openAIModelErrorObject(message)})

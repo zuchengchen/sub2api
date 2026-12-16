@@ -71,49 +71,58 @@ func SetUpstreamRateLimitRetryAfter(c *gin.Context, statusCode int, headers http
 	}
 }
 
-// parseUpstreamRetryAfterDelay reads the first usable retry hint from the
-// response headers, then from the response body (some OpenAI-compatible
-// upstreams only expose it there). Both second and millisecond variants are
-// supported.
+// Read delays only from provider headers and known error envelopes. Honor
+// the longest valid hint so a shorter duplicate cannot cause an early retry.
 func parseUpstreamRetryAfterDelay(headers http.Header, body []byte) (time.Duration, bool) {
-	type retryAfterValue struct {
-		raw          string
-		milliseconds bool
-	}
-	values := make([]retryAfterValue, 0, 6)
-	if headers != nil {
-		values = append(values,
-			retryAfterValue{raw: headers.Get("Retry-After")},
-			retryAfterValue{raw: headers.Get("Retry-After-Ms"), milliseconds: true},
-		)
-	}
-	values = append(values,
-		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after").String()},
-		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after").String()},
-		retryAfterValue{raw: gjson.GetBytes(body, "error.headers.retry-after-ms").String(), milliseconds: true},
-		retryAfterValue{raw: gjson.GetBytes(body, "response.error.headers.retry-after-ms").String(), milliseconds: true},
-	)
-	for _, value := range values {
-		raw := strings.TrimSpace(value.raw)
-		if raw == "" {
-			continue
+	var delay time.Duration
+	consider := func(key, raw string) {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if !isOpenAICapacityShedRetryAfterHeaderKey(key) {
+			return
 		}
-		if value.milliseconds {
-			if millis, err := strconv.ParseFloat(raw, 64); err == nil && millis > 0 {
-				return time.Duration(millis * float64(time.Millisecond)), true
+		unit := time.Second
+		if strings.HasSuffix(key, "ms") {
+			unit = time.Millisecond
+		}
+		raw = strings.TrimSpace(raw)
+		if amount, err := strconv.ParseFloat(raw, 64); err == nil && amount > 0 && !math.IsInf(amount, 0) {
+			// Never wrap a large valid hint into a negative (immediate) wait.
+			nanos := math.Ceil(amount * float64(unit))
+			if nanos >= float64(math.MaxInt64) {
+				delay = time.Duration(math.MaxInt64)
+				return
 			}
-			continue
-		}
-		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 {
-			return time.Duration(seconds * float64(time.Second)), true
-		}
-		if resetAt, err := http.ParseTime(raw); err == nil {
-			if delay := time.Until(resetAt); delay > 0 {
-				return delay, true
+			delay = max(delay, time.Duration(nanos))
+		} else if unit == time.Second {
+			if resetAt, err := http.ParseTime(raw); err == nil {
+				delay = max(delay, time.Until(resetAt))
 			}
 		}
 	}
-	return 0, false
+	for key, values := range headers {
+		if isOpenAICapacityShedRetryAfterHeaderKey(key) {
+			for _, value := range values {
+				consider(key, value)
+			}
+		}
+	}
+	for _, path := range []string{"error", "response.error"} {
+		event := gjson.GetBytes(body, path)
+		if !event.IsObject() {
+			continue
+		}
+		read := func(key, value gjson.Result) bool {
+			if value.Type == gjson.Number || value.Type == gjson.String {
+				consider(key.Str, value.String())
+			}
+			return true
+		}
+		event.ForEach(read)
+		if fields := event.Get("headers"); fields.IsObject() {
+			fields.ForEach(read)
+		}
+	}
+	return delay, delay > 0
 }
 
 // ceilRetryAfterSeconds converts a recovery duration into whole seconds,

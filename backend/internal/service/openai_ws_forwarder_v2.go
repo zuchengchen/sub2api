@@ -425,6 +425,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	defer acquireCancel()
 
 	acquireRequest := openAIWSAcquireRequest{
+		httpOrigin:        true,
 		sessionGeneration: openAIWSSessionGeneration(ctx),
 		Account:           account,
 		WSURL:             wsURL,
@@ -438,7 +439,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		ProxyURL:           proxyURL,
 	}
 	if !cookieWS {
-		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL)
+		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL, mappedModel, "http_responses")
 	}
 	if !cookieWS && len(unauthorizedAttempt) != 0 {
 		acquireRequest.captureUnauthorizedAttempt = unauthorizedAttempt[0]
@@ -467,6 +468,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			s.cooldownOpenAIWSModelUnavailable(ctx, account, dialErr.modelAttempt, mappedModel)
 			recordOpenAIWSDialRejected(c, account, err)
 			return nil, newOpenAIUpstreamFailoverError(dialErr.StatusCode, dialErr.ResponseHeaders, dialErr.ResponseBody, err.Error(), false)
+		}
+		var blocked *openAIWSEdgeBlocked
+		if errors.As(err, &blocked) {
+			recordOpenAIWSLocalRecovery(c, account, blocked.detail)
 		}
 		s.handleOpenAIWSDialTransientFailure(ctx, account, mappedModel, err)
 		recordOpenAIWSDialRejected(c, account, err)
@@ -660,7 +665,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 					writeOpenAIMissingReasoningError(c)
 				}
 			} else if ctx.Err() == nil {
-				message = s.recordOpenAIStreamUpstreamError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", safePayload, message)
+				prewarmBilling := newOpenAIOverloadBilling(account)
+				prewarmBilling.observe(safePayload, gjson.GetBytes(safePayload, "type").Str)
+				message = s.recordOpenAIStreamBillingError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", safePayload, message, prewarmBilling.wsDiagnostic(rejection.responseID, &rejection.usage))
 				status := openAIStreamFailureStatus(safePayload, message)
 				if openAIWSModelUnavailableFrame(gjson.GetBytes(safePayload, "type").String(), safePayload) {
 					s.cooldownOpenAIWSModelUnavailable(ctx, account, lease.conn.modelAttempt, mappedModel)
@@ -783,6 +790,14 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		payloadBytes = len(frameBytes)
 	}
+	if blocked := checkOpenAIModelRetry(ctx, "", false); blocked != nil {
+		cleanExit = true
+		return nil, blocked
+	}
+	if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
+		cleanExit = true
+		return nil, blocked
+	}
 	var writeErr error
 	if len(frameBytes) > 0 {
 		writeErr = lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(frameBytes), s.openAIWSWriteTimeout())
@@ -815,6 +830,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 
 	usage := &OpenAIUsage{}
+	billing := newOpenAIOverloadBilling(account)
+	var pendingOverload []byte
+	var overloadConflict bool
+	var overloadDeadline time.Time
 	usageObserved := false
 	upstreamTerminalSeen := false
 	cookieProbeObserver := openAICookieWSProbeObserver{enabled: cookieWS && openAICookieWSIsProbePayload(payload)}
@@ -873,7 +892,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 		// A pending rejection is already settling. A new interrupt write can
 		// outlive the entire settlement budget and cannot undo that rejection.
-		if missingReasoningDeadline.IsZero() {
+		if missingReasoningDeadline.IsZero() && len(pendingOverload) == 0 {
 			if raw := interruptState.automaticRequest(); len(raw) > 0 {
 				interruptReader.deadline = time.Time{}
 				if err := lease.WriteJSONWithContextTimeout(context.WithoutCancel(ctx), json.RawMessage(raw), s.openAIWSWriteTimeout()); err != nil {
@@ -898,6 +917,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	resultWithUsage := func() *OpenAIForwardResult {
 		return &OpenAIForwardResult{
+			ProviderOverloaded:            billing.overloaded,
+			SkipFailureBilling:            billing.skipEstimate() && !openAIUsageHasTokens(usage) && imageCounter.Count() == 0,
 			RequestID:                     responseID,
 			ResponseID:                    responseID,
 			Usage:                         *usage,
@@ -927,9 +948,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	// results also cannot be discarded by a new attempt.
 	var replayGuard openAIResponseReplayGuard
 	upstreamProgress := func() bool {
-		return replayGuard.progressed || upstreamOutputStarted || openAIUsageHasTokens(usage) || imageCounter.Count() > 0
+		return replayGuard.progressed || upstreamOutputStarted || billing.effectiveOutput || openAIUsageHasTokens(usage) || imageCounter.Count() > 0
 	}
-	replayUnsafe := func() bool { return wroteDownstream || upstreamProgress() || missingReasoningConflict }
+	replayUnsafe := func() bool {
+		return wroteDownstream || upstreamProgress() || missingReasoningConflict || overloadConflict
+	}
 	partialResultWithUsage := func() *OpenAIForwardResult {
 		// Cyber-policy failures already settle their observed usage through
 		// OpsCyberPolicy in the handler; returning it again would bill twice.
@@ -1019,7 +1042,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		}
 	}
 
+	readSidecar := false
 	incompleteAfterProgress := func(cause error) (*OpenAIForwardResult, error) {
+		billing.classifyReadFailure(c, cause, clientDisconnected)
 		if reqStream && wroteDownstream && responseID == "" && !openAIUsageHasTokens(usage) && imageCounter.Count() == 0 {
 			// Preserve the existing streaming error contract when there is no
 			// response identity or metered result to retain.
@@ -1035,13 +1060,13 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			if usageObserved {
 				usageSource = OpsReplayUsageUpstream
 			}
-			recordOpenAIWSReadDiagnostic(c, account, OpsReplayBoundary{
+			readSidecar = recordOpenAIWSReadDiagnostic(c, account, OpsReplayBoundary{
 				UpstreamProgressObserved: upstreamProgress(),
 				ClientOutputStarted:      clientOutputStarted && wroteDownstream,
 				TerminalSeen:             upstreamTerminalSeen,
 				UsageSource:              usageSource,
 				RetryRequested:           false,
-			})
+			}, billing.wsDiagnostic(responseID, usage))
 		}
 		if !reqStream && !clientDisconnected {
 			MarkResponseCommitted(c)
@@ -1120,11 +1145,18 @@ readLoop:
 		var message []byte
 		var readErr error
 		readUsedDetachedContext := upstreamReadDetached
-		if len(pendingJSONDocuments) > 0 {
+		if len(pendingOverload) > 0 && !time.Now().Before(overloadDeadline) {
+			readErr = context.DeadlineExceeded
+		} else if len(pendingJSONDocuments) > 0 {
 			message = pendingJSONDocuments[0]
 			pendingJSONDocuments = pendingJSONDocuments[1:]
 		} else {
 			currentReadTimeout := readTimeout
+			if len(pendingOverload) > 0 {
+				// Wait for an authoritative terminal without extending the ordinary
+				// timeout. Heartbeats cannot keep a failed turn alive indefinitely.
+				currentReadTimeout = max(time.Nanosecond, min(currentReadTimeout, time.Until(overloadDeadline)))
+			}
 			if !missingReasoningDeadline.IsZero() {
 				currentReadTimeout = min(currentReadTimeout, time.Until(missingReasoningDeadline))
 				if currentReadTimeout <= 0 {
@@ -1157,6 +1189,14 @@ readLoop:
 			}
 		}
 		markClientRequestCanceled()
+		settlingOverload := false
+		if len(pendingOverload) > 0 && (readErr != nil || !json.Valid(message)) {
+			message = pendingOverload
+			pendingOverload = nil
+			readErr = nil
+			settlingOverload = true
+			lease.MarkBroken()
+		}
 		synthesizedParameterFailure := false
 		if readErr != nil && !missingReasoningDeadline.IsZero() {
 			// A client cancellation interrupts the wait, not the outstanding
@@ -1208,6 +1248,13 @@ readLoop:
 				continue
 			}
 			lease.MarkBroken()
+			billing.classifyReadFailure(c, readErr, clientDisconnected)
+			readStart := OpenAIAttemptEvents(c)
+			defer func() {
+				if !readSidecar {
+					auditOpenAIReadFailure(c, account, readStart, "", billing.wsDiagnostic(responseID, usage))
+				}
+			}()
 			closeStatus, closeReason := summarizeOpenAIWSReadCloseError(readErr)
 			logOpenAIWSModeInfo(
 				"read_fail account_id=%d conn_id=%s wrote_downstream=%v close_status=%s close_reason=%s cause=%s payload_bytes=%d events=%d token_events=%d terminal_events=%d buffered_pending=%d buffered_flushed=%d first_event=%s last_event=%s",
@@ -1263,6 +1310,16 @@ readLoop:
 		}
 
 		eventType, eventResponseID, responseField := parseOpenAIWSEventEnvelope(message)
+		if len(pendingOverload) > 0 && responseID != "" && eventResponseID != "" && eventResponseID != responseID {
+			// A late result from another turn cannot authorize a debit or a retry.
+			lease.MarkBroken()
+			billing.uncertain = true
+			overloadConflict = true
+			message = pendingOverload
+			pendingOverload = nil
+			settlingOverload = true
+			eventType, eventResponseID, responseField = parseOpenAIWSEventEnvelope(message)
+		}
 		ack, interruptErr := interruptState.observe(message, eventType, eventResponseID)
 		if interruptErr != nil {
 			if terminalEventCount > 0 {
@@ -1284,7 +1341,7 @@ readLoop:
 			}
 			continue
 		}
-		if clientDisconnected && missingReasoningDeadline.IsZero() && !interruptState.requested && interruptState.responseID != "" {
+		if clientDisconnected && missingReasoningDeadline.IsZero() && len(pendingOverload) == 0 && !interruptState.requested && interruptState.responseID != "" {
 			if raw := interruptState.automaticRequest(); len(raw) > 0 {
 				interruptReader.deadline = time.Time{}
 				if err := lease.WriteJSONWithContextTimeout(context.WithoutCancel(ctx), json.RawMessage(raw), s.openAIWSWriteTimeout()); err != nil {
@@ -1361,10 +1418,23 @@ readLoop:
 			message = restoreCodexToolNamesFromContext(c, message)
 		}
 		replayGuard.Observe(message, eventType)
+		if !settlingOverload {
+			billing.observe(message, eventType)
+		}
 		if openAIWSMessageShouldParseUsage(eventType, message) {
 			if observed := parseOpenAIWSResponseUsageWithObservation(message, usage); observed && !synthesizedParameterFailure {
 				usageObserved = true
 			}
+		}
+		if eventType == "error" && billing.overloaded && !settlingOverload && len(message) <= maxOpenAIErrorNormalizationBytes && len(pendingParameterError) == 0 {
+			if len(pendingOverload) == 0 {
+				pendingOverload = append([]byte(nil), message...)
+				overloadDeadline = time.Now().Add(openAIWSErrorSettlementTimeout)
+			}
+			continue
+		}
+		if isTerminalEvent && eventType != "response.failed" {
+			pendingOverload = nil
 		}
 		imageCounter.AddSSEData(message)
 		// 放在用量/图片计数之后：补进 terminal 的 item 已由 output_item.done 计过，
@@ -1646,7 +1716,7 @@ readLoop:
 				// Preserve the semantic capacity failure after output has committed.
 				// The generic WS fallback would otherwise overwrite it with a 502.
 				statusCode = http.StatusServiceUnavailable
-				errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", message, errMsg)
+				errMsg = s.recordOpenAIStreamBillingError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", message, errMsg, billing.wsDiagnostic(responseID, usage))
 			} else {
 				setOpsUpstreamError(c, statusCode, errMsg, "")
 			}
@@ -1742,6 +1812,13 @@ readLoop:
 		}
 
 		if isTerminalEvent {
+			if eventType == "response.failed" && (billing.overloaded || len(pendingOverload) > 0) {
+				evidence := message
+				if billing.overloaded && len(pendingOverload) > 0 && !isOpenAIUpstreamCapacityShedEvent(message) {
+					evidence = pendingOverload
+				}
+				s.recordOpenAIStreamBillingError(c, account, false, lease.HandshakeHeader("x-request-id"), "ws_error", evidence, extractOpenAISSEErrorMessage(evidence), billing.wsDiagnostic(responseID, usage))
+			}
 			if !clientDisconnected {
 				markOpenAIWSClientVisibleFailure(c, eventType, message)
 			}
@@ -1875,5 +1952,8 @@ readLoop:
 		clientDisconnected,
 	)
 
+	if billing.overloaded && len(pendingOverload) > 0 {
+		return partialResultWithUsage(), errors.New("upstream websocket overloaded")
+	}
 	return resultWithUsage(), nil
 }

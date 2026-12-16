@@ -1069,6 +1069,26 @@ func TestOpenAIGatewayService_OAuthLegacy_GroupForceOpenAIFastInjectsMissingTier
 	require.Equal(t, OpenAIFastTierPriority, *result.ServiceTier)
 }
 
+// The background Tibo probe has its own response. It must not consume the
+// single business stream or overwrite the request under test.
+type oauthLegacyFilterUpstream struct {
+	business *httpUpstreamRecorder
+}
+
+func (u *oauthLegacyFilterUpstream) Do(req *http.Request, proxy string, id int64, concurrency int) (*http.Response, error) {
+	if probe, _ := req.Context().Value(codexProbePreparedKey{}).(bool); probe {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return cookieWSHTTPResponse("True"), nil
+	}
+	return u.business.Do(req, proxy, id, concurrency)
+}
+
+func (u *oauthLegacyFilterUpstream) DoWithTLS(req *http.Request, proxy string, id int64, concurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxy, id, concurrency)
+}
+
 func TestOpenAIGatewayService_OAuthLegacy_GroupForceStillHonorsGlobalFilter(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
@@ -1083,7 +1103,7 @@ func TestOpenAIGatewayService_OAuthLegacy_GroupForceStillHonorsGlobalFilter(t *t
 	}}
 	svc := newOpenAIGatewayServiceWithSettings(t, openAIFastFilterPriorityPolicy())
 	svc.cfg = &config.Config{Gateway: config.GatewayConfig{ForceCodexCLI: false}}
-	svc.httpUpstream = upstream
+	svc.httpUpstream = &oauthLegacyFilterUpstream{business: upstream}
 	account := &Account{
 		ID: 123, Name: "acc", Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
 		Credentials: map[string]any{"access_token": "oauth-token", "chatgpt_account_id": "chatgpt-acc"},
@@ -1095,9 +1115,11 @@ func TestOpenAIGatewayService_OAuthLegacy_GroupForceStillHonorsGlobalFilter(t *t
 	})
 
 	result, err := svc.Forward(ctx, c, account, inputBody)
+	svc.openaiTiboProbeWG.Wait()
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	require.Len(t, upstream.requests, 1, "the filter must be checked on the business request")
 	require.False(t, gjson.GetBytes(upstream.lastBody, "service_tier").Exists())
 	require.Nil(t, result.ServiceTier)
 }

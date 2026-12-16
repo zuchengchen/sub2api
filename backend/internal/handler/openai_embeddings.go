@@ -123,6 +123,8 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	}
 	defer inflightDone()
 
+	var overloadWait openAIOverloadWaitBudget
+	c.Request = c.Request.WithContext(overloadWait.Bind(c.Request.Context()))
 	profitVetoCount := 0
 	failedAccountIDs := make(map[int64]struct{})
 	var lastFailoverErr *service.UpstreamFailoverError
@@ -137,6 +139,11 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 	embPricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(channelMapping.WithAstraSchedulingModel(embPricingCtx, service.PlatformOpenAI, reqModel))
 
+	forwardBody, bodyModel := body, reqModel
+	if rewrite, mapped := channelMapping.OpenAITextBodyMapping(service.PlatformOpenAI, reqModel); rewrite {
+		bodyModel = mapped
+		forwardBody = h.gatewayService.ReplaceModelInBody(body, bodyModel)
+	}
 	for {
 		selection, _, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
 			service.WithPublicModelSupportMiss404(c.Request.Context()),
@@ -209,22 +216,32 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 			return
 		}
 
+		_, target := service.ResolveOpenAIEmbeddingsModels(account, bodyModel, "")
+		pressureRoute := overloadResolvedTarget(apiKey.GroupID, account, target, "embeddings")
+		if reselect, ok := h.admitOverload(c.Request.Context(), pressureRoute, apiKey.UserID, &overloadWait, accountReleaseFunc, reqLog); !ok {
+			h.overloadTimeout(c, streamStarted, false)
+			return
+		} else if reselect {
+			continue
+		}
+
+		attemptStart := service.OpenAIAttemptEvents(c)
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()
-
-		forwardBody := body
-		if rewrite, bodyModel := channelMapping.OpenAITextBodyMapping(service.PlatformOpenAI, reqModel); rewrite {
-			forwardBody = h.gatewayService.ReplaceModelInBody(body, bodyModel)
-		}
 		writerSizeBeforeForward := c.Writer.Size()
 		result, err := func() (*service.OpenAIForwardResult, error) {
-			defer func() {
-				if accountReleaseFunc != nil {
-					accountReleaseFunc()
-				}
-			}()
+			if accountReleaseFunc != nil {
+				defer accountReleaseFunc()
+			}
+			if blocked := overloadWait.Denied(c.Request.Context()); blocked != nil {
+				return nil, blocked
+			}
+			if err := c.Request.Context().Err(); err != nil {
+				return nil, err
+			}
 			return h.gatewayService.ForwardEmbeddings(c.Request.Context(), c, account, forwardBody, "")
 		}()
+		h.pressure.result(c, attemptStart, pressureRoute, account, result, err)
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
@@ -241,7 +258,6 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					h.handleFailoverExhausted(c, failoverErr, true)
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)
 				if failoverClientGone(c) {
 					reqLog.Info("openai_embeddings.failover_aborted_client_disconnected",
 						zap.Int64("account_id", account.ID),
@@ -249,13 +265,20 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 					)
 					return
 				}
+				if failoverErr.ShouldReportAccountScheduleFailure() {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)
+				}
+				// Embeddings only switches accounts. Never retry the same key,
+				// even when a generic failover marks it retryable.
+				if switchCount >= maxAccountSwitches || !overloadWait.switchAllowed(c.Request.Context(), account, failoverErr) {
+					if !failoverClientGone(c) {
+						h.handleFailoverExhausted(c, failoverErr, false)
+					}
+					return
+				}
 				h.gatewayService.RecordOpenAIAccountSwitch()
 				failedAccountIDs[account.ID] = struct{}{}
 				lastFailoverErr = failoverErr
-				if switchCount >= maxAccountSwitches {
-					h.handleFailoverExhausted(c, failoverErr, false)
-					return
-				}
 				switchCount++
 				switchFields := appendUpstreamRetryAfterField([]zap.Field{
 					zap.Int64("account_id", account.ID),
@@ -265,6 +288,9 @@ func (h *OpenAIGatewayHandler) Embeddings(c *gin.Context) {
 				}, failoverErr)
 				reqLog.Warn("openai_embeddings.upstream_failover_switching", switchFields...)
 				continue
+			}
+			if failoverClientGone(c) {
+				return
 			}
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), false, nil, err)
 			if c.Writer.Size() == writerSizeBeforeForward {

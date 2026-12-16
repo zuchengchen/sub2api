@@ -11,6 +11,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/group"
+	"github.com/Wei-Shaw/sub2api/ent/usersubscription"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -457,14 +458,8 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 }
 
 func (r *groupRepository) Delete(ctx context.Context, id int64) error {
-	_, err := r.client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx)
-	if err != nil {
-		return translatePersistenceError(err, service.ErrGroupNotFound, nil)
-	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventGroupChanged, nil, &id, nil); err != nil {
-		logger.LegacyPrintf("repository.group", "[SchedulerOutbox] enqueue group delete failed: group=%d err=%v", id, err)
-	}
-	return nil
+	_, err := r.DeleteCascade(ctx, id)
+	return err
 }
 
 func (r *groupRepository) List(ctx context.Context, params pagination.PaginationParams) ([]service.Group, *pagination.PaginationResult, error) {
@@ -871,6 +866,14 @@ func (r *groupRepository) DeleteCascadeIfEmpty(ctx context.Context, id int64) ([
 }
 
 func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEmpty bool) ([]int64, error) {
+	result, err := r.DeleteCascadeReviewed(ctx, id, requireEmpty, nil)
+	if err != nil {
+		return nil, err
+	}
+	return result.SubscriptionUsers, nil
+}
+
+func (r *groupRepository) DeleteCascadeReviewed(ctx context.Context, id int64, requireEmpty bool, confirmation *service.GroupDeleteConfirmation) (*service.GroupDeletion, error) {
 	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
 	// 同时保证级联删除的原子性。
 	tx, err := r.client.Tx(ctx)
@@ -886,18 +889,28 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 	}
 	// err 为 dbent.ErrTxStarted 时，复用当前 client 参与同一事务。
 
-	// Lock the group row to avoid concurrent writes while we cascade.
-	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	// Take every group lock in the same ID order as lockLiveGroups, before
+	// locking subscriptions or keys. A key moving to a fallback referrer can
+	// already hold that group FOR SHARE while waiting for the key itself.
+	rows, err := exec.QueryContext(ctx, `SELECT id, platform FROM groups
+		WHERE deleted_at IS NULL AND (id = $1 OR fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+		ORDER BY id FOR UPDATE`, id)
 	if err != nil {
 		return nil, err
 	}
-	var lockedID int64
-	var subscriptionType string
-	if rows.Next() {
-		if err := rows.Scan(&lockedID, &subscriptionType); err != nil {
+	var lockedIDs []int64
+	var platform string
+	var found bool
+	for rows.Next() {
+		var lockedID int64
+		var lockedPlatform string
+		if err := rows.Scan(&lockedID, &lockedPlatform); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		lockedIDs = append(lockedIDs, lockedID)
+		if lockedID == id {
+			platform, found = lockedPlatform, true
 		}
 	}
 	if err := rows.Close(); err != nil {
@@ -906,10 +919,13 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if lockedID == 0 {
+	if !found {
 		return nil, service.ErrGroupNotFound
 	}
 	if requireEmpty {
+		if !service.IsGroupBindableInSimpleMode(&service.Group{Platform: platform}) {
+			return nil, service.ErrGroupNotFound
+		}
 		var hasAccount bool
 		if err := scanSingleRow(ctx, exec, `SELECT EXISTS (
 			SELECT 1 FROM account_groups ag
@@ -923,6 +939,36 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		}
 	}
 
+	// Billing locks subscriptions by ID before touching API keys. A UNION
+	// plan cannot guarantee the order its CTEs execute. Lock the existing
+	// rows first, including expired subscriptions that could be renewed.
+	if _, err := txClient.UserSubscription.Query().Where(usersubscription.GroupIDEQ(id), usersubscription.DeletedAtIsNil()).
+		Order(dbent.Asc(usersubscription.FieldID)).ForUpdate().IDs(ctx); err != nil {
+		return nil, err
+	}
+
+	result, err := groupDeleteSnapshot(ctx, exec, id, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := result.Impact.Validate(confirmation); err != nil {
+		return &service.GroupDeletion{Impact: result.Impact}, err
+	}
+
+	// READ COMMITTED can reveal a fallback assignment committed while the
+	// first SELECT waited. Never take another group lock after a key lock,
+	// or silently accept a different scope on the caller's behalf.
+	var newReferrer bool
+	if err := scanSingleRow(ctx, exec, `SELECT EXISTS (
+		SELECT 1 FROM groups WHERE deleted_at IS NULL AND id <> ALL($2)
+			AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+	)`, []any{id, pq.Array(lockedIDs)}, &newReferrer); err != nil {
+		return nil, err
+	}
+	if newReferrer {
+		return &service.GroupDeletion{Impact: result.Impact}, service.ErrGroupDeleteImpactChanged
+	}
+
 	// Ent implements Delete as a soft delete, so PostgreSQL ON DELETE SET NULL
 	// does not fire. Clear both fallback references while the target is locked
 	// and retain the affected IDs for scheduler invalidation in this transaction.
@@ -934,10 +980,10 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 				ELSE fallback_group_id_on_invalid_request
 			END,
 			updated_at = NOW()
-		WHERE id <> $1
+		WHERE id <> $1 AND id = ANY($2)
 		  AND deleted_at IS NULL
 		  AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
-		RETURNING id`, id)
+		RETURNING id`, id, pq.Array(lockedIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -957,32 +1003,27 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		return nil, err
 	}
 
+	// A group can change from subscription to standard without removing
+	// its subscriptions. Invalidate exactly the rows affected by this delete.
+	rows, err = exec.QueryContext(ctx, `UPDATE user_subscriptions SET deleted_at = NOW()
+		WHERE group_id = $1 AND deleted_at IS NULL RETURNING user_id`, id)
+	if err != nil {
+		return nil, err
+	}
 	var affectedUserIDs []int64
-	if subscriptionType == service.SubscriptionTypeSubscription {
-		// 只查询未软删除的订阅，避免通知已取消订阅的用户
-		rows, err := exec.QueryContext(ctx, "SELECT user_id FROM user_subscriptions WHERE group_id = $1 AND deleted_at IS NULL", id)
-		if err != nil {
+	for rows.Next() {
+		var userID int64
+		if err := rows.Scan(&userID); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		for rows.Next() {
-			var userID int64
-			if scanErr := rows.Scan(&userID); scanErr != nil {
-				_ = rows.Close()
-				return nil, scanErr
-			}
-			affectedUserIDs = append(affectedUserIDs, userID)
-		}
-		if err := rows.Close(); err != nil {
-			return nil, err
-		}
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-
-		// 软删除订阅：设置 deleted_at 而非硬删除
-		if _, err := exec.ExecContext(ctx, "UPDATE user_subscriptions SET deleted_at = NOW() WHERE group_id = $1 AND deleted_at IS NULL", id); err != nil {
-			return nil, err
-		}
+		affectedUserIDs = append(affectedUserIDs, userID)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
 	// 2. Remove the group id from user_allowed_groups join table.
@@ -1047,7 +1088,8 @@ func (r *groupRepository) deleteCascade(ctx context.Context, id int64, requireEm
 		}
 	}
 
-	return affectedUserIDs, nil
+	result.SubscriptionUsers = affectedUserIDs
+	return result, nil
 }
 
 type groupAccountCounts struct {

@@ -37,6 +37,9 @@ type Usage struct {
 }
 
 type RelayResult struct {
+	// InterruptedTurn contains only validated, not-yet-finalized counters.
+	// Usage is cumulative across finalized turns and must never be used here.
+	InterruptedTurn       *RelayTurnResult
 	RequestModel          string
 	ResponseModel         string
 	ResponseModelConflict bool
@@ -74,6 +77,8 @@ type RelayExit struct {
 }
 
 type RelayOptions struct {
+	// Called after settling the previous turn and before parsing this event.
+	OnTurnEvent                     func(event string, payload []byte)
 	WriteTimeout                    time.Duration
 	IdleTimeout                     time.Duration
 	UpstreamDrainTimeout            time.Duration
@@ -110,6 +115,7 @@ type RelayTraceEvent struct {
 }
 
 type relayState struct {
+	onTurnEvent             func(string, []byte)
 	usage                   Usage
 	turnUsage               Usage
 	turnWroteDownstream     atomic.Bool
@@ -121,6 +127,7 @@ type relayState struct {
 	lastResponseServiceTier string
 	responseConflict        bool
 	terminalEventType       string
+	terminalMetered         bool
 	firstTokenMs            *int
 	turnTimingByID          map[string]*relayTurnTiming
 	activeTurn              *relayTurnTiming
@@ -193,7 +200,7 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, observeFirstOutput: options.ObserveFirstOutput}
+	state := &relayState{onTurnEvent: options.OnTurnEvent, requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent, observeFirstOutput: options.ObserveFirstOutput}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -391,6 +398,17 @@ func Relay(
 	<-upstreamDone
 
 	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, nowFn()))
+	if relayUsageHasTokens(state.turnUsage) {
+		partial := &RelayTurnResult{RequestModel: state.currentRequestModel(), RequestID: openAIWSRelayActiveTurnID(state), Usage: state.turnUsage, TerminalEventType: "response.incomplete"}
+		if timing := state.activeTurn; timing != nil {
+			partial.StartedAt = timing.startAt
+			partial.Duration = max(0, nowFn().Sub(timing.startAt))
+			partial.ResponseModel = relayTurnResponseModel(timing)
+			partial.ResponseModelConflict = timing.responseModelConflict
+			partial.FirstTokenMs = openAIWSRelayCloneIntPtr(timing.firstTokenMs)
+		}
+		result.InterruptedTurn = partial
+	}
 	enrichResult(&result, state, nowFn().Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
@@ -609,8 +627,16 @@ func runUpstreamToClient(
 		switch msgType {
 		case coderws.MessageText:
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			if isRepeatedMeteredRelayTerminal(state, payload, eventType) {
+				// Preserve the passthrough wire, but do not feed the next turn's
+				// billing observer or accumulate these counters a second time.
+				break
+			}
 			if shouldFinalizePendingBareError(state, payload, eventType) {
 				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
+			}
+			if state.onTurnEvent != nil {
+				state.onTurnEvent(eventType, payload)
 			}
 			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
@@ -650,6 +676,11 @@ func runUpstreamToClient(
 			beforeClientWrite(msgType, payload)
 		}
 		writeErr := writeClient(msgType, payload)
+		if writeErr == nil && state != nil {
+			// The terminal callback can immediately admit another create. Publish
+			// this turn's write first so it cannot overwrite the next turn's reset.
+			state.turnWroteDownstream.Store(true)
+		}
 		if afterClientWrite != nil {
 			afterClientWrite(msgType, payload, writeErr)
 		}
@@ -666,9 +697,6 @@ func runUpstreamToClient(
 			return
 		}
 		wroteDownstream = true
-		if state != nil {
-			state.turnWroteDownstream.Store(true)
-		}
 		if afterWriteClient != nil {
 			afterWriteClient(msgType, payload)
 		}
@@ -815,19 +843,51 @@ func observeUpstreamMessage(
 	}
 	observeRelayTurnResponseServiceTier(turnTiming, firstRelayResponseServiceTier(message))
 	state.terminalEventType = eventType
+	if observed.responseID == "" && (eventType == "response.failed" || eventType == "error" || relayUsageHasTokens(state.turnUsage)) {
+		// An earlier response.created may be the only frame with the real ID.
+		// Never reuse a prior completed turn's ID as a continuation anchor.
+		observed.responseID = openAIWSRelayActiveTurnID(state)
+		if observed.responseID == "" {
+			observed.responseModel = firstRelayResponseModel(message)
+			observed.responseServiceTier = firstRelayResponseServiceTier(message)
+		}
+	}
 	if eventType == "error" {
 		// Some Responses servers emit error immediately before response.failed.
 		// Defer turn settlement so the authoritative failed usage can replace
 		// this fallback instead of billing both terminal frames.
-		if observed.responseID == "" {
-			observed.responseID = openAIWSRelayActiveTurnID(state)
-		}
 		pending := observed
 		state.pendingBareError = &pending
 		return observed
 	}
+	if observed.responseID == "" && eventType != "response.failed" && state.pendingBareError != nil && !relayUsageHasTokens(state.turnUsage) {
+		// An unmetered anonymous terminal is ignored. It must not silently
+		// discard a pending bare failure that would otherwise be reported.
+		return finalizePendingBareError(state, now)
+	}
 	state.pendingBareError = nil
 	return finalizeObservedRelayTerminal(state, observed, now)
+}
+
+func relayWireTerminalID(payload []byte) string {
+	for _, field := range gjson.GetManyBytes(payload, "response.id", "response_id", "id") {
+		if id := strings.TrimSpace(field.String()); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func isRepeatedMeteredRelayTerminal(state *relayState, payload []byte, eventType string) bool {
+	if state == nil || !state.terminalMetered || !isTerminalEvent(eventType) ||
+		state.hasUnfinishedTurn() || state.pendingBareError != nil || relayUsageHasTokens(state.turnUsage) {
+		return false
+	}
+	// Some peers emit both completed and done. With no new admission,
+	// active response or progress, only two distinct IDs identify separate
+	// turns. Identical counters alone never imply a duplicate.
+	id := relayWireTerminalID(payload)
+	return id == "" || state.lastResponseID == "" || id == state.lastResponseID
 }
 
 func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType string) bool {
@@ -838,7 +898,13 @@ func shouldFinalizePendingBareError(state *relayState, payload []byte, eventType
 	if eventType == "" || eventType == "error" || eventType == "response.failed" {
 		return false
 	}
-	if isTerminalEvent(eventType) || eventType == "response.created" {
+	if isTerminalEvent(eventType) {
+		id := relayWireTerminalID(payload)
+		// A sparse authoritative terminal may omit the ID as well as the
+		// counters. Settle the held error separately only for a distinct ID.
+		return id != "" && id != state.pendingBareError.responseID
+	}
+	if eventType == "response.created" {
 		return true
 	}
 	// Auxiliary provider frames may be interleaved between error and its
@@ -865,6 +931,7 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 		return observedUpstreamEvent{}
 	}
 	observed.usage = finalizeRelayTurnUsage(state)
+	state.terminalMetered = relayUsageHasTokens(observed.usage)
 	observed.terminal = true
 	responseID := strings.TrimSpace(observed.responseID)
 	if responseID != "" {
@@ -885,7 +952,17 @@ func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamE
 			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 		}
 	} else {
-		state.consumePendingTurnStartedAt()
+		startedAt := state.consumePendingTurnStartedAt()
+		if state.terminalMetered {
+			state.lastResponseID = ""
+			state.lastResponseModel = observed.responseModel
+			state.lastResponseServiceTier = observed.responseServiceTier
+			state.responseConflict = false
+			if !startedAt.IsZero() {
+				observed.startedAt = startedAt
+				observed.duration = max(0, now.Sub(startedAt))
+			}
+		}
 		openAIWSRelayDiscardActiveTurnTiming(state)
 	}
 	return observed
@@ -900,7 +977,8 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
+	if responseID == "" && !relayUsageHasTokens(observed.usage) &&
+		strings.TrimSpace(observed.eventType) != "error" && strings.TrimSpace(observed.eventType) != "response.failed" {
 		return
 	}
 	requestModel := ""

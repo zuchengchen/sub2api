@@ -20,11 +20,12 @@ import (
 // This view exists only during the actual fresh dial, after HeadersFactory.
 // It must never be stored in the registry or in a delayed prewarm snapshot.
 type openAIWSFreshDialInfo struct {
-	native  bool
-	Request openAIWSAcquireRequest
-	Headers http.Header
-	Config  *config.Config
-	Dialer  openAIWSClientDialer
+	native          bool
+	credentialOwner *Account
+	Request         openAIWSAcquireRequest
+	Headers         http.Header
+	Config          *config.Config
+	Dialer          openAIWSClientDialer
 }
 
 type openAIWSFreshDialHook func(context.Context, openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error)
@@ -41,6 +42,23 @@ func (s *OpenAIGatewayService) getOpenAIWSEdgeBackoff() *openAIWSEdgeBackoff {
 	return s.openaiWSEdgeBackoff
 }
 
+// The socket pool and the dial registry must agree on the authenticated
+// group. A genuinely ungrouped key has neither a group FK nor a group object.
+// An ambiguous identity cannot authorize reuse or local handshake suppression.
+func openAIWSEffectiveGroupID(key *APIKey) (int64, bool) {
+	if key == nil {
+		return 0, false
+	}
+	if key.GroupID != nil {
+		id := *key.GroupID
+		return id, id > 0 && (key.Group == nil || key.Group.ID == id)
+	}
+	if key.Group != nil {
+		return key.Group.ID, key.Group.ID > 0
+	}
+	return 0, true
+}
+
 // HTTP-originated requests must already permit a safe fallback. Native callers
 // must check bridge eligibility after the dial and return a retry hint otherwise.
 // Capture only authenticated numeric scope and the resolved model, never
@@ -49,13 +67,11 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 	if s == nil || !eligibleHTTPFallback || apiKey == nil || apiKey.ID <= 0 || apiKey.UserID <= 0 || strings.TrimSpace(finalModel) == "" {
 		return nil
 	}
-	userID, apiKeyID, groupID := apiKey.UserID, apiKey.ID, int64(0)
-	if apiKey.GroupID != nil {
-		groupID = *apiKey.GroupID
-		if groupID < 0 {
-			return nil
-		}
+	groupID, ok := openAIWSEffectiveGroupID(apiKey)
+	if !ok {
+		return nil
 	}
+	userID, apiKeyID := apiKey.UserID, apiKey.ID
 	return func(ctx context.Context, info openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -69,12 +85,19 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		if err != nil || owner == nil || !owner.IsOpenAIOAuth() {
 			return nil, nil // missing attribution must not deny an existing path
 		}
+		if actual := info.credentialOwner; actual != nil && actual != owner {
+			if !sameOpenAIModelAttemptRoute(owner, actual) || !openAIInferenceBearerMatches(actual, info.Headers) {
+				return nil, nil
+			}
+			owner = actual
+		}
 		key, ok := openAIWSEdgeDialKey(ctx, info, owner, userID, apiKeyID, groupID, finalModel)
 		if !ok {
 			return nil, nil
 		}
 		registry := s.getOpenAIWSEdgeBackoff()
-		lease, bypass, wait := registry.acquire(ctx, key, time.Now(), info.native)
+		var decision OpenAIWSRecoveryDetail
+		lease, bypass, wait := registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
 		if wait != nil {
 			// Bound the wait once per acquire. A timeout or a still-pending
 			// confirmation never authorizes fallback on a single strike.
@@ -84,12 +107,17 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-timer.C:
+				decision.Cause = OpenAIWSEdgeConfirmationTimeout
 			case <-wait:
-				lease, bypass, wait = registry.acquire(ctx, key, time.Now(), info.native)
+				lease, bypass, wait = registry.acquireForDial(ctx, key, time.Now(), info.native, &decision)
+				if wait != nil {
+					decision.Cause = OpenAIWSEdgeConfirmationPending
+				}
 			}
 			if wait != nil {
 				recordOpenAIWSRecoveryEvent("backoff")
-				return nil, openAIWSNativeEdgeBackoffError()
+				decision.BridgeDenied = "confirmation_required"
+				return nil, openAIWSNativeEdgeBackoffError(&decision)
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -98,7 +126,7 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		}
 		if bypass {
 			recordOpenAIWSRecoveryEvent("backoff")
-			return nil, errOpenAIWSEdgeBackoff
+			return nil, &openAIWSEdgeBlocked{detail: &decision}
 		}
 		if lease != nil && lease.probe {
 			recordOpenAIWSRecoveryEvent("probe")
@@ -146,12 +174,18 @@ func openAIWSEdgeDialKey(ctx context.Context, info openAIWSFreshDialInfo, owner 
 		}
 		egress = hashOpenAIWSEdgeDialParts("explicit-proxy", proxyURL)
 	}
+	// A reauthorization may leave the bearer unchanged. Never carry a
+	// denial or an in-flight probe into another credential revision.
+	revision := openAICredentialAttemptDigest(owner)
+	if revision == ([sha256.Size]byte{}) {
+		return openAIWSEdgeBackoffKey{}, false
+	}
 	return makeOpenAIWSEdgeBackoffKey(openAIWSEdgeBackoffScope{
 		AccountID: req.Account.ID, CredentialOwnerID: owner.ID,
 		CredentialNamespace: hashOpenAIWSEdgeDialParts(owner.Platform, owner.Type, owner.GetChatGPTAccountID(), owner.GetChatGPTUserID(), owner.GetCredential("client_id"), owner.GetCredential(openAIAuthModeCredentialKey), owner.GetCredential(openAIAuthModeLegacyCredentialKey)),
 		UserID:              userID, APIKeyID: apiKeyID, GroupID: groupID,
 		Egress: egress, Target: hashOpenAIWSEdgeDialParts(target.String(), strings.TrimSpace(model)),
-		CredentialGeneration: hashOpenAIWSEdgeDialParts(authorization, info.Headers.Get("Cookie"), info.Headers.Get("Chatgpt-Account-Id")),
+		CredentialGeneration: hashOpenAIWSEdgeDialParts(string(revision[:]), authorization, info.Headers.Get("Cookie"), info.Headers.Get("Chatgpt-Account-Id")),
 		Transport:            transport,
 	})
 }

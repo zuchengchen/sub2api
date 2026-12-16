@@ -1161,6 +1161,7 @@ func (s *adminServiceImpl) DeleteGroupIfEmpty(ctx context.Context, id int64) err
 
 func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmpty bool) error {
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		requireEmpty = true
 		group, err := s.groupRepo.GetByIDLite(ctx, id)
 		if err != nil {
 			return err
@@ -1191,7 +1192,11 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 	if err != nil {
 		return err
 	}
-	// 注意：user_group_rate_multipliers 表通过外键 ON DELETE CASCADE 自动清理
+	s.invalidateDeletedGroup(ctx, id, affectedUserIDs, groupKeys)
+	return nil
+}
+
+func (s *adminServiceImpl) invalidateDeletedGroup(ctx context.Context, id int64, affectedUserIDs []int64, groupKeys []string) {
 
 	// 事务成功后，异步失效受影响用户的订阅缓存
 	if len(affectedUserIDs) > 0 && s.billingCacheService != nil {
@@ -1207,12 +1212,12 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 		}()
 	}
 	if s.authCacheInvalidator != nil {
+		cacheCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		for _, key := range groupKeys {
-			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, key)
+			s.authCacheInvalidator.InvalidateAuthCacheByKey(cacheCtx, key)
 		}
 	}
-
-	return nil
 }
 
 func (s *adminServiceImpl) GetGroupAPIKeys(ctx context.Context, groupID int64, page, pageSize int) ([]APIKey, int64, error) {

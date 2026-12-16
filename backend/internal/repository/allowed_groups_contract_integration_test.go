@@ -120,6 +120,13 @@ func TestGroupRepository_DeleteCascade_PreservesApiKeyGroupID(t *testing.T) {
 	require.NoError(t, apiKeyRepo.Create(ctx, key))
 
 	_, err = groupRepo.DeleteCascade(ctx, targetGroup.ID)
+	require.ErrorIs(t, err, service.ErrGroupDeleteConfirmationRequired)
+	impact, err := groupRepo.GroupDeleteImpact(ctx, targetGroup.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, impact.KeyCount)
+	_, err = groupRepo.DeleteCascadeReviewed(ctx, targetGroup.ID, false, &service.GroupDeleteConfirmation{
+		Confirm: true, GroupID: targetGroup.ID, ImpactToken: impact.ImpactToken,
+	})
 	require.NoError(t, err)
 
 	// Deleted group should be hidden by default queries (soft-delete semantics).

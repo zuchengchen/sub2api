@@ -795,6 +795,17 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 
 	var replayGuard openAIResponseReplayGuard
 	finalResponse, usage, acc, prior, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, &replayGuard)
+	if err != nil || finalResponse == nil {
+		cause := err
+		if cause == nil {
+			cause = ErrOpenAIUpstreamStreamTruncated
+		}
+		defer prior.billing.beginReadFailure(c, account, requestID, cause, false, nil)()
+	}
+	if prior.billing.overloaded || prior.billing.confirmedInterruption() {
+		usage = prior.billing.metered
+	}
+
 	partialResult := func() *OpenAIForwardResult {
 		responseID := ""
 		if finalResponse != nil {
@@ -859,7 +870,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		if replayGuard.CanReplay(c) && shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
+		message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payload, message, prior.billing.diagnostic(false))
 		if isOpenAIModelUnavailableTerminalEvent(payload) {
 			s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorMessages)
 			return partialResult(), fmt.Errorf("upstream model unavailable")
@@ -1086,7 +1097,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	}
 	var timeoutCh <-chan time.Time
 	var timeoutTimer *time.Timer
+	var settlingOverload bool
 	resetTimeout := func() {
+		if settlingOverload {
+			return
+		}
 		if streamInterval <= 0 {
 			return
 		}
@@ -1256,6 +1271,18 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					// A following response.failed can carry authoritative usage.
 					// Keep the bare event private until terminal/EOF before deciding.
 					pendingBareError = response
+					if prior.billing.overloaded && !settlingOverload {
+						// A bare error must not hold a buffered request indefinitely, even
+						// when no ordinary idle timeout is configured or pings continue.
+						settlingOverload = true
+						limit := openAIWSErrorSettlementTimeout
+						if streamInterval > 0 {
+							limit = min(limit, streamInterval)
+						}
+						stopTimeout()
+						timeoutTimer = time.NewTimer(limit)
+						timeoutCh = timeoutTimer.C
+					}
 					continue
 				}
 				outputSlots.fillTerminalOutput(event.Type, response)
@@ -1282,7 +1309,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, prior, fmt.Errorf("stream data interval timeout")
+			return nil, usage, acc, prior, fmt.Errorf("stream data interval timeout: %w", context.DeadlineExceeded)
 		}
 	}
 }
@@ -1338,6 +1365,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	terminalEventType := ""
 	var pendingBareParameterError []byte
 	settlingBareParameterError := false
+	billing := newOpenAIOverloadBilling(account)
+	var overloadTimer *time.Timer
+	var overloadClosed chan struct{}
+	defer func() {
+		if overloadTimer != nil && !overloadTimer.Stop() {
+			<-overloadClosed
+		}
+	}()
 	searchCount := 0
 	streamSearchSeen := make(map[string]struct{})
 	countSearch := account != nil && account.IsGrok()
@@ -1361,7 +1396,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
+		if billing.overloaded && billing.skipEstimate() {
+			return nil
+		}
+		if billing.overloaded || billing.confirmedInterruption() {
+			usage = billing.metered
+		}
 		out := &OpenAIForwardResult{
+			SkipFailureBilling:            billing.skipEstimate(),
 			RequestID:                     requestID,
 			UpstreamHeaders:               resp.Header,
 			ResponseID:                    responseID,
@@ -1416,6 +1458,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		rawPayload := []byte(payload)
 		rawEventType := effectiveOpenAISSEEventType(rawPayload, "")
 		replayGuard.Observe(rawPayload, rawEventType)
+		if !settlingBareParameterError {
+			billing.observe(rawPayload, rawEventType)
+			if billing.effectiveOutput {
+				replayGuard.progressed = true
+			}
+		}
 		s.parseSSEUsageBytesWithType(rawPayload, rawEventType, &usage)
 		payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 		if firstTokenMs == nil && openAIStreamDataStartsClientOutput(payload, rawEventType) {
@@ -1429,16 +1477,29 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 
 		var event apicompat.ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &event); err != nil {
-			logger.L().Warn("openai messages stream: failed to parse event",
-				zap.Error(err),
-				zap.String("request_id", requestID),
-			)
-			return false
+			if billing.overloaded && (rawEventType == "error" || rawEventType == "response.failed") {
+				event = apicompat.ResponsesStreamEvent{Type: rawEventType}
+			} else {
+				if !gjson.ValidBytes(rawPayload) {
+					billing.uncertain = true
+				}
+				logger.L().Warn("openai messages stream: failed to parse event",
+					zap.Error(err),
+					zap.String("request_id", requestID),
+				)
+				return false
+			}
 		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
 
 		eventType := strings.TrimSpace(event.Type)
-		if !settlingBareParameterError && shouldStageOpenAICompatParameterError(account, rawPayload) {
+		stageOverload := eventType == "error" && billing.overloaded && len(rawPayload) <= 64*1024
+		if !settlingBareParameterError && (stageOverload || shouldStageOpenAICompatParameterError(account, rawPayload)) {
+			if stageOverload && overloadTimer == nil {
+				body := resp.Body
+				overloadClosed = make(chan struct{})
+				overloadTimer = time.AfterFunc(openAIWSErrorSettlementTimeout, func() { defer close(overloadClosed); _ = body.Close() })
+			}
 			pendingBareParameterError = append(pendingBareParameterError[:0], rawPayload...)
 			return false
 		}
@@ -1504,7 +1565,8 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					return true
 				}
 				s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, payloadBytes, message, resp, resp.Header, upstreamModel)
-				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
+				billing.terminal = "upstream_failure"
+				message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payloadBytes, message, billing.diagnostic(false))
 				if isOpenAIModelUnavailableTerminalEvent(payloadBytes) {
 					if !clientDisconnected {
 						s.writeOpenAIHTTPModelUnavailableTerminal(c, resp, openAIModelErrorMessages)
@@ -1629,6 +1691,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			payload := []byte(openAICompatPayloadWithEventType(frame.Data, frame.EventType))
 			eventType := effectiveOpenAISSEEventType(payload, frame.EventType)
 			replayGuard.Observe(payload, eventType)
+			billing.observe(payload, eventType)
+			if billing.effectiveOutput {
+				replayGuard.progressed = true
+			}
 			s.parseSSEUsageBytesWithType(payload, eventType, &usage)
 		}
 	}
@@ -1649,6 +1715,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if !clientOutputStarted && c.Request.Context().Err() != nil {
 			clientDisconnected = true
 		}
+		defer billing.beginReadFailure(c, account, requestID, ErrOpenAIUpstreamStreamTruncated, clientDisconnected, &usage)()
 		result := resultWithUsage()
 		if clientDisconnected || c.Request.Context().Err() != nil {
 			return result, fmt.Errorf("stream usage incomplete: missing terminal event")
@@ -1692,6 +1759,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			if settleBareParameterError() {
 				return finalizeStream()
 			}
+			defer billing.beginReadFailure(c, account, requestID, err, clientDisconnected, &usage)()
 			handleScanErr(err)
 			releaseHeld()
 			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
@@ -1778,6 +1846,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if settleBareParameterError() {
 					return finalizeStream()
 				}
+				defer billing.beginReadFailure(c, account, requestID, ev.err, clientDisconnected, &usage)()
 				handleScanErr(ev.err)
 				releaseHeld()
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
@@ -1801,6 +1870,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				continue
 			}
 			observeUnterminatedFrame(&parser)
+			defer billing.beginReadFailure(c, account, requestID, context.DeadlineExceeded, clientDisconnected, &usage)()
 			if clientDisconnected {
 				return resultWithUsage(), fmt.Errorf("stream usage incomplete after timeout")
 			}

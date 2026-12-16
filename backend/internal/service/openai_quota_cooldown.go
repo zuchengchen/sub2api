@@ -51,10 +51,16 @@ func openAIQuotaSignal(account *Account, status int, body []byte) (openAIUpstrea
 	if account == nil || !account.IsOpenAIOAuth() || status != http.StatusTooManyRequests {
 		return openAIUpstreamError{}, false
 	}
+	return openAIExplicitQuotaRejection(body)
+}
+
+// The provider error can distinguish exhausted quota from transient 429s
+// without making a compatible API key eligible for OAuth cooldown writes.
+func openAIExplicitQuotaRejection(body []byte) (openAIUpstreamError, bool) {
 	e, ok := normalizeOpenAIUpstreamError(body)
-	return e, ok && (e.StatusCode == 0 || e.StatusCode == status) &&
+	return e, ok && (e.StatusCode == 0 || e.StatusCode == http.StatusTooManyRequests) &&
 		(e.Code == string(OpenAIQuotaExhaustedReason) || e.Type == string(OpenAIQuotaExhaustedReason)) &&
-		!isOpenAIImageRateLimitError(status, body) && !isOpenAIRequestScopedCapacityShed("", body)
+		!isOpenAIImageRateLimitError(http.StatusTooManyRequests, body) && !isOpenAIRequestScopedCapacityShed("", body)
 }
 
 func openAIQuotaDeadline(e openAIUpstreamError, headers http.Header, now time.Time) (time.Time, bool) {

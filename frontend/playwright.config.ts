@@ -5,7 +5,7 @@ const baseURL = `http://127.0.0.1:${port}`
 
 export default defineConfig({
   testDir: './e2e',
-  testMatch: ['risk-control.spec.ts', 'guide.spec.ts', 'guide-admin.spec.ts', 'performance-optimization.spec.ts'],
+  testMatch: ['risk-control.spec.ts', 'guide.spec.ts', 'guide-admin.spec.ts', 'performance-optimization.spec.ts', 'group-recovery.spec.ts'],
   fullyParallel: false,
   workers: 1,
   retries: 0,

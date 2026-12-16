@@ -91,7 +91,9 @@ func nativeEdgeAttempt(t *testing.T, svc *OpenAIGatewayService, account *Account
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var admitted, observed, settled atomic.Int32
+	var relay *gin.Context
 	server, done := startPassthroughLifecycleServerWithHooks(t, ctx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+		relay = c
 		c.Set("api_key", &APIKey{ID: keyID, UserID: 902})
 		SetOpenAIClientTransport(c, OpenAIClientTransportWS)
 		return &OpenAIWSIngressHooks{
@@ -130,6 +132,24 @@ func nativeEdgeAttempt(t *testing.T, svc *OpenAIGatewayService, account *Account
 	}
 	select {
 	case err := <-done:
+		var failure *UpstreamFailoverError
+		if errors.As(err, &failure) && failure.WSRecovery != nil {
+			events := relay.MustGet(OpsUpstreamErrorsKey).([]*OpsUpstreamErrorEvent)
+			require.Len(t, events, 1)
+			ev := events[0]
+			require.Equal(t, failure.WSRecovery, ev.WSRecovery)
+			require.NotEmpty(t, ev.WSRecovery.BridgeDenied)
+			if failure.StatusCode == http.StatusForbidden {
+				require.Equal(t, "ws_dial_rejected", ev.Kind)
+				require.Equal(t, 403, ev.UpstreamStatusCode)
+				require.Equal(t, "ws_edge_handshake", ev.WSRecovery.Cause)
+			} else {
+				require.Equal(t, "ws_edge_backoff", ev.Kind)
+				require.Equal(t, "ws_recovery", ev.Stage)
+				require.Zero(t, ev.UpstreamStatusCode)
+				require.Equal(t, failure.WSRecovery.Cause, ev.Reason)
+			}
+		}
 		if len(ids) > 0 {
 			require.Equal(t, int32(len(ids)), settled.Load())
 			require.Equal(t, int32(len(ids)), observed.Load())
@@ -184,6 +204,18 @@ func TestOpenAIWSEdgeNativeDoesNotConvertPrewarmOrContinuation(t *testing.T) {
 				require.ErrorAs(t, nativeEdgeAttempt(t, svc, account, 901, nativeEdgeRequest), &failure)
 				require.Equal(t, OpenAIWSEdgeForbiddenReason, failure.Reason)
 				require.Equal(t, GatewayFailureScopeRequest, failure.Scope)
+				require.NotNil(t, failure.WSRecovery)
+				if i == 0 {
+					require.Equal(t, "confirmation_required", failure.WSRecovery.BridgeDenied)
+					require.Zero(t, failure.WSRecovery.RetryAfterMS)
+				} else {
+					require.Equal(t, "bridge_disabled", failure.WSRecovery.BridgeDenied)
+					require.Positive(t, failure.WSRecovery.RetryAfterMS)
+					require.Positive(t, failure.WSRecovery.RetryAfterSeconds(time.Now()))
+					if i == 2 {
+						require.Equal(t, OpenAIWSEdgeCooldown, failure.WSRecovery.Cause)
+					}
+				}
 			}
 			require.Equal(t, int32(2), dials.Load())
 			svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
@@ -251,7 +283,7 @@ func TestOpenAIWSEdgeNativeReusesCompatibleSocketsBeforeBackoff(t *testing.T) {
 	c, _ := httpBridgeContext("synthetic")
 	scope := func(user, key, group int64, proxy string) string {
 		c.Set("api_key", &APIKey{ID: key, UserID: user, GroupID: &group})
-		return openAIWSOAuthReuseScope(c, account, "wss://fixture.invalid/responses", proxy)
+		return openAIWSOAuthReuseScope(c, account, "wss://fixture.invalid/responses", proxy, "gpt-5.5", OpenAIWSIngressModeCtxPool)
 	}
 	var called atomic.Int32
 	req := openAIWSAcquireRequest{
@@ -354,6 +386,10 @@ func TestOpenAIWSEdgeNativeProbeAdmission(t *testing.T) {
 		result := <-results
 		if result.lease == nil {
 			require.ErrorIs(t, result.err, errOpenAIWSEdgeBackoff)
+			var blocked *openAIWSEdgeBlocked
+			require.ErrorAs(t, result.err, &blocked)
+			require.Equal(t, OpenAIWSEdgeProbePending, blocked.detail.Cause)
+			require.Zero(t, blocked.detail.RetryAfterMS)
 			continue
 		}
 		require.NoError(t, result.err)
@@ -419,6 +455,10 @@ func TestOpenAIWSEdgeNativeConfirmation(t *testing.T) {
 	require.ErrorAs(t, err, &hint)
 	require.Equal(t, http.StatusServiceUnavailable, hint.StatusCode)
 	require.NotErrorIs(t, err, errOpenAIWSEdgeBackoff)
+	require.NotNil(t, hint.WSRecovery)
+	require.Equal(t, OpenAIWSEdgeConfirmationTimeout, hint.WSRecovery.Cause)
+	require.Equal(t, "confirmation_required", hint.WSRecovery.BridgeDenied)
+	require.Zero(t, hint.WSRecovery.RetryAfterMS)
 	lease, bypass, notification := svc.getOpenAIWSEdgeBackoff().acquire(ctx, two.key, time.Now(), true)
 	require.Nil(t, lease)
 	require.False(t, bypass)
@@ -432,4 +472,110 @@ func TestOpenAIWSEdgeNativeConfirmation(t *testing.T) {
 	blocked, err = hook(ctx, info)
 	require.Nil(t, blocked)
 	require.ErrorIs(t, err, errOpenAIWSEdgeBackoff)
+}
+
+func TestOpenAIWSEdgeRecoveryClockAndProbe(t *testing.T) {
+	now := time.Unix(1000, 0)
+	deadline := now.Add(2*time.Second + time.Microsecond)
+	registry := newOpenAIWSEdgeBackoff(openAIWSEdgeBackoffSettings{})
+	key := openAIWSEdgeBackoffKey{7}
+	registry.entries[key] = &openAIWSEdgeBackoffEntry{blockedUntil: deadline}
+	var d OpenAIWSRecoveryDetail
+	lease, bypass, wait := registry.acquireForDial(t.Context(), key, now, true, &d)
+	require.Nil(t, lease)
+	require.True(t, bypass)
+	require.Nil(t, wait)
+	require.Equal(t, OpenAIWSEdgeCooldown, d.Cause)
+	require.Equal(t, int64(2001), d.RetryAfterMS)
+	require.Equal(t, int64(3), d.RetryAfterSeconds(now))
+	require.Equal(t, int64(1), d.RetryAfterSeconds(deadline.Add(-time.Second)))
+	require.Zero(t, d.RetryAfterSeconds(deadline))
+	require.Zero(t, d.RetryAfterSeconds(deadline.Add(time.Second)))
+	probe, bypass, _ := registry.acquireForDial(t.Context(), key, deadline, true, nil)
+	require.False(t, bypass)
+	require.True(t, probe.probe)
+	h := make(http.Header)
+	nativeEdgeHeaders(h)
+	err := &openAIWSDialError{StatusCode: 403, ResponseHeaders: h}
+	probe.Finish(err, deadline)
+	err.setEdgeRecovery(probe)
+	require.True(t, err.edgeRecovery.Probe)
+	require.True(t, err.edgeBackoffActivated)
+	require.Positive(t, err.edgeRecovery.RetryAfterSeconds(deadline))
+}
+
+func TestOpenAIWSEdgeBridgeDeniedReason(t *testing.T) {
+	svc, account, _, _ := nativeEdgeFixture(t, OpenAIWSIngressModeCtxPool)
+	c, _ := httpBridgeContext("synthetic")
+	c.Set("api_key", &APIKey{ID: 901, UserID: 902})
+	root := []byte(nativeEdgeRequest)
+	for _, tc := range []struct{ field, reason string }{
+		{`"generate":false`, "prewarm"},
+		{`"previous_response_id":"resp_previous"`, "continuation"},
+		{`"stream":false`, "protocol_mismatch"},
+		{`"usage":{"input_tokens":0}`, "execution_evidence"},
+		{`"output":[{"type":"message","content":[]}]`, "execution_evidence"},
+		{`"response":{"tool_usage":{}}`, "execution_evidence"},
+	} {
+		payload := []byte(strings.TrimSuffix(nativeEdgeRequest, "}") + "," + tc.field + "}")
+		require.Equal(t, tc.reason, svc.nativeOpenAIWSBridgeDenied(t.Context(), c, account, nil, payload, root), tc.field)
+		require.Equal(t, tc.reason, svc.nativeOpenAIWSBridgeDenied(t.Context(), c, account, nil, root, payload), tc.field)
+	}
+	tool := []byte(strings.Replace(nativeEdgeRequest, autoContinuationUser, autoContinuationCall+","+autoContinuationTool, 1))
+	require.Equal(t, "tool_history", svc.nativeOpenAIWSBridgeDenied(t.Context(), c, account, nil, tool, root))
+	require.Equal(t, "retry_or_preconnect", svc.nativeOpenAIWSBridgeDenied(t.Context(), c, account, &OpenAIWSIngressHooks{SkipInitialEdgeBridge: true}, root, root))
+	MarkResponseCommitted(c)
+	require.Equal(t, "replay_unsafe", svc.nativeOpenAIWSBridgeDenied(t.Context(), c, account, nil, root, root))
+}
+
+func TestOpenAIWSEdgePoolUsesActualCredentialModelAndProtocol(t *testing.T) {
+	pool := oauthReliabilityEdgePool(t)
+	account := &Account{ID: 9343, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
+	c, _ := httpBridgeContext("synthetic")
+	c.Set("api_key", &APIKey{ID: 901, UserID: 902})
+	const url = "wss://fixture.invalid/responses"
+	scope := func(model, mode string) string { return openAIWSOAuthReuseScope(c, account, url, "", model, mode) }
+	pool.clientDialer = &oauthReliabilityEdgePoolDialer{dial: func(_ context.Context, h http.Header) (openAIWSClientConn, int, http.Header, error) {
+		require.Equal(t, "Bearer current", h.Get("Authorization"))
+		return &openAIWSFakeConn{}, 101, nil, nil
+	}}
+	req := openAIWSAcquireRequest{Account: account, WSURL: url, oauthReuseScope: scope("gpt-5.5", OpenAIWSIngressModeCtxPool),
+		Headers: http.Header{"Authorization": {"Bearer stale"}},
+		HeadersFactory: func(_ context.Context, h http.Header) (http.Header, *Account, error) {
+			h.Set("Authorization", "Bearer current")
+			return h, account, nil
+		}}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	fresh, err := pool.Acquire(ctx, req)
+	require.NoError(t, err)
+	id := fresh.ConnID()
+	fresh.Release()
+	req.HeadersFactory = nil
+	req.BeforeFreshDial = func(context.Context, openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
+		return nil, errOpenAIWSEdgeBackoff
+	}
+	denied := func(r openAIWSAcquireRequest) {
+		t.Helper()
+		lease, err := pool.Acquire(ctx, r)
+		require.ErrorIs(t, err, errOpenAIWSEdgeBackoff)
+		require.Nil(t, lease)
+	}
+	denied(req)
+	req.Headers.Set("Authorization", "Bearer current")
+	for _, other := range []string{scope("gpt-5.6", OpenAIWSIngressModeCtxPool), scope("gpt-5.5", "http_responses")} {
+		r := cloneOpenAIWSAcquireRequest(req)
+		r.oauthReuseScope = other
+		denied(r)
+	}
+	for _, name := range []string{"Cookie", "Chatgpt-Account-Id", "OpenAI-Beta"} {
+		r := cloneOpenAIWSAcquireRequest(req)
+		r.Headers.Set(name, "changed")
+		denied(r)
+	}
+	lease, err := pool.Acquire(ctx, req)
+	require.NoError(t, err)
+	require.True(t, lease.Reused())
+	require.Equal(t, id, lease.ConnID())
+	lease.Release()
 }

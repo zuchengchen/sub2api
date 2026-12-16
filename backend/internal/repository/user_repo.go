@@ -177,6 +177,16 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 	return nil
 }
 
+// UsageBalance intentionally reads only the live user's balance. The usage
+// endpoint does not depend on allowed-group or avatar storage.
+func (r *userRepository) UsageBalance(ctx context.Context, id int64) (float64, error) {
+	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Select(dbuser.FieldBalance).Only(ctx)
+	if err != nil {
+		return 0, translatePersistenceError(err, service.ErrUserNotFound, nil)
+	}
+	return m.Balance, nil
+}
+
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*service.User, error) {
 	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
 	if err != nil {

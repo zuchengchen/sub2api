@@ -469,7 +469,12 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) WriteFrame(ctx context.Context
 		return errOpenAIWSConnClosed
 	}
 	generation := uint64(0)
-	if msgType == coderws.MessageText && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
+	if (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
+		if !openAIWSNonGeneratingPrewarm(payload) {
+			if blocked := beginOpenAIRecoverySend(ctx); blocked != nil {
+				return blocked
+			}
+		}
 		generation = c.armDeadline(payload)
 	}
 	if err := c.inner.WriteFrame(ctx, msgType, payload); err != nil {
@@ -916,13 +921,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	} else {
 		dialResult, err = s.dialOpenAIWSPassthrough(ctx, c, account, wsURL, headers, capturedSessionModel, initialUpstreamModel, originalFirstClientMessage)
 		if err != nil {
-			if errors.Is(err, errOpenAIWSEdgeBackoff) || (dialResult.dialErr != nil && dialResult.dialErr.edgeBackoffActivated) {
-				if s.canBridgeNativeOpenAIWSEdge(ctx, c, account, hooks, originalFirstClientMessage, firstClientMessage) {
-					return &openAIWSPassthroughEdgeBridge{payload: firstClientMessage, originalModel: initialRequestModel, requestedReasoningEffort: usageMeta.requestedReasoningEffort.Load()}
+			if failure := openAIWSNativeEdgeFailure(c, account, err); failure != nil {
+				if failure.WSRecovery.BridgeDenied != "" {
+					return failure
 				}
-				if errors.Is(err, errOpenAIWSEdgeBackoff) {
-					return openAIWSNativeEdgeBackoffError()
+				if denied := s.nativeOpenAIWSBridgeDenied(ctx, c, account, hooks, originalFirstClientMessage, firstClientMessage); denied != "" {
+					failure.WSRecovery.BridgeDenied = denied
+					return failure
 				}
+				return &openAIWSPassthroughEdgeBridge{payload: firstClientMessage, originalModel: initialRequestModel, requestedReasoningEffort: usageMeta.requestedReasoningEffort.Load(), failure: failure}
 			}
 			return err
 		}
@@ -1309,6 +1316,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		upstreamFrames = missingContext
 	}
 	turnBilling := newOpenAIOverloadBilling(account)
+	var interruptedTurnErr error
+	bareOverloadWritten := false
+	observedTurn := false
 	relayInput := openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1340,6 +1350,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			ReadClientFrame:                 readNextClientFrame,
 			OnUsageParseFailure: func(eventType string, _ string) {
 				logOpenAIWSV2Passthrough("usage_parse_failed event_type=%s", truncateOpenAIWSLogValue(eventType, openAIWSLogValueMaxLen))
+			},
+			OnTurnEvent: func(eventType string, payload []byte) {
+				observedTurn = true
+				turnBilling.observe(payload, eventType)
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 				turnNo := int(completedTurns.Add(1))
@@ -1374,11 +1388,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,
 				}
-				turnResult.ProviderOverloaded = turnBilling.overloaded && !turnResult.SucceededForScheduling()
-				if turnResult.ProviderOverloaded {
-					turnBilling.recordWS(c, account, handshakeHeaders.Get("x-request-id"), &turnResult.Usage)
-				}
-				turnBilling = newOpenAIOverloadBilling(account)
 				// A successful terminal supersedes a held error. Keep the real
 				// usage even if that terminal itself omitted the counters.
 				if missingContext.pending.seen && openAIUsageHasTokens(&missingContext.heldUsage) && !openAIUsageHasTokens(&turnResult.Usage) {
@@ -1391,6 +1400,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnResult.RequestID = firstNonEmpty(missingContext.responseID, handshakeHeaders.Get("x-request-id"))
 				}
 				missingContext.heldUsage = OpenAIUsage{}
+				turnResult.ProviderOverloaded = turnBilling.overloaded && !turnResult.SucceededForScheduling()
+				if turnResult.ProviderOverloaded {
+					turnBilling.recordWS(c, account, handshakeHeaders.Get("x-request-id"), turnResult.RequestID, &turnResult.Usage)
+					if bareOverloadWritten {
+						markOpenAIBareOverload(c)
+					}
+				} else if interruptedTurnErr != nil {
+					turnBilling.classifyReadFailure(c, interruptedTurnErr, ctx.Err() != nil)
+					auditOpenAIReadFailure(c, account, OpenAIAttemptEvents(c), "", turnBilling.wsDiagnostic(turnResult.RequestID, &turnResult.Usage))
+				}
+				turnResult.SkipFailureBilling = turnBilling.skipEstimate() && !openAIUsageHasTokens(&turnResult.Usage)
+				turnBilling = newOpenAIOverloadBilling(account)
+				observedTurn = false
+				bareOverloadWritten = false
 				logOpenAIWSV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s turn_requested_model=%s turn_upstream_model=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
 					account.ID,
@@ -1406,7 +1429,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnResult.Usage.CacheReadInputTokens,
 				)
 				if hooks != nil && hooks.AfterTurn != nil {
-					var turnErr error
+					turnErr := interruptedTurnErr
 					if missingContext.canceled != nil {
 						turnErr = missingContext.canceled
 					} else if missingContext.rejected {
@@ -1449,7 +1472,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 							missingContext.responseID = responseID
 						}
 					}
-					markOpenAIWSClientVisibleFailure(c, eventType, payload)
+					if eventType == "error" && turnBilling.overloaded {
+						bareOverloadWritten = true
+					} else {
+						markOpenAIWSClientVisibleFailure(c, eventType, payload)
+					}
 					if successfulOpenAIResponseAuthOwnerTerminal(eventType) {
 						status := gjson.GetBytes(payload, "response.status").String()
 						if status == "" || status == "completed" {
@@ -1504,7 +1531,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
-				turnBilling.observe(payload, eventType)
 				if eventType == "response.created" {
 					failureAccountSideEffectsApplied = false
 				}
@@ -1574,6 +1600,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 	relayResult, relayExit := openaiwsv2.RunEntry(relayInput)
 	settledCancellation := missingContext.canceled != nil && openAIUsageHasTokens(&missingContext.heldUsage)
+	// Only the relay reader owns the pending turn. It has exited at this point,
+	// so a late terminal cannot race this one-shot partial settlement.
+	if !settledCancellation && relayResult.InterruptedTurn != nil && GetOpsCyberPolicy(c) == nil {
+		interruptedTurnErr = context.Canceled
+		if relayExit != nil && relayExit.Stage == "read_upstream" && relayExit.Err != nil {
+			interruptedTurnErr = relayExit.Err
+		}
+		relayInput.Options.OnTurnComplete(*relayResult.InterruptedTurn)
+	} else if !settledCancellation && relayExit != nil && relayExit.Stage == "read_upstream" && (observedTurn || completedTurns.Load() == 0) {
+		turnBilling.classifyReadFailure(c, relayExit.Err, ctx.Err() != nil)
+		auditOpenAIReadFailure(c, account, OpenAIAttemptEvents(c), "", turnBilling.wsDiagnostic("", nil))
+	}
 	if settledCancellation {
 		// The withheld error never reached the relay, so no terminal callback
 		// could settle this metered turn. Do so once after its reader exits.
@@ -1726,7 +1764,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		relayErr,
 		relayExit.WroteDownstream,
 	)
-	if !settledCancellation && hooks != nil && hooks.AfterTurn != nil {
+	if !settledCancellation && interruptedTurnErr == nil && hooks != nil && hooks.AfterTurn != nil {
 		if hooks.TurnStarted != nil {
 			hooks.TurnStarted(turnCount+1, time.Now().Add(-result.Duration))
 		}
@@ -1814,8 +1852,9 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 		var edgeLease *openAIWSEdgeDialLease
 		if beforeFreshDial != nil {
 			edgeLease, err = beforeFreshDial(dialCtx, openAIWSFreshDialInfo{
-				Request: openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
-				Headers: headers, Config: s.cfg, Dialer: dialer,
+				credentialOwner: dialCredentialOwner,
+				Request:         openAIWSAcquireRequest{Account: account, WSURL: wsURL, ProxyURL: proxyURL, Headers: headers, sessionGeneration: openAIWSSessionGeneration(ctx)},
+				Headers:         headers, Config: s.cfg, Dialer: dialer,
 			})
 			if err != nil {
 				cancelDial()
@@ -1854,7 +1893,7 @@ func (s *OpenAIGatewayService) dialOpenAIWSPassthrough(
 		}
 		dialErr := &openAIWSDialError{StatusCode: statusCode, ResponseHeaders: cloneHeader(handshakeHeaders), ResponseBody: responseBody, Err: err}
 		edgeLease.Finish(dialErr, time.Now())
-		dialErr.edgeBackoffActivated = edgeLease != nil && edgeLease.tripped
+		dialErr.setEdgeRecovery(edgeLease)
 		cancelDial()
 		result.dialErr = dialErr
 		if isOpenAIRequestScopedModelError(statusCode, responseBody) {

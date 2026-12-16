@@ -801,6 +801,8 @@ export interface CreateApiKeyRequest {
 }
 
 export interface UpdateApiKeyRequest {
+  confirm_rebind?: boolean
+  from_group_id?: number
   name?: string
   group_id?: number | null
   status?: 'active' | 'inactive'

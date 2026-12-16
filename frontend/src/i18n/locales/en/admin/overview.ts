@@ -1068,10 +1068,16 @@ export default {
         ollama_cloud: 'Ollama Cloud',
         composite: 'Composite',
       },
-      deleteConfirm:
-        "Are you sure you want to delete '{name}'? All associated API keys will no longer belong to any group.",
-      deleteConfirmSubscription:
-        "Are you sure you want to delete subscription group '{name}'? This will invalidate all API keys bound to this subscription and delete all related subscription records. This action cannot be undone.",
+      deleteReview: {
+        users: 'Users affected',
+        keys: 'Non-deleted keys',
+        subscriptions: 'Active subscriptions',
+        consequences: 'Linked keys will stop working until each user chooses a new group. All subscription records for this group will also be deleted, including expired subscriptions and those from before a switch to a standard group. This cannot be undone.',
+        confirm: 'I have reviewed the impact and confirm deletion of “{name}” (#{id}).',
+        changed: 'The group, its members or fallback settings changed. Review the impact again before confirming, even if the counts stayed the same.',
+        notEmpty: 'Remove the upstream accounts from this group before deleting it in simple mode.',
+        unavailable: 'Unable to check the impact. Check your admin permissions and try again.'
+      },
       subscription: {
         title: 'Subscription Settings',
         type: 'Billing Type',

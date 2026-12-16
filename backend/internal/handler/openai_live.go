@@ -123,7 +123,22 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 		}
 		return nil
 	})
-	created, err := h.gatewayService.CreateLiveCall(liveCtx, request, identity, subject.Concurrency)
+	var wait openAIOverloadWaitBudget
+	created, err := h.gatewayService.CreateLiveCallWithAdmission(liveCtx, request, identity, subject.Concurrency, service.LiveCreateAdmission{
+		Budget: &wait.OpenAIRecoveryBudget,
+		Ops:    c,
+		Allow: func(target string) bool {
+			if apiKey.GroupID == nil || *apiKey.GroupID <= 0 || target == "" || len(target) > 256 {
+				return true
+			}
+			route := overloadRoute{*apiKey.GroupID, target, "live"}
+			_, ok := h.admitOverload(liveCtx, route, subject.UserID, &wait, nil, reqLog)
+			return ok
+		},
+		Observe: func(target string, account *service.Account, overloaded, success bool) {
+			h.pressure.observe(overloadResolvedTarget(apiKey.GroupID, account, target, "live"), account, overloaded, success)
+		},
+	})
 	if err != nil {
 		var modBlocked *accountModerationBlockedError
 		if errors.As(err, &modBlocked) && modBlocked.decision != nil {
@@ -194,6 +209,8 @@ func liveCallIdentity(
 
 func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, service.ErrLiveOverloadQueue):
+		h.overloadTimeout(c, false, false)
 	case errors.Is(err, service.ErrLiveConcurrencyFull):
 		h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", userfacing.LiveConcurrencyReached)
 	case errors.Is(err, service.ErrLiveUnavailable):
@@ -205,7 +222,18 @@ func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 			return
 		}
 		var upstreamErr *service.UpstreamFailoverError
-		if errors.As(err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 {
+		if errors.As(err, &upstreamErr) {
+			applyFailoverRetryAfter(c, upstreamErr, h.cfg)
+			if upstreamErr.IsOpenAICapacityShed() {
+				h.errorResponse(c, http.StatusServiceUnavailable, "server_error", "Live upstream is overloaded. Please retry later.")
+				return
+			}
+			if upstreamErr.StatusCode == http.StatusTooManyRequests {
+				h.errorResponse(c, http.StatusTooManyRequests, "rate_limit_error", "Live upstream rate limit reached. Please retry later.")
+				return
+			}
+		}
+		if upstreamErr != nil && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 {
 			h.errorResponse(c, upstreamErr.StatusCode, "invalid_request_error", "Live upstream rejected the request")
 			return
 		}

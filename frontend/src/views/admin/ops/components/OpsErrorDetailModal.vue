@@ -183,12 +183,37 @@
         </div>
       </div>
 
+      <div v-if="wsRecoveries.length" class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
+        <h3 class="text-sm font-bold text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.recovery.title') }}</h3>
+        <div v-for="item in wsRecoveries" :key="item.index" class="mt-2 text-sm text-gray-700 dark:text-gray-200">
+          {{ t('admin.ops.errorDetail.recovery.' + item.cause) }}
+          <span v-if="item.probe"> · {{ t('admin.ops.errorDetail.recovery.probe') }}</span>
+          <span v-if="item.delay"> · {{ t('admin.ops.errorDetail.recovery.delay', { ms: item.delay }) }}</span>
+          <span v-if="item.reason"> · {{ t('admin.ops.errorDetail.recovery.' + item.reason) }}</span>
+        </div>
+      </div>
+
       <div v-if="overloadDecisions.length" class="rounded-xl bg-gray-50 p-6 dark:bg-dark-900">
         <h3 class="text-sm font-bold text-gray-900 dark:text-white">{{ t('admin.ops.errorDetail.overload.title') }}</h3>
-        <div v-for="(item, index) in overloadDecisions" :key="index" class="mt-2 text-sm text-gray-700 dark:text-gray-200">
-          {{ t('admin.ops.errorDetail.overload.' + item.source) }} ·
-          {{ t('admin.ops.errorDetail.overload.' + item.decision) }} ·
-          {{ t('admin.ops.errorDetail.overload.' + (item.output ? 'partial' : 'empty')) }}
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.ops.errorDetail.overload.hint') }}</p>
+        <div v-for="(item, index) in overloadDecisions" :key="index" class="mt-3 space-y-1 text-sm text-gray-700 dark:text-gray-200">
+          <div class="font-semibold">
+            <span v-if="item.turn">{{ t('admin.ops.errorDetail.overload.turn', { n: item.turn }) }} · </span>
+            <span v-if="item.attempt">{{ t('admin.ops.errorDetail.overload.attempt', { n: item.attempt }) }} · </span>
+            {{ t('admin.ops.errorDetail.overload.' + item.terminal) }}
+          </div>
+          <div>
+            {{ t('admin.ops.errorDetail.overload.' + item.source) }} ·
+            {{ t('admin.ops.errorDetail.overload.' + item.decision) }} ·
+            {{ t('admin.ops.errorDetail.overload.' + (item.output ? 'partial' : 'empty')) }}
+            <span v-if="item.outcome"> · {{ t(`admin.ops.errorDetail.overload.result_${item.outcome}`) }}</span>
+          </div>
+          <div v-if="item.ledger">
+            {{ t(`admin.ops.errorDetail.overload.ledger_${item.ledger.state}`) }}
+            <span v-if="item.ledger.recorded_cost"> · {{ t('admin.ops.errorDetail.overload.cost') }} {{ item.ledger.recorded_cost }}</span>
+          </div>
+          <div v-if="item.review" class="font-semibold text-amber-700 dark:text-amber-400">{{ t('admin.ops.errorDetail.overload.review') }}</div>
+          <code v-if="item.digest" class="block break-all text-xs text-gray-500 dark:text-gray-400">SHA-256 {{ item.digest }}</code>
         </div>
       </div>
 
@@ -335,24 +360,51 @@ const rootCauseMessage = computed(() => {
   return ''
 })
 
-// Old events have no usage provenance. Show only validated decisions
-// from this attempt, without inferring billing from status or token counts.
-const overloadDecisions = computed(() => {
-  const raw = detail.value?.upstream_errors
-  if (!raw) return []
+const attempts = computed(() => {
   try {
-    const attempts: unknown = JSON.parse(raw)
-    if (!Array.isArray(attempts)) return []
-    return attempts.flatMap(({ billing } = {}) => {
-      if (billing?.terminal !== 'overload' || typeof billing.effective_output !== 'boolean') return []
-      if (!['upstream', 'upstream_zero', 'absent', 'invalid', 'estimated'].includes(billing.usage_source)) return []
-      if (!['skip_estimate', 'metered', 'preserve_partial'].includes(billing.decision)) return []
-      return [{ source: billing.usage_source, decision: billing.decision, output: billing.effective_output }]
-    })
+    const records: unknown = JSON.parse(detail.value?.upstream_errors || '[]')
+    return Array.isArray(records) ? records : []
   } catch {
     return []
   }
 })
+
+const wsRecoveries = computed(() => attempts.value.flatMap((event, index) => {
+  const ws = event?.ws_recovery
+  if (!ws || !['ws_edge_handshake', 'ws_edge_cooldown', 'ws_edge_probe_pending', 'ws_edge_confirmation_timeout', 'ws_edge_confirmation_pending'].includes(ws.cause)) return []
+  const denied = ['unscoped', 'upstream_retry_after', 'confirmation_required', 'replay_unsafe', 'account_ineligible',
+    'continuation', 'prewarm', 'retry_or_preconnect', 'bridge_disabled', 'tool_history', 'unproven_history',
+    'protocol_mismatch', 'execution_evidence', 'budget_exhausted']
+  const httpStatus = ws.cause === 'ws_edge_handshake' &&
+    ['unscoped', 'observed', 'cooldown_started', 'ignored'].includes(ws.http_backoff)
+    ? 'http_backoff_' + ws.http_backoff
+    : ''
+  return [{
+    index, cause: ws.cause, probe: ws.probe === true,
+    delay: Number.isSafeInteger(ws.retry_after_ms) && ws.retry_after_ms > 0 ? ws.retry_after_ms : null,
+    reason: httpStatus || (denied.includes(ws.bridge_denied) ? ws.bridge_denied : '')
+  }]
+}))
+
+// Forwarding decisions and durable ledger observations are independent.
+const overloadDecisions = computed(() => attempts.value.flatMap((event, index) => {
+  const billing = event?.billing
+  if (!billing || typeof billing.effective_output !== 'boolean') return []
+  if (!['overload', 'upstream_truncated', 'upstream_reset', 'upstream_timeout', 'upstream_read_error', 'client_cancel', 'upstream_failure'].includes(billing.terminal)) return []
+  if (!['upstream', 'upstream_zero', 'absent', 'invalid', 'estimated'].includes(billing.usage_source)) return []
+  if (!['skip_estimate', 'metered', 'preserve_partial', 'preserve_existing'].includes(billing.decision)) return []
+  const digest = billing.usage_request_id_sha256
+  const ledger = detail.value?.billing_checks?.find(check => check.event === index)
+  return [{
+    terminal: billing.terminal, source: billing.usage_source, decision: billing.decision, output: billing.effective_output,
+    turn: Number.isSafeInteger(billing.turn) && billing.turn > 0 ? billing.turn : null,
+    attempt: Number.isSafeInteger(billing.attempt) && billing.attempt > 0 ? billing.attempt : null,
+    digest: typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest) ? digest : '',
+    outcome: ['not_submitted', 'partial', 'unknown'].includes(billing.outcome) ? billing.outcome : '',
+    review: billing.review_required === true || (billing.outcome === 'partial' && (!ledger || ledger.state === 'no_record')),
+    ledger
+  }]
+}))
 
 const diagnosticPayloadSections = computed(() => {
   const current = detail.value
@@ -445,7 +497,7 @@ function toggleUpstreamDetail(id: number) {
   expandedUpstreamDetailIds.value = next
 }
 
-async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
+async function fetchCorrelatedUpstreamErrors(requestErrorId: number, isCurrent: () => boolean) {
   correlatedUpstreamLoading.value = true
   try {
     const res = await opsAPI.listRequestErrorUpstreamErrors(
@@ -453,12 +505,13 @@ async function fetchCorrelatedUpstreamErrors(requestErrorId: number) {
       { page: 1, page_size: 100, view: 'all' },
       { include_detail: true }
     )
-    correlatedUpstream.value = res.items || []
+    if (isCurrent()) correlatedUpstream.value = res.items || []
   } catch (err) {
+    if (!isCurrent()) return
     console.error('[OpsErrorDetailModal] Failed to load correlated upstream errors', err)
     correlatedUpstream.value = []
   } finally {
-    correlatedUpstreamLoading.value = false
+    if (isCurrent()) correlatedUpstreamLoading.value = false
   }
 }
 
@@ -480,36 +533,38 @@ function prettyJSON(raw?: string): string {
   }
 }
 
-async function fetchDetail(id: number) {
+async function fetchDetail(id: number, isCurrent: () => boolean) {
   loading.value = true
   try {
-    const kind = props.errorType || (detail.value?.phase === 'upstream' ? 'upstream' : 'request')
-    const d = kind === 'upstream' ? await opsAPI.getUpstreamErrorDetail(id) : await opsAPI.getRequestErrorDetail(id)
-    detail.value = d
+    const d = props.errorType === 'upstream'
+      ? await opsAPI.getUpstreamErrorDetail(id)
+      : await opsAPI.getRequestErrorDetail(id)
+    if (isCurrent()) detail.value = d
   } catch (err: any) {
+    if (!isCurrent()) return
     detail.value = null
     appStore.showError(err?.message || t('admin.ops.failedToLoadErrorDetail'))
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
 watch(
-  () => [props.show, props.errorId] as const,
-  ([show, id]) => {
-    if (!show) {
-      detail.value = null
-      return
-    }
-    if (typeof id === 'number' && id > 0) {
-      expandedUpstreamDetailIds.value = new Set()
-      fetchDetail(id)
-      if (props.errorType === 'request') {
-        fetchCorrelatedUpstreamErrors(id)
-      } else {
-        correlatedUpstream.value = []
-      }
-    }
+  () => [props.show, props.errorId, props.errorType] as const,
+  ([show, id, kind], _previous, onCleanup) => {
+    detail.value = null
+    loading.value = false
+    correlatedUpstream.value = []
+    correlatedUpstreamLoading.value = false
+    expandedUpstreamDetailIds.value = new Set()
+    if (!show || typeof id !== 'number' || !(id > 0)) return
+
+    // The same incident can be reopened while either earlier request is still pending.
+    let active = true
+    onCleanup(() => { active = false })
+    const isCurrent = () => active
+    void fetchDetail(id, isCurrent)
+    if (kind === 'request') void fetchCorrelatedUpstreamErrors(id, isCurrent)
   },
   { immediate: true }
 )

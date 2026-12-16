@@ -50,6 +50,8 @@ type AdminService interface {
 	// It never creates a group.
 	RecoverDuplicateGroup(ctx context.Context, id int64, actorScope, operationKey string) (*Group, error)
 	UpdateGroup(ctx context.Context, id int64, input *UpdateGroupInput) (*Group, error)
+	GetGroupDeleteImpact(ctx context.Context, id int64) (*GroupDeleteImpact, error)
+	DeleteGroupReviewed(ctx context.Context, id int64, requireEmpty bool, confirmation *GroupDeleteConfirmation) (*GroupDeleteImpact, error)
 	DeleteGroup(ctx context.Context, id int64) error
 	DeleteGroupIfEmpty(ctx context.Context, id int64) error
 	ListCompositeRoutes(ctx context.Context, groupID int64) ([]CompositeModelRoute, error)

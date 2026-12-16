@@ -220,13 +220,24 @@ export async function update(id: number, updates: UpdateGroupRequest): Promise<A
   return data
 }
 
-/**
- * Delete group
- * @param id - Group ID
- * @returns Success confirmation
- */
-export async function deleteGroup(id: number): Promise<{ message: string }> {
-  const { data } = await apiClient.delete<{ message: string }>(`/admin/groups/${id}`)
+export interface GroupDeleteImpact {
+  group_id: number
+  group_name: string
+  user_count: number
+  key_count: number
+  active_subscription_count: number
+  impact_token: string
+}
+
+export async function getDeleteImpact(id: number): Promise<GroupDeleteImpact> {
+  const { data } = await apiClient.get<GroupDeleteImpact>(`/admin/groups/${id}/delete-impact`)
+  return data
+}
+
+export async function deleteGroup(id: number, impact: GroupDeleteImpact) {
+  const { data } = await apiClient.delete<{ message: string; impact: GroupDeleteImpact }>(`/admin/groups/${id}`, {
+    data: { confirm: true, group_id: impact.group_id, impact_token: impact.impact_token }
+  })
   return data
 }
 
@@ -491,6 +502,7 @@ export const groupsAPI = {
   create,
   duplicate,
   update,
+  getDeleteImpact,
   delete: deleteGroup,
   toggleStatus,
   getStats,

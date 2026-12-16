@@ -477,8 +477,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	// 客户端取消/断开后上游读失败与上游截断不可区分（取消会连带取消上游请求），
 	// 沿用既有语义：按已收到的用量正常收尾计费，不判为上游故障。
 	clientAborted := clientDisconnected ||
-		errors.Is(scanErr, context.Canceled) ||
-		errors.Is(scanErr, context.DeadlineExceeded)
+		errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) && (!billing.enabled || c.Request.Context().Err() != nil)
+	if clientAborted && terminal.IsTruncated(clientOutputStarted) {
+		defer billing.beginReadFailure(c, account, requestID, scanErr, true, nil)()
+	}
 
 	// 上游在任何终止信号之前结束：连接被 reset（scanErr != nil）或干净 EOF。
 	// 两者都不能再记成功——此前统一返回 nil error，把上游截断伪装成
@@ -488,6 +490,10 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		if cause == nil {
 			cause = ErrOpenAIUpstreamStreamTruncated
 		}
+		defer billing.beginReadFailure(c, account, requestID, cause, clientDisconnected, nil)()
+		if billing.confirmedInterruption() {
+			usage = billing.metered
+		}
 		logger.L().Warn("openai chat_completions raw: upstream stream truncated before terminal chunk",
 			zap.Error(cause),
 			zap.String("request_id", requestID),
@@ -496,13 +502,16 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 			zap.Bool("saw_sse_data", terminal.sawDataLine),
 			zap.Bool("client_output_started", clientOutputStarted),
 		)
-		if !clientOutputStarted {
+		if !clientOutputStarted && !billing.effectiveOutput && !openAIUsageHasTokens(&usage) {
 			// 响应头尚未提交：可以透明换号重试，客户端不会看到半截流。
 			return nil, newOpenAIRawStreamTruncatedFailoverError(c, account, requestID, cause)
 		}
 		// 已写出语义字节：无法再 failover，改为带类型的上游错误。handler 会据此
 		// 补发 SSE error 帧并把本次请求计入 SLA 失败。
 		recordOpenAIRawStreamTruncation(c, account, requestID, cause, "http_error")
+		if billing.skipEstimate() {
+			return nil, newOpenAIUpstreamStreamReadError(cause)
+		}
 		return resultWithUsage(), newOpenAIUpstreamStreamReadError(cause)
 	}
 

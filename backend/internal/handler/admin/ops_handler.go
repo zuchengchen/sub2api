@@ -36,16 +36,18 @@ func (h *OpsHandler) GetWorkerRuntimeStatus(c *gin.Context) {
 		return
 	}
 	response.Success(c, workerRuntimeStatusResponse{
-		Scope:    "process",
-		Workers:  projectWorkerRuntimeSnapshots(h.workerRuntime.Snapshot()),
-		OpenAIWS: service.SnapshotOpenAIWSRecovery(),
+		Scope:           "process",
+		Workers:         projectWorkerRuntimeSnapshots(h.workerRuntime.Snapshot()),
+		OpenAIWS:        service.SnapshotOpenAIWSRecovery(),
+		GatewayRecovery: service.SnapshotGatewayRecovery(),
 	})
 }
 
 type workerRuntimeStatusResponse struct {
-	OpenAIWS map[string]uint64               `json:"openai_ws"`
-	Scope    string                          `json:"scope"`
-	Workers  []workerRuntimeSnapshotResponse `json:"workers"`
+	GatewayRecovery map[string]uint64               `json:"gateway_recovery"`
+	OpenAIWS        map[string]uint64               `json:"openai_ws"`
+	Scope           string                          `json:"scope"`
+	Workers         []workerRuntimeSnapshotResponse `json:"workers"`
 }
 
 // workerRuntimeSnapshotResponse intentionally contains only the monitoring-safe

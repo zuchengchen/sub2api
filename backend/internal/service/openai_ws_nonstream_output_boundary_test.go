@@ -87,7 +87,7 @@ func TestHTTPToWSNonstreamUpstreamOutputStopsReplay(t *testing.T) {
 					c, _ := gin.CreateTestContext(writer)
 					c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 					c.Request.Header.Set("session-id", "nonstream-boundary")
-					c.Set("api_key", &APIKey{ID: 123})
+					c.Set("api_key", &APIKey{ID: 123, UserID: 321})
 					SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 					type outcome struct {
 						result *OpenAIForwardResult

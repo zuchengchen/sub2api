@@ -73,6 +73,7 @@ func TestOAuthReliabilityWSEdgeForwardBypassesOnlyFreshDialAndRecovers(t *testin
 	svc.openaiWSPool.setClientDialerForTest(dialer)
 	svc.cfg.Gateway.OpenAIWS.DeltaContextEnabled = false
 	body := []byte(`{"model":"gpt-5.5","stream":false,"input":[{"role":"user","content":"synthetic backoff request"}]}`)
+	var recoveries []*OpsUpstreamErrorEvent
 	call := func() string {
 		c, rec := httpBridgeContext("edge-same-session")
 		c.Set("api_key", &APIKey{ID: 901, UserID: 902})
@@ -84,6 +85,13 @@ func TestOAuthReliabilityWSEdgeForwardBypassesOnlyFreshDialAndRecovers(t *testin
 		require.NotNil(t, result)
 		require.Equal(t, http.StatusOK, rec.Code)
 		require.Empty(t, svc.openAIWSSessionDisabledReason(resolveOpenAIWSSessionScope(c, account, body)), "edge backoff must not disable the logical session")
+		if raw, ok := c.Get(OpsUpstreamErrorsKey); ok {
+			for _, event := range raw.([]*OpsUpstreamErrorEvent) {
+				if event.WSRecovery != nil {
+					recoveries = append(recoveries, event)
+				}
+			}
+		}
 		return c.GetString("openai_ws_session_fallback_reason")
 	}
 	require.Equal(t, openAIWSUpstreamForbiddenReason, call())
@@ -92,6 +100,21 @@ func TestOAuthReliabilityWSEdgeForwardBypassesOnlyFreshDialAndRecovers(t *testin
 	require.Equal(t, int32(2), handshakes.Load(), "third request must skip the fresh handshake")
 	require.Zero(t, frames.Load(), "failed handshakes never submitted model requests")
 	require.Equal(t, 3, httpUpstream.callCount, "each HTTP fallback is exactly one attempt")
+	require.Len(t, recoveries, 3)
+	for i, want := range []string{"observed", "cooldown_started"} {
+		ev := recoveries[i]
+		require.Equal(t, "ws_dial_rejected", ev.Kind)
+		require.Equal(t, http.StatusForbidden, ev.UpstreamStatusCode)
+		require.Equal(t, "ws_edge_handshake", ev.WSRecovery.Cause)
+		require.Equal(t, want, ev.WSRecovery.HTTPBackoff)
+		require.Empty(t, ev.WSRecovery.BridgeDenied, "successful HTTP fallback is not a native bridge denial")
+	}
+	require.Equal(t, "ws_edge_backoff", recoveries[2].Kind)
+	require.Zero(t, recoveries[2].UpstreamStatusCode)
+	require.Equal(t, OpenAIWSEdgeCooldown, recoveries[2].WSRecovery.Cause)
+	require.Positive(t, recoveries[2].WSRecovery.RetryAfterMS)
+	require.Empty(t, recoveries[2].WSRecovery.HTTPBackoff)
+	require.Empty(t, recoveries[2].WSRecovery.BridgeDenied)
 	registry := svc.getOpenAIWSEdgeBackoff()
 	registry.mu.Lock()
 	entriesBeforeProbe := len(registry.entries)

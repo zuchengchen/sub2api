@@ -847,6 +847,10 @@ type GatewayFailureReason string
 // trigger account failover. Additive metadata keeps existing composite literals
 // source-compatible and preserves their legacy retry-next-account behavior.
 type UpstreamFailoverError struct {
+	// RecoveryDenied preserves the original response for the client without
+	// counting it as another upstream rejection on a newly selected account.
+	RecoveryDenied           bool `json:"-"`
+	WSRecovery               *OpenAIWSRecoveryDetail
 	StatusCode               int
 	ResponseBody             []byte      // 上游响应体，用于错误透传规则匹配
 	ResponseHeaders          http.Header // 上游响应头，用于透传 cf-ray/cf-mitigated/content-type 等诊断信息
@@ -869,6 +873,8 @@ type UpstreamFailoverError struct {
 	ClientMessage            string
 	StreamFailedFrame        *OpenAIStreamFailedFrame // 触发本次 failover 的流内 failed/error 帧；耗尽时用于错误透传规则匹配
 	modelUnavailableDelivery func()
+	// ModelAccountRetry is restricted to pre-execution model rejections with a proven equivalent route.
+	ModelAccountRetry bool
 	// ConnectionResetBeforeOutput marks a connection reset/EOF observed after the
 	// upstream connection was established and before any byte reached the client.
 	// The request body is replayable, so it may be retried once on the same
@@ -899,7 +905,7 @@ func (e *UpstreamFailoverError) IsCredentialFailure() bool {
 // failures from being misattributed to the selected account. Legacy and
 // account-scoped inference failures retain their scheduling behavior.
 func (e *UpstreamFailoverError) ShouldReportAccountScheduleFailure() bool {
-	if e == nil || e.Stage == GatewayFailureStageRequestCompatibility || IsOpenAIModelUnavailableFailover(e) ||
+	if e == nil || e.RecoveryDenied || e.Stage == GatewayFailureStageRequestCompatibility || IsOpenAIModelUnavailableFailover(e) ||
 		e.IsOpenAIWSHandshakeRejection() || e.IsOpenAICapacityShed() {
 		return false
 	}

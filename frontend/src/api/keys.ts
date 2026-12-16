@@ -4,7 +4,7 @@
  */
 
 import { apiClient } from './client'
-import type { ApiKey, CreateApiKeyRequest, UpdateApiKeyRequest, PaginatedResponse } from '@/types'
+import type { Group, ApiKey, CreateApiKeyRequest, UpdateApiKeyRequest, PaginatedResponse } from '@/types'
 
 /**
  * List all API keys for current user
@@ -104,6 +104,19 @@ export async function create(
   return data
 }
 
+export interface KeyRebindOption {
+  from_group_id: number
+  group: Group
+  user_rate_multiplier: number | null
+  models: string[]
+  model_rate_overrides: Record<string, number>
+}
+
+export async function getRebindOption(id: number, groupId: number): Promise<KeyRebindOption> {
+  const { data } = await apiClient.get<KeyRebindOption>(`/keys/${id}/rebind-options/${groupId}`)
+  return data
+}
+
 /**
  * Update API key
  * @param id - API key ID
@@ -165,6 +178,7 @@ export const keysAPI = {
   list,
   getById,
   create,
+  getRebindOption,
   update,
   bulkUpdate,
   delete: deleteKey,

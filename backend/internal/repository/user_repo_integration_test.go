@@ -852,3 +852,13 @@ func (s *UserRepoSuite) TestDeductBalance_NotFound() {
 	// DeductBalance 在用户不存在时返回 ErrUserNotFound
 	s.Require().ErrorIs(err, service.ErrUserNotFound)
 }
+
+func (s *UserRepoSuite) TestUsageBalanceLiveUsersOnly() {
+	u := s.mustCreateUser(&service.User{Balance: 2.125})
+	amount, err := s.repo.UsageBalance(s.ctx, u.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(2.125, amount)
+	s.Require().NoError(s.repo.Delete(s.ctx, u.ID))
+	_, err = s.repo.UsageBalance(s.ctx, u.ID)
+	s.Require().ErrorIs(err, service.ErrUserNotFound)
+}

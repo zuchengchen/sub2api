@@ -1059,6 +1059,22 @@ func (s *UserService) ChangePassword(ctx context.Context, userID int64, req Chan
 	return nil
 }
 
+func (s *UserService) UsageBalance(ctx context.Context, id int64) (float64, error) {
+	if repo, ok := s.userRepo.(interface {
+		UsageBalance(context.Context, int64) (float64, error)
+	}); ok {
+		return repo.UsageBalance(ctx, id)
+	}
+	u, err := s.userRepo.GetByID(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	if u == nil {
+		return 0, ErrUserNotFound
+	}
+	return u.Balance, nil
+}
+
 // GetByID 根据ID获取用户（管理员功能）
 func (s *UserService) GetByID(ctx context.Context, id int64) (*User, error) {
 	user, err := s.userRepo.GetByID(ctx, id)
