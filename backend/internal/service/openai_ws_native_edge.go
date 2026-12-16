@@ -44,9 +44,16 @@ func openAIWSOAuthReuseScope(c *gin.Context, account *Account, url, proxy, model
 	if !ok {
 		return uuid.NewString()
 	}
+	// The selected account controls the dial profile, even when its bearer
+	// is resolved from another credential owner. Extra is not part of the
+	// credential revision, so bind this transport setting separately.
+	var profile string
+	if account.UsesOpenAICodexProtocol() {
+		profile = codexWireTLSProfileName(account)
+	}
 	return hashOpenAIWSEdgeDialParts(strconv.FormatInt(key.UserID, 10), strconv.FormatInt(key.ID, 10),
 		strconv.FormatInt(groupID, 10), strconv.FormatInt(account.ID, 10), account.Platform, account.Type,
-		url, proxy, strings.TrimSpace(model), protocol)
+		url, proxy, strings.TrimSpace(model), protocol, profile)
 }
 
 // Agent Identity signs a fresh assertion only at dial time. Verify that the

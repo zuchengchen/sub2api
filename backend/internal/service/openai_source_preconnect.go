@@ -94,6 +94,7 @@ type sourceHandshakeBinding struct {
 	scope                openAIWSSessionScope
 	keyID, userID        int64
 	model, mode, session string
+	tlsProfile           string
 	owner                openAIOAuthOwner
 	digest               [sha256.Size]byte
 }
@@ -121,7 +122,8 @@ func sourceHandshakeIdentity(c *gin.Context, account *Account, model, mode strin
 	if scope.Ephemeral || identity.ClientThreadID == "" || identity.ClientThreadID != identity.ClientSessionID || identity.ClientThreadID != c.GetHeader("thread-id") {
 		return sourceHandshakeBinding{}
 	}
-	return sourceHandshakeBinding{scope: scope, keyID: key.ID, userID: key.UserID, model: model, mode: mode, session: identity.ClientThreadID, owner: openAIOAuthOwnerForAccount(account)}
+	return sourceHandshakeBinding{scope: scope, keyID: key.ID, userID: key.UserID, model: model, mode: mode, session: identity.ClientThreadID,
+		tlsProfile: codexWireTLSProfileName(account), owner: openAIOAuthOwnerForAccount(account)}
 }
 
 // CodexSourcePreconnection owns a handshake only. There is no request body
