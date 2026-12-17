@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -137,12 +138,32 @@ func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCac
 
 // newAccountRepositoryWithSQL 是内部构造函数，支持依赖注入 SQL 执行器。
 // 这种设计便于单元测试时注入 mock 对象。
-func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, schedulerCache service.SchedulerCache) *accountRepository {
-	r := &accountRepository{client: client, sql: sqlq, schedulerCache: schedulerCache}
+func newAccountRepositoryWithSQL(client *dbent.Client, sqlq sqlExecutor, cache service.SchedulerCache) *accountRepository {
+	r := &accountRepository{client: client, sql: sqlq, schedulerCache: cache}
+	if db, ok := sqlq.(*sql.DB); ok && db != nil && client != nil {
+		if c, ok := cache.(*schedulerCache); ok && c != nil {
+			c.setModelRejectionLoader(r.loadCommittedSchedulerAccounts)
+		}
+	}
 	if db, ok := sqlq.(*sql.DB); ok && isPostgresDriver(db) {
 		r.openAIReads = &openAIAccountReads{db: db}
 	}
 	return r
+}
+
+// A delayed publisher may carry an Ent transaction. Resolve conflicts
+// against committed data, retaining cancellation and deadlines.
+func (r *accountRepository) loadCommittedSchedulerAccounts(ctx context.Context, ids []int64) ([]service.Account, error) {
+	ctx = dbent.NewTxContext(ctx, nil)
+	var accounts []*dbent.Account
+	for batch := range slices.Chunk(ids, postgresParameterBatchSize) {
+		rows, err := r.client.Account.Query().Where(dbaccount.IDIn(batch...)).All(ctx)
+		if err != nil {
+			return nil, err
+		}
+		accounts = append(accounts, rows...)
+	}
+	return r.accountsToService(ctx, accounts)
 }
 
 func (r *accountRepository) Create(ctx context.Context, account *service.Account) error {

@@ -40,8 +40,8 @@ func (d *OpenAIWSRecoveryDetail) RetryAfterSeconds(now time.Time) int64 {
 	return int64((d.retryAt.Sub(now) + time.Second - 1) / time.Second)
 }
 
-// Only an established backoff implements this sentinel. A confirmation
-// timeout is a retryable local failure, never permission for HTTP recovery.
+// An established backoff or independently authorized HTTP confirmation
+// can return this sentinel. A confirmation timeout cannot authorize a bridge.
 type openAIWSEdgeBlocked struct{ detail *OpenAIWSRecoveryDetail }
 
 func (*openAIWSEdgeBlocked) Error() string { return errOpenAIWSEdgeBackoff.Error() }

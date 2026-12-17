@@ -19,6 +19,7 @@ func TestOpenAIWSPoolAuthenticatedReuseAcrossCredentialKinds(t *testing.T) {
 		agent bool
 	}{
 		{"api_key", AccountTypeAPIKey, false},
+		{"oauth", AccountTypeOAuth, false},
 		{"setup_token", AccountTypeSetupToken, false},
 		{"agent_identity", AccountTypeOAuth, true},
 	} {
@@ -108,6 +109,18 @@ func TestOpenAIWSPoolAuthenticatedReuseAcrossCredentialKinds(t *testing.T) {
 					deny(r)
 				}
 				req.oauthReuseScope = scope(1, 2, 3, endpoint, "", "gpt-5.5", mode)
+				// An admin may update only Extra without rotating the bearer.
+				for _, profile := range []string{"rustls", "none", "nodejs24"} {
+					r := cloneOpenAIWSAcquireRequest(req)
+					r.Account = snapshotOpenAIInferenceAttemptAccount(account)
+					r.Account.Extra = map[string]any{"codex_tls_profile": profile}
+					r.oauthReuseScope = openAIWSOAuthReuseScope(c, r.Account, endpoint, "", "gpt-5.5", mode)
+					if account.UsesOpenAICodexProtocol() && profile != "rustls" {
+						deny(r)
+					} else {
+						require.Equal(t, original, r.oauthReuseScope)
+					}
+				}
 				for _, preferred := range []bool{false, true} {
 					req.ForcePreferredConn = preferred
 					if preferred {

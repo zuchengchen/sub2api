@@ -22,7 +22,10 @@ func recordOpenAIWSRecoveryEvent(event string) {
 
 // RecordOpenAIWSTerminalEdge counts a client-visible failure, after recovery
 // options have been exhausted. It is not incremented by a failed attempt.
-func RecordOpenAIWSTerminalEdge() {
+func RecordOpenAIWSTerminalEdge(detail *OpenAIWSRecoveryDetail) {
+	if detail != nil && detail.BridgeDenied != "" {
+		recordOpenAIWSEdgeAction("native_denied_" + detail.BridgeDenied)
+	}
 	recordOpenAIWSRecoveryEvent("terminal_edge")
 }
 

@@ -265,7 +265,9 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 			}
 
 			errCh := make(chan error, 1)
+			handlerDone := make(chan struct{})
 			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handlerDone)
 				conn, err := coderws.Accept(w, r, nil)
 				if err != nil {
 					errCh <- err
@@ -290,17 +292,27 @@ func TestOpenAIWSPassthroughLargeFirstMessageFollowsUpstreamLimit(t *testing.T) 
 
 			clientConn, _, err := coderws.Dial(context.Background(), "ws"+strings.TrimPrefix(wsServer.URL, "http"), nil)
 			require.NoError(t, err)
-			defer func() { _ = clientConn.CloseNow() }()
+			defer func() {
+				// httptest.Server.Close does not wait for hijacked connections.
+				// Join the handler even when the client read or an assertion fails.
+				_ = clientConn.CloseNow()
+				select {
+				case <-handlerDone:
+				case <-time.After(largeFirstMessageReadTimeout):
+					t.Error("timed out waiting for the first-frame handler to exit")
+				}
+			}()
 			writeCtx, cancelWrite := context.WithTimeout(context.Background(), 20*time.Second)
-			require.NoError(t, clientConn.Write(writeCtx, coderws.MessageText, payload))
+			writeErr := clientConn.Write(writeCtx, coderws.MessageText, payload)
 			cancelWrite()
+			require.NoError(t, writeErr)
 
 			wantResponseID := "resp_large_ws"
 			if tt.wantBridge {
 				wantResponseID = "resp_large_bridge"
 			}
 			for {
-				readCtx, cancelRead := context.WithTimeout(context.Background(), 10*time.Second)
+				readCtx, cancelRead := context.WithTimeout(context.Background(), largeFirstMessageReadTimeout)
 				_, event, readErr := clientConn.Read(readCtx)
 				cancelRead()
 				require.NoError(t, readErr)

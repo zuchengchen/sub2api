@@ -83,14 +83,22 @@ type openAIWSUnauthorizedAttemptCapture struct {
 }
 
 type openAIWSAcquireRequest struct {
+	fillEligibility openAIWSFillEligibility
+	fillRoute       string
 	// Local request metadata. Never sent on the wire.
-	sessionGeneration uint64
-	oauthReuseScope   string
-	httpOrigin        bool // diagnostic only, including when a dial has no backoff lease
-	preconnect        bool // reserve a fresh, private socket pending first-frame admission
-	Account           *Account
-	WSURL             string
-	Headers           http.Header
+	sessionGeneration                                       uint64
+	oauthReuseScope                                         string
+	reuseModelProtocol                                      string // hashed for miss attribution only
+	reconnecting, adaptiveEligible, httpStream, passthrough bool
+	safeHTTPConfirmation                                    bool
+	backgroundFill, edgeConfirm, edgeProbe                  bool
+	fillGuard                                               openAIWSFillGuard
+	fillTarget                                              string
+	httpOrigin                                              bool // diagnostic only, including when a dial has no backoff lease
+	preconnect                                              bool // reserve a fresh, private socket pending first-frame admission
+	Account                                                 *Account
+	WSURL                                                   string
+	Headers                                                 http.Header
 	// HeadersFactory resolves authentication for this dial, including a fresh
 	// OAuth owner when the stored credentials have rotated. Neither its bearer
 	// nor the resolved owner is retained in a prewarm snapshot or a dial error.
@@ -339,6 +347,10 @@ type openAIWSConn struct {
 	modelAttempt           openAIWSModelAttempt
 	handshakeHeaders       http.Header
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
+	reuseModelProtocol     string
+	reuseScope             string
+	fillGuard              openAIWSFillGuard
+	fillTarget             string
 	routingAffinity        string
 	cookieExpiresAt        time.Time
 	cookieDraining         atomic.Bool
@@ -369,10 +381,11 @@ type openAIWSConn struct {
 	// unusable 表示空闲期收到数据被判为脏连接：持有令牌不再借出，由池在锁外关闭。
 	unusable atomic.Bool
 
-	waiters       atomic.Int32
-	createdAtNano atomic.Int64
-	lastUsedNano  atomic.Int64
-	prewarmed     atomic.Bool
+	businessWrites atomic.Uint64
+	waiters        atomic.Int32
+	createdAtNano  atomic.Int64
+	lastUsedNano   atomic.Int64
+	prewarmed      atomic.Bool
 	// The leased socket is authoritative; a session map is only an affinity hint.
 	deltaCheckpoint atomic.Pointer[openAIWSDeltaChainState]
 }
@@ -918,6 +931,8 @@ type openAIWSAccountPool struct {
 	lastCleanupAt            time.Time
 	lastAcquire              *openAIWSAcquireRequest
 	prewarmActive            bool
+	fill                     *openAIWSFill
+	rejectedFillUntil        map[openAIWSEdgeBackoffKey]time.Time
 	prewarmUntil             time.Time
 	prewarmFails             int
 	prewarmFailAt            time.Time
@@ -974,6 +989,7 @@ type openAIWSConnPool struct {
 	cfg *config.Config
 	// 通过接口解耦底层 WS 客户端实现，默认使用 coder/websocket。
 	clientDialer      openAIWSClientDialer
+	fillService       *OpenAIGatewayService
 	cookieValidatorMu sync.RWMutex
 	cookieValidator   func(context.Context, *Account, *openAIWSConnLease) error
 	cookieEligibility func(context.Context, *Account) error
@@ -1100,14 +1116,24 @@ func (p *openAIWSConnPool) Close() {
 			}
 			ap.mu.Lock()
 			pending := ap.clearPreconnectsLocked()
+			ap.signalChangedLocked()
+			fill := ap.fill
+			if fill != nil {
+				fill.cancel()
+			}
+			var idle []*openAIWSConn
 			for _, conn := range ap.conns {
 				if conn != nil && !conn.isLeased() {
-					conn.close()
+					idle = append(idle, conn)
 				}
 			}
 			ap.mu.Unlock()
+			closeOpenAIWSConns(idle)
 			for _, conn := range pending {
 				conn.abort()
+			}
+			if fill != nil {
+				<-fill.done
 			}
 			return true
 		})
@@ -1296,9 +1322,13 @@ func (p *openAIWSConnPool) runBackgroundCleanupSweep(now time.Time) {
 // openAIWSAcquireQueueWait 跨广播重选与递归重试累计一次获取的排队耗时，
 // 由 Acquire 在统一出口写入租约与指标，任何成功路径都不会漏记。
 type openAIWSAcquireQueueWait struct {
-	queued  bool
-	rewoken bool
-	total   time.Duration
+	// Carries a pending admission across a soft-hint rescan, including
+	// health-check retries that reenter acquire with the same checkout.
+	pendingHTTP *openAIWSEdgeWait
+	miss        string
+	queued      bool
+	rewoken     bool
+	total       time.Duration
 }
 
 func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireRequest) (*openAIWSConnLease, error) {
@@ -1315,11 +1345,25 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	}
 	queueWait := &openAIWSAcquireQueueWait{}
 	lease, err := p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0, queueWait)
-	if lease != nil && queueWait.rewoken {
+	if (lease == nil || !lease.reused) && queueWait.miss != "" {
+		recordOpenAIWSReuseMiss(queueWait.miss)
+	}
+	// A canceled, closed or otherwise interrupted rescan cannot turn an
+	// unresolved HTTP confirmation into a fallback-eligible pool error.
+	if wait := queueWait.pendingHTTP; wait != nil && err != nil {
+		if ctx.Err() != nil {
+			return nil, wait.exhausted()
+		}
+		return nil, wait.blocked(false)
+	}
+	if lease != nil && (queueWait.rewoken || queueWait.pendingHTTP != nil) {
 		// 广播重选经 tryAcquire 拿令牌，不像排队分支那样在取得令牌后检查取消，
 		// 这里补上复查：上下文已取消就归还令牌并按取消返回。
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lease.Release()
+			if wait := queueWait.pendingHTTP; wait != nil {
+				return nil, wait.exhausted()
+			}
 			return nil, ctxErr
 		}
 	}
@@ -1363,18 +1407,34 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 		return p.acquirePreconnect(ctx, req)
 	}
 
+	// A committed preconnection may not carry a dial guard. If admission
+	// detects local protection, recheck the pool once without the soft
+	// routing preference, keeping every handshake compatibility check.
+	var localDeferral error
+	if queueWait.pendingHTTP != nil {
+		localDeferral = queueWait.pendingHTTP
+	}
 retryAcquire:
 	accountID := req.Account.ID
 	compatibility := req.handshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
+		queueWait.miss = "capacity"
 		return nil, errOpenAIWSConnQueueFull
 	}
 	var evicted []*openAIWSConn
 	var replacement *openAIWSConn
 	ap := p.getOrCreateAccountPool(accountID)
 	ap.mu.Lock()
+	if p.closed.Load() {
+		ap.mu.Unlock()
+		return nil, errOpenAIWSConnClosed
+	}
+	if err := ctx.Err(); err != nil {
+		ap.mu.Unlock()
+		return nil, err
+	}
 	acquireGeneration := ap.generation
 	now := time.Now()
 	candidate := compatibility.cookieGeneration != "" && (compatibility.cookieProbe || compatibility.cookieGeneration != ap.cookieGenerations[compatibility.cookieSlot])
@@ -1398,6 +1458,7 @@ retryAcquire:
 
 	if allowReuse {
 		if forcePreferredConn {
+			queueWait.miss = "stale"
 			if preferredConnID == "" {
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
@@ -1406,6 +1467,9 @@ retryAcquire:
 			}
 			preferredConn, ok := ap.conns[preferredConnID]
 			if !ok || !preferredConn.matchesPreferredHandshakeCompatibility(compatibility) {
+				if ok {
+					queueWait.miss = openAIWSConnMismatch(preferredConn, req, compatibility)
+				}
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
@@ -1434,8 +1498,7 @@ retryAcquire:
 					reused:    true,
 				}
 				p.metrics.acquireReuseTotal.Add(1)
-				p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-				p.ensureTargetIdleAsync(accountID)
+				p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 				return lease, nil
 			}
 
@@ -1448,10 +1511,12 @@ retryAcquire:
 			connPick := time.Since(pickStartedAt)
 			p.recordConnPickDuration(connPick)
 			if int(preferredConn.waiters.Load()) >= p.queueLimitPerConn() {
+				queueWait.miss = "capacity"
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
 				return nil, errOpenAIWSConnQueueFull
 			}
+			queueWait.miss = "busy"
 			preferredConn.waiters.Add(1)
 			ap.mu.Unlock()
 			closeOpenAIWSConns(evicted)
@@ -1491,8 +1556,7 @@ retryAcquire:
 				reused:    true,
 			}
 			p.metrics.acquireReuseTotal.Add(1)
-			p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-			p.ensureTargetIdleAsync(accountID)
+			p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 			return lease, nil
 		}
 
@@ -1514,8 +1578,7 @@ retryAcquire:
 				}
 				lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick, reused: true}
 				p.metrics.acquireReuseTotal.Add(1)
-				p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-				p.ensureTargetIdleAsync(accountID)
+				p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 				return lease, nil
 			} else if conn, ok := ap.conns[preferredConnID]; ok {
 				p.dropDeadConnLocked(ap, conn, &evicted)
@@ -1543,20 +1606,24 @@ retryAcquire:
 			}
 			lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: best, connPick: connPick, reused: true}
 			p.metrics.acquireReuseTotal.Add(1)
-			p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-			p.ensureTargetIdleAsync(accountID)
+			p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 			return lease, nil
 		} else if best != nil {
 			p.dropDeadConnLocked(ap, best, &evicted)
 		}
 		// The oldest matching socket may be busy or have stale frames.
 		// Try other sockets with the same hint before fresh-dial admission.
-		// Keep the existing cross-hint policy for unhinted or full pools.
-		allowOtherHints := routingAffinity == "" || p.cookieRequestAtCapacityLocked(ap, compatibility, effectiveMaxConns)
-		if best != nil || allowOtherHints {
+		// Honor a soft hint while healthy. During confirmation or cooldown,
+		// prefer an otherwise compatible idle socket on the affected route.
+		allowOtherHints := localDeferral != nil || routingAffinity == "" || p.cookieRequestAtCapacityLocked(ap, compatibility, effectiveMaxConns)
+		checkProtected := req.BeforeFreshDial != nil && req.oauthReuseScope != ""
+		if best != nil || allowOtherHints || checkProtected {
 			for _, conn := range ap.conns {
-				if conn == nil || conn == best || (!allowOtherHints && !conn.matchesRoutingAffinity(routingAffinity)) ||
-					!conn.matchesHandshakeCompatibility(compatibility) {
+				if conn == nil || conn == best || !conn.matchesHandshakeCompatibility(compatibility) {
+					continue
+				}
+				if !allowOtherHints && !conn.matchesRoutingAffinity(routingAffinity) &&
+					(!checkProtected || conn.isLeased() || !conn.fillGuard.blocked() || req.openAIWSFillTarget(compatibility) != conn.fillTarget) {
 					continue
 				}
 				if conn.tryAcquire() {
@@ -1576,8 +1643,7 @@ retryAcquire:
 					}
 					lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick, reused: true}
 					p.metrics.acquireReuseTotal.Add(1)
-					p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-					p.ensureTargetIdleAsync(accountID)
+					p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 					return lease, nil
 				}
 				p.dropDeadConnLocked(ap, conn, &evicted)
@@ -1599,6 +1665,35 @@ retryAcquire:
 		}
 	}
 
+	if localDeferral != nil {
+		ap.mu.Unlock()
+		closeOpenAIWSConns(evicted)
+		var wait *openAIWSEdgeWait
+		if !errors.As(localDeferral, &wait) {
+			return nil, localDeferral
+		}
+		queueWait.pendingHTTP = nil
+		if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+			return nil, err
+		}
+		localDeferral = nil
+		goto retryAcquire
+	}
+	queueWait.miss = openAIWSReuseMissLocked(ap, req, compatibility, retry > 0 || len(evicted) > 0)
+	// A speculative handshake can never consume the last slot at the
+	// expense of a foreground acquire. Wait for its actual release.
+	if ap.fill != nil && len(ap.conns)+ap.creating >= effectiveMaxConns {
+		ap.fill.cancel()
+		done := ap.fill.done
+		ap.mu.Unlock()
+		closeOpenAIWSConns(evicted)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-done:
+			goto retryAcquire
+		}
+	}
 	if !req.ForceNewConn && !candidate && p.cookieRequestAtCapacityLocked(ap, compatibility, effectiveMaxConns) {
 		affine := p.pickLeastBusyConnWithRoutingAffinityLocked(ap, compatibility, routingAffinity)
 		idle := p.pickOldestIdleConnWithoutHandshakeCompatibilityLocked(ap, compatibility)
@@ -1686,7 +1781,7 @@ retryAcquire:
 					ap.mu.Unlock()
 					return err
 				}
-				if ap.generation != acquireGeneration || ap.conns[replacement.id] != replacement {
+				if p.closed.Load() || ap.generation != acquireGeneration || ap.conns[replacement.id] != replacement {
 					ap.mu.Unlock()
 					return errOpenAIWSConnClosed
 				}
@@ -1703,6 +1798,10 @@ retryAcquire:
 			}
 		}
 		conn, dialErr := p.dialConnBeforeOpen(ctx, req, beforeDial)
+		var wait *openAIWSEdgeWait
+		if dialErr != nil && errors.As(dialErr, &wait) && wait != nil && wait.http {
+			queueWait.pendingHTTP = wait
+		}
 		if replacement != nil {
 			// A refused/canceled admission must make the original socket
 			// available again. On admission it has already been retired.
@@ -1726,19 +1825,38 @@ retryAcquire:
 		ap.creating--
 		ap.adjustCookieCreatingLocked(compatibility, -1)
 		_, retired := ap.retiredCookieGenerations[compatibility.cookieGeneration]
-		if ap.generation != acquireGeneration || retired {
+		if p.closed.Load() || ap.generation != acquireGeneration || retired {
 			ap.signalChangedLocked()
 			ap.mu.Unlock()
 			if conn != nil {
 				conn.close()
 			}
-			if retry < 1 {
+			if retry < 1 && queueWait.pendingHTTP == nil {
 				return p.acquire(ctx, req, retry+1, queueWait)
 			}
 			return nil, errOpenAIWSConnClosed
 		}
 		if dialErr != nil {
-			if !errors.Is(dialErr, errOpenAIWSEdgeBackoff) {
+			if wait != nil || errors.Is(dialErr, errOpenAIWSEdgeBackoff) {
+				ap.signalChangedLocked()
+				ap.mu.Unlock()
+				// A bare error has no scope evidence for relaxing affinity.
+				var blocked *openAIWSEdgeBlocked
+				if allowReuse && !forcePreferredConn && routingAffinity != "" && req.oauthReuseScope != "" && compatibility.cookieGeneration == "" &&
+					(wait != nil || (errors.As(dialErr, &blocked) && blocked != nil && blocked.detail != nil)) {
+					localDeferral = dialErr
+					goto retryAcquire
+				}
+				if wait == nil {
+					return nil, dialErr
+				}
+				queueWait.pendingHTTP = nil
+				if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+					return nil, err
+				}
+				goto retryAcquire
+			}
+			if !openAIWSEdgeBackoffEligibleFailure(dialErr) {
 				ap.prewarmFails++
 				ap.prewarmFailAt = time.Now()
 			}
@@ -1759,12 +1877,12 @@ retryAcquire:
 		ap.mu.Unlock()
 		p.metrics.acquireCreateTotal.Add(1)
 		lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick}
-		p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-		p.ensureTargetIdleAsync(accountID)
+		p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 		return lease, nil
 	}
 
 	if req.ForceNewConn {
+		queueWait.miss = "capacity"
 		p.recordConnPickDuration(time.Since(pickStartedAt))
 		ap.mu.Unlock()
 		closeOpenAIWSConns(evicted)
@@ -1781,6 +1899,7 @@ acquireAtCapacity:
 		return nil, errOpenAIWSConnClosed
 	}
 	if int(target.waiters.Load()) >= p.queueLimitPerConn() {
+		queueWait.miss = "capacity"
 		ap.mu.Unlock()
 		closeOpenAIWSConns(evicted)
 		return nil, errOpenAIWSConnQueueFull
@@ -1831,8 +1950,7 @@ acquireAtCapacity:
 
 	lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: target, connPick: connPick, reused: true}
 	p.metrics.acquireReuseTotal.Add(1)
-	p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
-	p.ensureTargetIdleAsync(accountID)
+	p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 	return lease, nil
 }
 
@@ -1867,6 +1985,9 @@ func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 		}
 		ap.mu.Unlock()
 		return
+	}
+	if ap.fill != nil && req.fillTarget != ap.fill.target {
+		ap.fill.cancel()
 	}
 	ap.lastAcquire = cloneOpenAIWSPersistentAcquireRequest(&req)
 	if strings.TrimSpace(req.Headers.Get(openAICookieWSGenerationHeader)) != "" {
@@ -2071,6 +2192,10 @@ func (p *openAIWSConnPool) releaseConn(accountID int64, conn *openAIWSConn) {
 	if remove {
 		delete(ap.conns, conn.id)
 		delete(ap.pinnedConns, conn.id)
+	}
+	if ap.fill != nil && ap.fill.target != "" && ap.fill.target == conn.fillTarget &&
+		p.openAIWSScopedFillNeedLocked(ap, conn.fillTarget, ap.fill.limit, 1) == 0 {
+		ap.fill.cancel()
 	}
 	ap.signalChangedLocked()
 	ap.mu.Unlock()
@@ -2301,88 +2426,6 @@ func (p *openAIWSConnPool) AccountPoolLoad(accountID int64) (inflight int, waite
 	return inflight, waiters, conns
 }
 
-func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
-	if p == nil || accountID <= 0 {
-		return
-	}
-
-	var req openAIWSAcquireRequest
-	generation := uint64(0)
-	need := 0
-	ap, ok := p.getAccountPool(accountID)
-	if !ok || ap == nil {
-		return
-	}
-	ap.mu.Lock()
-	defer ap.mu.Unlock()
-	if ap.lastAcquire == nil {
-		return
-	}
-	// Cookie sockets are warmed by the verified-minimum worker, which owns
-	// model validation and safe assignment of an initially empty scope.
-	if ap.lastAcquire.Headers.Get(openAICookieWSGenerationHeader) != "" {
-		return
-	}
-	if _, err := openAIWSCookieExpiry(ap.lastAcquire.Headers); err != nil {
-		return
-	}
-	if ap.prewarmActive {
-		return
-	}
-	now := time.Now()
-	if !ap.prewarmUntil.IsZero() && now.Before(ap.prewarmUntil) {
-		return
-	}
-	if p.shouldSuppressPrewarmLocked(ap, now) {
-		return
-	}
-	effectiveMaxConns := p.maxConnsHardCap()
-	if ap.lastAcquire != nil && ap.lastAcquire.Account != nil {
-		effectiveMaxConns = p.effectiveMaxConnsByAccount(ap.lastAcquire.Account)
-	}
-	if ap.lastAcquire.Headers.Get(openAICookieWSGenerationHeader) != "" && effectiveMaxConns > 1 {
-		effectiveMaxConns--
-	}
-	target := p.targetConnCountLocked(ap, effectiveMaxConns)
-	current := len(ap.conns) + ap.creating
-	if current >= target {
-		return
-	}
-	need = target - current
-	if need <= 0 {
-		return
-	}
-	req = cloneOpenAIWSAcquireRequest(*ap.lastAcquire)
-	key := req.handshakeCompatibility()
-	if key.cookieGeneration != "" {
-		if key.cookieProbe || key.cookieGeneration != ap.cookieGenerations[key.cookieSlot] {
-			return
-		}
-		remaining := openAIWSCookieSlotConnLimit - ap.cookieCreating[key.cookieSlot]
-		for _, conn := range ap.conns {
-			if conn != nil && conn.cookieGeneration() != "" && !conn.handshakeCompatibility.cookieProbe && conn.handshakeCompatibility.cookieSlot == key.cookieSlot {
-				remaining--
-			}
-		}
-		if remaining < need {
-			need = remaining
-		}
-		if need <= 0 {
-			return
-		}
-	}
-	generation = ap.generation
-	ap.prewarmActive = true
-	if cooldown := p.prewarmCooldown(); cooldown > 0 {
-		ap.prewarmUntil = now.Add(cooldown)
-	}
-	ap.creating += need
-	ap.adjustCookieCreatingLocked(key, need)
-	p.metrics.scaleUpTotal.Add(int64(need))
-
-	go p.prewarmConns(accountID, req, need, generation)
-}
-
 func (p *openAIWSConnPool) targetConnCountLocked(ap *openAIWSAccountPool, maxConns int) int {
 	if ap == nil {
 		return 0
@@ -2421,95 +2464,6 @@ func (p *openAIWSConnPool) targetConnCountLocked(ap *openAIWSAccountPool, maxCon
 		target = maxConns
 	}
 	return target
-}
-
-func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequest, total int, generations ...uint64) {
-	key := req.handshakeCompatibility()
-	if key.cookieGeneration != "" {
-		if ap, ok := p.getAccountPool(accountID); ok && ap != nil {
-			ap.mu.Lock()
-			ap.creating -= total
-			ap.adjustCookieCreatingLocked(key, -total)
-			ap.prewarmActive = false
-			ap.signalChangedLocked()
-			ap.mu.Unlock()
-		}
-		return
-	}
-	generation := uint64(0)
-	if len(generations) > 0 {
-		generation = generations[0]
-	}
-	staleTarget := false
-	defer func() {
-		if ap, ok := p.getAccountPool(accountID); ok && ap != nil {
-			ap.mu.Lock()
-			ap.prewarmActive = false
-			ap.signalChangedLocked()
-			ap.mu.Unlock()
-		}
-		if staleTarget {
-			// A newer acquire arrived while the old dial was in flight. Re-run
-			// target selection only after clearing prewarmActive so the latest
-			// beta/hint target can fill the idle budget.
-			p.ensureTargetIdleAsync(accountID)
-		}
-	}()
-
-	for i := 0; i < total; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), p.dialTimeout()+openAIWSConnPrewarmExtraDelay)
-		conn, err := p.dialConn(ctx, req)
-		cancel()
-
-		ap, ok := p.getAccountPool(accountID)
-		if !ok || ap == nil {
-			if conn != nil {
-				conn.close()
-			}
-			return
-		}
-		ap.mu.Lock()
-		if ap.creating > 0 {
-			ap.creating--
-		}
-		ap.adjustCookieCreatingLocked(key, -1)
-		if err != nil {
-			ap.prewarmFails++
-			ap.prewarmFailAt = time.Now()
-			ap.signalChangedLocked()
-			ap.mu.Unlock()
-			continue
-		}
-		_, retired := ap.retiredCookieGenerations[key.cookieGeneration]
-		if ap.generation != generation || ap.lastAcquire == nil || retired {
-			ap.mu.Unlock()
-			conn.close()
-			continue
-		}
-		if conn.cookieExpired(time.Now()) {
-			ap.mu.Unlock()
-			conn.close()
-			continue
-		}
-		if !sameOpenAIWSPrewarmTarget(req, *ap.lastAcquire) {
-			staleTarget = true
-			ap.signalChangedLocked()
-			ap.mu.Unlock()
-			conn.close()
-			continue
-		}
-		if p.cookieRequestAtCapacityLocked(ap, key, p.effectiveMaxConnsByAccount(req.Account)) {
-			ap.signalChangedLocked()
-			ap.mu.Unlock()
-			conn.close()
-			continue
-		}
-		ap.conns[conn.id] = conn
-		ap.prewarmFails = 0
-		ap.prewarmFailAt = time.Time{}
-		ap.signalChangedLocked()
-		ap.mu.Unlock()
-	}
 }
 
 // RotateCookieGeneration preserves the original slot-zero API.
@@ -2592,6 +2546,10 @@ func (p *openAIWSConnPool) ClearAccount(accountID int64) {
 	}
 	ap.mu.Lock()
 	ap.generation++
+	if ap.fill != nil {
+		ap.fill.cancel()
+	}
+	ap.rejectedFillUntil = nil
 	pending := ap.clearPreconnectsLocked()
 	conns := make([]*openAIWSConn, 0, len(ap.conns))
 	for id, conn := range ap.conns {
@@ -2751,7 +2709,12 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	headers := cloneHeader(req.Headers)
 	credentialOwner := req.Account
 	var err error
-	if req.HeadersFactory != nil {
+	if req.backgroundFill && req.oauthReuseScope != "" {
+		headers, credentialOwner, err = p.openAIWSFillAuth(ctx, req, headers)
+		if err != nil {
+			return nil, err
+		}
+	} else if req.HeadersFactory != nil {
 		headers, credentialOwner, err = req.HeadersFactory(ctx, headers)
 		if err != nil {
 			return nil, err
@@ -2773,6 +2736,12 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	var handshakeHeaders http.Header
 	var edgeLease *openAIWSEdgeDialLease
 	if req.BeforeFreshDial != nil {
+		// Early HTTP selection would reuse the entry credential. A refresh
+		// here must finish through the ordinary WS authentication path.
+		if req.httpOrigin && (req.Headers.Get("Authorization") != headers.Get("Authorization") ||
+			req.Headers.Get("Chatgpt-Account-Id") != headers.Get("Chatgpt-Account-Id")) {
+			req.safeHTTPConfirmation, req.adaptiveEligible = false, false
+		}
 		edgeLease, err = req.BeforeFreshDial(ctx, openAIWSFreshDialInfo{
 			credentialOwner: credentialOwner,
 			Request:         req, Headers: headers, Config: p.cfg, Dialer: p.clientDialer,
@@ -2782,6 +2751,7 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 			return nil, err
 		}
 		if edgeLease != nil {
+			req.edgeConfirm, req.edgeProbe = edgeLease.confirm, edgeLease.probe
 			ctx = edgeLease.Context()
 		}
 	}
@@ -2815,6 +2785,20 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	}
 	modelAttempt := openAIWSModelAttemptForDial(req.Account, modelOwner, headers)
 	dialCompatibility := req.compatibilityAtDial(modelOwner, headers)
+	if req.oauthReuseScope != "" {
+		req.Headers = headers
+	}
+	if req.backgroundFill {
+		if req.fillTarget != "" && req.fillTarget != req.openAIWSFillTarget(dialCompatibility) {
+			return nil, errOpenAIWSFillAuthChanged
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if req.fillGuard.blocked() {
+			return nil, errOpenAIWSEdgeBackoff
+		}
+	}
 	conn, status, handshakeHeaders, err = dialOpenAIWSForAccount(ctx, p.cfg, req, headers, p.clientDialer)
 	modelAttempt = modelAttempt.verified(conn, err)
 	if err != nil {
@@ -2864,10 +2848,15 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
 	pooledConn.handshakeCompatibility = dialCompatibility
-	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
-	if req.oauthReuseScope != "" {
-		req.Headers = headers
+	pooledConn.reuseScope = req.oauthReuseScope
+	pooledConn.fillTarget = req.openAIWSFillTarget(dialCompatibility)
+	pooledConn.reuseModelProtocol = req.reuseModelProtocol
+	if edgeLease != nil {
+		pooledConn.fillGuard = openAIWSFillGuard{registry: edgeLease.registry, key: edgeLease.key}
+	} else if req.backgroundFill {
+		pooledConn.fillGuard = req.fillGuard
 	}
+	pooledConn.cookieScope = pooledConn.handshakeCompatibility.cookieScope
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	pooledConn.cookieExpiresAt = cookieExpiry
 	return pooledConn, nil
@@ -3046,18 +3035,33 @@ func cloneOpenAIWSAcquireRequestPtr(req *openAIWSAcquireRequest) *openAIWSAcquir
 	return &copied
 }
 
-// Authentication factories remain refreshable during prewarm. A caller's
-// short backoff eligibility and identity must never be retained in pool state.
+// Scoped requests keep only the target digest and capacity settings.
+// Cookie lifecycle snapshots never participate in speculative fill.
 func cloneOpenAIWSPersistentAcquireRequest(req *openAIWSAcquireRequest) *openAIWSAcquireRequest {
-	copied := cloneOpenAIWSAcquireRequestPtr(req)
-	if copied != nil {
-		copied.BeforeFreshDial = nil
-		copied.captureUnauthorizedAttempt = nil
+	if req == nil {
+		return nil
+	}
+	// No auth headers, session identifiers, target URL or foreground
+	// closures. A live checkout supplies the transient dial inputs.
+	copied := &openAIWSAcquireRequest{fillTarget: req.fillTarget}
+	if a := req.Account; a != nil {
+		copied.Account = &Account{ID: a.ID, Type: a.Type, Platform: a.Platform, Concurrency: a.Concurrency}
+	}
+	if req.Headers.Get(openAICookieWSGenerationHeader) != "" {
+		copied.Headers = make(http.Header)
+		for _, name := range []string{openAICookieWSGenerationHeader, openAICookieWSExpiresHeader, openAICookieWSSlotHeader, openAICookieWSProbeHeader} {
+			if value := req.Headers.Get(name); value != "" {
+				copied.Headers.Set(name, value)
+			}
+		}
 	}
 	return copied
 }
 
 func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
+	if a.fillTarget != "" || b.fillTarget != "" {
+		return a.fillTarget == b.fillTarget
+	}
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
 		a.handshakeCompatibility() == b.handshakeCompatibility()

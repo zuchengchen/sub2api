@@ -92,15 +92,17 @@ type openAIWSEdgeBackoffSettings struct {
 }
 
 type openAIWSEdgeBackoffEntry struct {
-	epoch        uint64
-	failures     int
-	windowStart  time.Time
-	blockedUntil time.Time
-	probeUntil   time.Time
-	activeUntil  time.Time
-	lastTouched  time.Time
-	inFlight     int
-	confirmation chan struct{} // transient notification, closed on the next dial completion
+	epoch         uint64
+	failures      int
+	windowStart   time.Time
+	blockedUntil  time.Time
+	adaptiveUntil time.Time // only a proven, HTTP-originated equivalent request may use this extension
+	adaptiveStep  uint8
+	probeUntil    time.Time
+	activeUntil   time.Time
+	lastTouched   time.Time
+	inFlight      int
+	confirmation  chan struct{} // transient notification, closed on the next dial completion
 }
 
 // Only digests, counters, timestamps and a per-key notification channel live here.
@@ -149,6 +151,8 @@ type openAIWSEdgeDialLease struct {
 	entry        *openAIWSEdgeBackoffEntry
 	epoch        uint64
 	probe        bool
+	confirm      bool
+	adaptive     bool
 	native       bool
 	observed     bool // this rejection was counted in the current epoch
 	tripped      bool // published by Finish to the caller responsible for this dial
@@ -175,7 +179,7 @@ func (b *openAIWSEdgeBackoff) Acquire(ctx context.Context, key openAIWSEdgeBacko
 	return lease, bypass
 }
 
-// A first confirmed failure is insufficient to bridge. Let one native dial
+// A first confirmed failure is insufficient to bridge. Let one foreground dial
 // confirm it while concurrent arrivals wait briefly for the same outcome.
 // There is no wait or extra serialization for a healthy route.
 func (b *openAIWSEdgeBackoff) acquire(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native bool) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
@@ -185,10 +189,32 @@ func (b *openAIWSEdgeBackoff) acquire(ctx context.Context, key openAIWSEdgeBacko
 // Take the reason and deadline under the same lock as admission. Looking up
 // the entry after unlocking could report another caller's probe or cooldown.
 func (b *openAIWSEdgeBackoff) acquireForDial(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native bool, decision *OpenAIWSRecoveryDetail) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
+	return b.acquireTransport(ctx, key, now, native, false, decision)
+}
+
+func (e *openAIWSEdgeBackoffEntry) notify() {
+	if e.confirmation != nil {
+		close(e.confirmation)
+		e.confirmation = nil
+	}
+}
+
+func (e *openAIWSEdgeBackoffEntry) changed() <-chan struct{} {
+	if e.confirmation == nil {
+		e.confirmation = make(chan struct{})
+	}
+	return e.confirmation
+}
+
+// The adaptive extension changes only HTTP fresh-dial admission. Ordinary
+// traffic retains the original deadline and can restore the route for all
+// eligible callers by succeeding on the same exclusive probe.
+func (b *openAIWSEdgeBackoff) acquireTransport(ctx context.Context, key openAIWSEdgeBackoffKey, now time.Time, native, adaptive bool, decision *OpenAIWSRecoveryDetail) (lease *openAIWSEdgeDialLease, bypass bool, wait <-chan struct{}) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	lease = &openAIWSEdgeDialLease{ctx: ctx, native: native}
+	adaptive = adaptive && !native
+	lease = &openAIWSEdgeDialLease{ctx: ctx, native: native, adaptive: adaptive}
 	if b == nil || b.settings.Disabled || key == (openAIWSEdgeBackoffKey{}) || ctx.Err() != nil {
 		return lease, false, nil
 	}
@@ -204,40 +230,63 @@ func (b *openAIWSEdgeBackoff) acquireForDial(ctx context.Context, key openAIWSEd
 		b.entries[key] = entry
 	}
 	entry.lastTouched = now
-	if now.Before(entry.blockedUntil) || now.Before(entry.probeUntil) {
+	if now.Before(entry.probeUntil) {
 		if decision != nil {
-			if now.Before(entry.blockedUntil) {
-				*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeCooldown, retryAt: entry.blockedUntil}
-				decision.captureDelay(now)
+			*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeProbePending}
+		}
+		if native {
+			wait = entry.changed()
+		}
+		return nil, true, wait
+	}
+	extended := adaptive && !now.Before(entry.blockedUntil) && now.Before(entry.adaptiveUntil)
+	if now.Before(entry.blockedUntil) || extended {
+		if decision != nil {
+			*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeCooldown}
+			if extended {
+				// A local HTTP transport preference is not a user retry deadline.
+				decision.HTTPBackoff = "adaptive"
 			} else {
-				// ProbeTimeout bounds the probe. It does not predict when it will finish.
-				*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeProbePending}
+				decision.retryAt = entry.blockedUntil
+				decision.captureDelay(now)
 			}
 		}
 		return nil, true, nil
 	}
 	probe := !entry.blockedUntil.IsZero()
-	if probe {
-		// An expired abandoned probe is superseded. Its context has the same
-		// finite deadline, and any late completion belongs to an older epoch.
+	if probe || (entry.inFlight > 0 && !now.Before(entry.activeUntil)) {
+		// Supersede an expired lease. Its eventual completion must not
+		// release a newer confirmation or reset a fresh cooldown.
 		b.epoch++
 		entry.epoch = b.epoch
 		entry.inFlight = 0
-		entry.probeUntil = now.Add(b.settings.ProbeTimeout)
-	} else if !entry.windowStart.IsZero() && (now.Before(entry.windowStart) || now.Sub(entry.windowStart) >= b.settings.FailureWindow) {
-		entry.failures = 0
-		entry.windowStart = time.Time{}
+		entry.notify()
 	}
-	if native && !probe && entry.failures > 0 && entry.inFlight > 0 && now.Before(entry.activeUntil) {
-		if entry.confirmation == nil {
-			entry.confirmation = make(chan struct{})
-		}
-		return nil, false, entry.confirmation
-	}
-	// A half-open probe always gets its own bounded context. Ordinary fresh
-	// dials retain the caller's existing dial deadline; integration must pass
-	// the lease context to the same dialer deadline used elsewhere.
 	if probe {
+		entry.probeUntil = now.Add(b.settings.ProbeTimeout)
+	} else {
+		// Dials admitted before the first rejection may still be in
+		// flight. Do not add a confirmation until these have finished.
+		if entry.failures > 0 && entry.inFlight > 0 {
+			if decision != nil {
+				*decision = OpenAIWSRecoveryDetail{Cause: OpenAIWSEdgeConfirmationPending}
+			}
+			if native {
+				return nil, false, entry.changed()
+			}
+			// HTTP can use its own safe fallback. More restrictive requests
+			// must wait for the confirmation to finish before rechecking.
+			return nil, true, entry.changed()
+		}
+		if !entry.windowStart.IsZero() && (now.Before(entry.windowStart) || now.Sub(entry.windowStart) >= b.settings.FailureWindow) {
+			entry.failures = 0
+			entry.windowStart = time.Time{}
+		}
+		lease.confirm = entry.failures > 0
+	}
+	// Confirmation and recovery must stop using their dial slot by the
+	// lease expiry, even when acquisition has a later deadline.
+	if probe || lease.confirm {
 		lease.ctx, lease.cancel = context.WithTimeout(ctx, b.settings.ProbeTimeout)
 	} else {
 		lease.ctx = ctx
@@ -264,9 +313,11 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			return
 		}
 		edge := !canceled && openAIWSEdgeBackoffEligibleFailure(err)
-		if edge && l.native {
+		if edge {
+			// A redirected handshake may no longer represent our selected
+			// credential or endpoint. Do not update the original route.
 			dial, _ := openAIWSDialForbidden(err)
-			edge = dial.ResponseHeaders.Get("Retry-After") == "" && openAIWSDialAuthAttemptUnchanged(dial)
+			edge = openAIWSDialAuthAttemptUnchanged(dial) && (!l.native || dial.ResponseHeaders.Get("Retry-After") == "")
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
@@ -274,16 +325,16 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 		if entry != l.entry || entry.epoch != l.epoch {
 			return
 		}
-		if entry.confirmation != nil {
-			close(entry.confirmation)
-			entry.confirmation = nil
-		}
+		entry.notify()
 		entry.inFlight--
 		entry.lastTouched = now
 		if l.probe {
 			entry.probeUntil = time.Time{}
 		}
 		if !canceled && err == nil {
+			if l.probe && entry.adaptiveStep != 0 {
+				recordOpenAIWSEdgeAction("adaptive_recovered")
+			}
 			delete(b.entries, l.key)
 			return
 		}
@@ -304,6 +355,11 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			entry.failures = 0
 			entry.windowStart = now
 		}
+		if !l.native && !l.probe && entry.failures == 0 {
+			for range entry.inFlight {
+				recordOpenAIWSEdgeAction("http_inflight_at_first_rejection")
+			}
+		}
 		entry.failures++
 		l.observed = true
 		if l.probe || entry.failures >= openAIWSEdgeBackoffFailureThreshold {
@@ -312,8 +368,28 @@ func (l *openAIWSEdgeDialLease) Finish(err error, now time.Time) {
 			b.epoch++
 			entry.epoch = b.epoch
 			entry.inFlight = 0
-			entry.blockedUntil = now.Add(b.delay(l.key, entry.epoch))
+			delay := b.delay(l.key, entry.epoch)
+			entry.blockedUntil = now.Add(delay)
 			l.blockedUntil = entry.blockedUntil
+			// Only eligible HTTP probes can extend protection. Neither
+			// redirects nor provider wait advice constitute such evidence.
+			dial, _ := openAIWSDialForbidden(err)
+			if l.probe && l.adaptive && dial.ResponseHeaders.Get("Retry-After") == "" {
+				entry.adaptiveStep = min(entry.adaptiveStep+1, 2)
+				// With the default settings: 30s ±20%, 45s ±20%,
+				// then 60s. Clamp after jitter even with custom settings.
+				protection := min(b.settings.MaxDelay, delay+delay/2)
+				if entry.adaptiveStep == 2 {
+					protection = min(b.settings.MaxDelay, 2*b.settings.BaseDelay)
+				}
+				if protection > delay {
+					entry.adaptiveUntil = now.Add(protection)
+					recordOpenAIWSEdgeAction("adaptive_extend")
+				}
+			} else {
+				entry.adaptiveStep = 0
+				entry.adaptiveUntil = time.Time{}
+			}
 		}
 	})
 }
@@ -387,13 +463,15 @@ func (b *openAIWSEdgeBackoff) makeRoomLocked(now time.Time) bool {
 	if len(b.entries) < b.settings.MaxEntries {
 		return true
 	}
-	// Never evict a live probe or dial: evicting it could admit a second probe
-	// for the same key. Other idle entries use LRU; eviction only permits a
-	// fresh dial, so capacity pressure cannot suppress a different caller.
+	// Do not erase live protection under pressure. An untracked caller
+	// may still dial, but cannot evict another scope's active protection
+	// and cannot authorize speculative work without a tracked key.
 	var oldestKey openAIWSEdgeBackoffKey
 	var oldest *openAIWSEdgeBackoffEntry
 	for key, entry := range b.entries {
-		if entry.inFlight > 0 && now.Before(entry.activeUntil) {
+		if (entry.inFlight > 0 && now.Before(entry.activeUntil)) || now.Before(entry.blockedUntil) ||
+			now.Before(entry.adaptiveUntil) || now.Before(entry.probeUntil) ||
+			(entry.failures == 1 && now.Before(entry.windowStart.Add(b.settings.FailureWindow))) {
 			continue
 		}
 		if oldest == nil || entry.lastTouched.Before(oldest.lastTouched) {
@@ -403,6 +481,7 @@ func (b *openAIWSEdgeBackoff) makeRoomLocked(now time.Time) bool {
 	if oldest == nil {
 		return false
 	}
+	oldest.notify()
 	delete(b.entries, oldestKey)
 	return true
 }

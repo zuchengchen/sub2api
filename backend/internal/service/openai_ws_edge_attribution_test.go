@@ -109,8 +109,9 @@ func TestOpenAIWSEdgeHTTPBackoffAttribution(t *testing.T) {
 		require.NotContains(t, *raw, "bridge_denied")
 	}
 	reject(nil, "unscoped")
-	reject(acquire(), "observed")
-	confirming, late := acquire(), acquire()
+	// All three dials were already in flight when the first rejection arrived.
+	first, confirming, late := acquire(), acquire(), acquire()
+	reject(first, "observed")
 	reject(confirming, "cooldown_started")
 	reject(late, "ignored")
 	now = confirming.blockedUntil

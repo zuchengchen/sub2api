@@ -1522,6 +1522,9 @@ type GatewayOpenAIWSConfig struct {
 	// SessionDisableEnabled keeps a failed logical client session on HTTP.
 	// Other sessions using the same account retain their own transport choice.
 	SessionDisableEnabled bool `mapstructure:"session_disable_enabled"`
+	// AdaptiveHTTPEnabled extends protection for proven fresh HTTP requests
+	// after repeated edge rejections. Session fallback must also be enabled.
+	AdaptiveHTTPEnabled bool `mapstructure:"adaptive_http_enabled"`
 	// CodexHTTPH2Enabled: Codex OAuth 的 HTTP 出站模拟「自定义 CA」部署的官方
 	// 客户端（rustls-h2 TLS profile + codexwire h2 多路复用）。默认 false：官方
 	// Linux 客户端默认走 native-tls/OpenSSL、无 ALPN、HTTP/1.1、每请求新连接
@@ -2701,6 +2704,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.sticky_response_id_ttl_seconds", 3600)
 	viper.SetDefault("gateway.openai_ws.sticky_previous_response_ttl_seconds", 3600)
 	viper.SetDefault("gateway.openai_ws.session_disable_enabled", true)
+	viper.SetDefault("gateway.openai_ws.adaptive_http_enabled", false)
 	viper.SetDefault("gateway.openai_ws.session_disable_retry_ttl_ms", 900000)
 	viper.SetDefault("gateway.openai_ws.session_disable_capability_ttl_ms", 86400000)
 	viper.SetDefault("gateway.openai_ws.codex_http_h2_enabled", false)
