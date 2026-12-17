@@ -140,3 +140,14 @@ func TestSchedulerMetadataAccountDropsInvalidUpstreamBillingProbe(t *testing.T) 
 		require.NotContains(t, metadata.Extra, service.UpstreamBillingProbeExtraKey)
 	}
 }
+
+func TestSchedulerMetadataAccountKeepsOpenAIWSNewPool(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		a := service.Account{Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Credentials: map[string]any{"plan_type": "self_serve_business_prolite"},
+			Extra:       map[string]any{service.OpenAIWSNewPoolExtraKey: enabled}}
+		projected := buildSchedulerMetadataAccount(a)
+		require.Equal(t, enabled, projected.Extra[service.OpenAIWSNewPoolExtraKey])
+		require.Equal(t, "self_serve_business_prolite", projected.GetCredential("plan_type"))
+	}
+}

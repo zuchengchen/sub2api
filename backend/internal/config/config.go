@@ -1464,6 +1464,10 @@ type GatewayOpenAIWSConfig struct {
 	// 从不预拨备用连接，默认 0。
 	MinIdlePerAccount int `mapstructure:"min_idle_per_account"`
 	MaxIdlePerAccount int `mapstructure:"max_idle_per_account"`
+	// The account-level new pool counts only unused handshakes as reserves.
+	ReserveMinIdle   int `mapstructure:"reserve_min_idle"`
+	ReserveMaxIdle   int `mapstructure:"reserve_max_idle"`
+	ReuseIdleSeconds int `mapstructure:"reuse_idle_seconds"`
 	// ClientPingEnabled: 是否由网关主动向上游 WS 发 ping（空闲连接 30s 后台探活、
 	// ingress 轮次间 preflight ping）。官方 Codex 客户端从不主动 ping，只回 pong
 	// （codex-api responses_websocket.rs）。默认 false；断开的连接在下一次写入时
@@ -2675,6 +2679,9 @@ func setDefaults() {
 	viper.SetDefault("gateway.openai_ws.min_idle_per_account", 0)
 	viper.SetDefault("gateway.openai_ws.client_ping_enabled", false)
 	viper.SetDefault("gateway.openai_ws.max_idle_per_account", 12)
+	viper.SetDefault("gateway.openai_ws.reserve_min_idle", 3)
+	viper.SetDefault("gateway.openai_ws.reserve_max_idle", 10)
+	viper.SetDefault("gateway.openai_ws.reuse_idle_seconds", 300)
 	viper.SetDefault("gateway.openai_ws.dynamic_max_conns_by_account_concurrency_enabled", true)
 	viper.SetDefault("gateway.openai_ws.oauth_max_conns_factor", 5.0)
 	viper.SetDefault("gateway.openai_ws.apikey_max_conns_factor", 5.0)
@@ -3705,6 +3712,12 @@ func (c *Config) Validate() error {
 	}
 	if c.Gateway.OpenAIWS.MaxIdlePerAccount > c.Gateway.OpenAIWS.MaxConnsPerAccount {
 		return fmt.Errorf("gateway.openai_ws.max_idle_per_account must be <= max_conns_per_account")
+	}
+	if ws := c.Gateway.OpenAIWS; ws.ReserveMinIdle < 0 || ws.ReserveMaxIdle < 0 || ws.ReserveMinIdle > ws.ReserveMaxIdle {
+		return fmt.Errorf("gateway.openai_ws.reserve_min_idle and reserve_max_idle must satisfy 0 <= min <= max")
+	}
+	if c.Gateway.OpenAIWS.ReuseIdleSeconds < 0 || c.Gateway.OpenAIWS.ReuseIdleSeconds > 3600 {
+		return fmt.Errorf("gateway.openai_ws.reuse_idle_seconds must be between 0 and 3600")
 	}
 	if c.Gateway.OpenAIWS.OAuthMaxConnsFactor <= 0 {
 		return fmt.Errorf("gateway.openai_ws.oauth_max_conns_factor must be positive")

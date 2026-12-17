@@ -32,12 +32,12 @@ describe('OpsWorkerRuntimeCard', () => {
           openai_ws: {
             dial: 120, reused: 98, forbidden: 24, backoff: 4, probe: 2,
             bridge_attempt: 10, bridge_success: 8, bridge_failure: 2, terminal_edge: 0,
-            output_turns: 9, first_output_ms: 810,
+            output_turns: 9, first_output_ms: 810, reserve_created: 5, reserve_hit: 2, reserve_failed: 0,
           },
         },
       },
     })
     expect(wrapper.get('details').text()).toContain('admin.ops.wsRecovery.scope')
-    expect(wrapper.findAll('dd').map((d) => d.text())).toEqual(['120', '98', '24', '4', '2', '10', '8', '2', '0', '9', '810'])
+    expect(wrapper.findAll('dd').map((d) => d.text())).toEqual(['120', '98', '24', '4', '2', '10', '8', '2', '0', '9', '810', '5', '2', '0'])
   })
 })

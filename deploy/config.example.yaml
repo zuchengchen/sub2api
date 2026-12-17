@@ -540,6 +540,12 @@ gateway:
     max_conns_per_account: 128
     min_idle_per_account: 4
     max_idle_per_account: 12
+    # 上下文池中的 OpenAI OAuth 账号默认启用备用池，API Key 和 Setup Token 需手动开启。
+    # 按账号串行补足未使用连接，受总连接上限和退避约束。reserve_min_idle 设为 0 停止补建。
+    reserve_min_idle: 3
+    reserve_max_idle: 10
+    # 已绑定的连接从最后一次归还开始计时，0 使用默认 300 秒。
+    reuse_idle_seconds: 300
     # 是否按账号并发动态计算连接池上限：
     # effective_max_conns = min(max_conns_per_account, ceil(account.concurrency * factor))
     # 旧版及 mode_router_v2 的 ctx_pool 共用此开关和下方类型系数；关闭后使用 max_conns_per_account。

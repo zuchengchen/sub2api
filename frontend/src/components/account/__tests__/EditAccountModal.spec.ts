@@ -1918,6 +1918,38 @@ describe('EditAccountModal', () => {
       [`${wsExtraPrefix}_responses_websockets_v2_enabled`]: mode !== 'off'
     })
     expect(savedExtra.openai_ws_force_http).toBe(extra?.openai_ws_force_http)
+    expect(savedExtra).not.toHaveProperty('openai_ws_new_pool')
+  })
+
+  it.each([
+    ['oauth', undefined, 'auto', 'off', false],
+    ['oauth', false, 'off', 'auto', undefined],
+    ['apikey', undefined, 'auto', 'on', true],
+    ['apikey', true, 'on', 'off', false]
+  ] as const)('edits %s spare pool override from %s (selected %s) to %s', async (type, initial, selected, choice, saved) => {
+    const account = buildAccount()
+    account.type = type
+    if (type === 'oauth') account.credentials = { plan_type: 'free' }
+    account.extra = {
+      [`openai_${type}_responses_websockets_v2_mode`]: 'ctx_pool',
+      openai_ws_new_pool: initial
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const field = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-new-pool"]')
+    expect(field.element.value).toBe(selected)
+    await field.setValue(choice)
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(updateAccountMock).toHaveBeenCalledTimes(1)
+    const savedExtra = updateAccountMock.mock.calls[0][1].extra
+    if (saved === undefined) {
+      expect(savedExtra).not.toHaveProperty('openai_ws_new_pool')
+    } else {
+      expect(savedExtra.openai_ws_new_pool).toBe(saved)
+    }
+    wrapper.unmount()
   })
 
   it('setup-token account can select and submit OAuth WS mode', async () => {

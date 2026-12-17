@@ -1296,6 +1296,10 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
 		if !cookieWS {
 			req.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, req.ProxyURL, currentUpstreamModel, ingressMode)
+			if ingressMode == OpenAIWSIngressModeCtxPool {
+				req.enableReserve(c, sessionHash)
+				req.skipReserve = !initialAcquire || forceNewConn || turn > 1 || firstPayload.previousResponseID != ""
+			}
 		}
 		if initialAcquire && turn == 1 && !forceNewConn && !forcePreferredConn && !cookieWS && ingressMode == OpenAIWSIngressModeCtxPool && account.IsOpenAIOAuth() {
 			req.BeforeFreshDial = s.nativeOpenAIWSEdgeDialHook(c, currentUpstreamModel, ingressMode, req.Headers)

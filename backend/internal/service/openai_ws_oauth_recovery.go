@@ -137,7 +137,11 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	// Active leases belong to other turns and must not be closed by this retry.
 	retry := cloneOpenAIWSAcquireRequest(initial)
 	retry.Headers = headers
+	if retry.reserveRoute != "" {
+		retry.reserveRoute = retry.reserveRouteKey(headers)
+	}
 	retry.ForceNewConn = true
+	retry.skipReserve = true
 	lease, err = pool.Acquire(ctx, retry)
 	if err == nil || !errors.As(err, &dialErr) || !isOpenAIUnauthorizedError(dialErr.StatusCode, dialErr.ResponseBody) || ctx.Err() != nil {
 		return lease, err
@@ -148,6 +152,9 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	}
 	request.Headers = headers
 	retry.Headers = headers
+	if retry.reserveRoute != "" {
+		retry.reserveRoute = retry.reserveRouteKey(headers)
+	}
 	lease, err = pool.Acquire(ctx, retry)
 	if err != nil && errors.As(err, &dialErr) && isOpenAIUnauthorizedError(dialErr.StatusCode, dialErr.ResponseBody) && openAIWSDialAuthAttemptUnchanged(dialErr) {
 		rejected := strings.TrimPrefix(headers.Get("Authorization"), "Bearer ")

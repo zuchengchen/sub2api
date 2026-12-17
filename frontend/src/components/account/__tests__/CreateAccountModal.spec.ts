@@ -1143,6 +1143,19 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra?.openai_long_context_billing_enabled).toBeUndefined()
   })
 
+  it('preserves an explicit opt-out from the default OAuth connection reserve', async () => {
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'OpenAI')
+    const field = wrapper.get<HTMLSelectElement>('[data-testid="create-openai-new-pool"]')
+    expect(field.element.value).toBe('auto')
+    await field.setValue('off')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Codex import')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    const payload = await submitOpenAIOAuthMethod(wrapper, 'session')
+    expect(payload.extra.openai_ws_new_pool).toBe(false)
+    wrapper.unmount()
+  })
+
   it('defaults new OpenAI OAuth accounts to the ctx_pool WS v2 mode', async () => {
     const wrapper = await openCodexImportStep()
     await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
@@ -1151,6 +1164,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const extra = importCodexSessionMock.mock.calls[0]?.[0]?.extra
     expect(extra?.openai_oauth_responses_websockets_v2_mode).toBe('ctx_pool')
     expect(extra?.openai_oauth_responses_websockets_v2_enabled).toBe(true)
+    expect(extra).not.toHaveProperty('openai_ws_new_pool')
   })
 
   it('keeps new OpenAI API key accounts on the off WS v2 mode', async () => {
@@ -1159,6 +1173,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     const extra = createAccountMock.mock.calls[0]?.[0]?.extra
     expect(extra?.openai_apikey_responses_websockets_v2_mode).toBe('off')
     expect(extra?.openai_apikey_responses_websockets_v2_enabled).toBe(false)
+    expect(extra).not.toHaveProperty('openai_ws_new_pool')
     expect(extra?.openai_oauth_responses_websockets_v2_mode).toBeUndefined()
   })
 

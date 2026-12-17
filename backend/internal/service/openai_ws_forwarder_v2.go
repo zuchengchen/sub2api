@@ -440,6 +440,8 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	}
 	if !cookieWS {
 		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL, mappedModel, "http_responses")
+		acquireRequest.enableReserve(c, sessionHash)
+		acquireRequest.skipReserve = attempt > 1 || previousResponseID != "" || lastFailureReason != ""
 	}
 	if !cookieWS && len(unauthorizedAttempt) != 0 {
 		acquireRequest.captureUnauthorizedAttempt = unauthorizedAttempt[0]
