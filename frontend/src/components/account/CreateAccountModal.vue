@@ -2800,6 +2800,15 @@
             />
           </div>
         </div>
+        <div v-if="openaiResponsesWebSocketV2Mode === OPENAI_WS_MODE_CTX_POOL && !isOpenAICompatibleProviderManaged" class="mt-4">
+          <label for="create-openai-new-pool" class="input-label">{{ t('admin.accounts.openai.newPool') }}</label>
+          <select id="create-openai-new-pool" v-model="openAIReserveMode" data-testid="create-openai-new-pool" class="input">
+            <option value="auto">{{ t('admin.accounts.openai.newPoolAuto') }}</option>
+            <option value="on">{{ t('admin.accounts.openai.newPoolOn') }}</option>
+            <option value="off">{{ t('admin.accounts.openai.newPoolOff') }}</option>
+          </select>
+          <p class="input-hint">{{ t('admin.accounts.openai.newPoolHint') }}</p>
+        </div>
       </div>
 
       <!-- Anthropic API Key 自动透传开关 -->
@@ -4049,6 +4058,7 @@ const isOpenAICompatibleProviderManaged = computed(
     accountCategory.value === 'apikey' &&
     openAICompatibleProviderSelection.value !== 'custom'
 )
+const openAIReserveMode = ref<'auto' | 'on' | 'off'>('auto')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_CTX_POOL)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
@@ -4490,6 +4500,7 @@ watch(
 watch(
   [accountCategory, () => form.platform],
   ([category, platform]) => {
+    openAIReserveMode.value = 'auto'
     if (platform === 'openai' && category !== 'oauth-based') {
       codexCLIOnlyEnabled.value = false
       codexCLIOnlyAppServerEnabled.value = false
@@ -4880,6 +4891,7 @@ const resetForm = () => {
   openAIResponsesMode.value = 'auto'
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
   openAICompatibleProviderSelection.value = 'custom'
+  openAIReserveMode.value = 'auto'
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_CTX_POOL
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
@@ -4957,6 +4969,9 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   } else if (accountCategory.value === 'apikey') {
     extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+  }
+  if (openaiResponsesWebSocketV2Mode.value === OPENAI_WS_MODE_CTX_POOL && openAIReserveMode.value !== 'auto') {
+    extra.openai_ws_new_pool = openAIReserveMode.value === 'on'
   }
   // 清理兼容旧键，统一改用分类型开关。
   delete extra.responses_websockets_v2_enabled

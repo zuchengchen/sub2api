@@ -8,6 +8,7 @@ import (
 // Fixed process counters. A dial, a lease and a completed request have
 // different denominators. Never key these counters by an identity or an error.
 var openAIWSRecoveryCounters = map[string]*atomic.Uint64{
+	"reserve_created": {}, "reserve_hit": {}, "reserve_failed": {},
 	"dial": {}, "forbidden": {}, "reused": {},
 	"backoff": {}, "probe": {},
 	"bridge_attempt": {}, "bridge_success": {}, "bridge_failure": {},

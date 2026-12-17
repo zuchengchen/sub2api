@@ -791,6 +791,11 @@ export default {
         wsMode: 'WS mode',
         wsModeDesc:
           '仅对当前 OpenAI 账号类型生效。选择“关闭”可禁用 WS；其余模式需全局 gateway.openai_ws.mode_router_v2_enabled=true 才按所选方式连接，未开启时统一使用上下文池。',
+        newPool: '备用连接池（实验性）',
+        newPoolAuto: '按账号类型（OAuth 默认开启，其他类型默认关闭）',
+        newPoolOn: '开启',
+        newPoolOff: '关闭',
+        newPoolHint: '首次成功建连后，每个账号默认预留 3 条备用连接，最多 10 条。连接首次使用时绑定会话，此后默认空闲 5 分钟回收。实际数量受账号连接上限和上游退避限制。',
         wsModeOff: '关闭（off）',
         wsModeCtxPool: '上下文池（ctx_pool）',
         wsModePassthrough: '透传（passthrough）',

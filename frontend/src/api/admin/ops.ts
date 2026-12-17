@@ -1335,6 +1335,9 @@ export interface OpsWorkerRuntimeStatus {
     backoff: number
     probe: number
     bridge_attempt: number
+    reserve_created?: number
+    reserve_hit?: number
+    reserve_failed?: number
     bridge_success: number
     bridge_failure: number
     terminal_edge: number

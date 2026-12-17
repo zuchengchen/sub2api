@@ -291,6 +291,9 @@ func (s *OpenAIGatewayService) getOpenAIWSConnPool() *openAIWSConnPool {
 	s.openaiWSPoolOnce.Do(func() {
 		if s.openaiWSPool == nil {
 			s.openaiWSPool = newOpenAIWSConnPool(s.cfg)
+			if s.accountRepo != nil {
+				s.openaiWSPool.loadReserveAccount = s.loadWSReserveAccount
+			}
 			s.openaiWSPool.SetCookieEligibility(func(ctx context.Context, account *Account) error {
 				_, err := s.latestOpenAICookieWSAccount(ctx, account.ID)
 				return err

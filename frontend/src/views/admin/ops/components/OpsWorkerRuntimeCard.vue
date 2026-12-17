@@ -11,8 +11,9 @@ const props = defineProps<{
 const { t } = useI18n()
 const workers = computed(() => props.status?.workers ?? [])
 const runningCount = computed(() => workers.value.filter((w) => w.Lifecycle?.State === 'running').length)
-const wsCounters = ['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_attempt',
-  'bridge_success', 'bridge_failure', 'terminal_edge', 'output_turns', 'first_output_ms'] as const
+const wsCounters = computed(() => (['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_attempt',
+  'bridge_success', 'bridge_failure', 'terminal_edge', 'output_turns', 'first_output_ms',
+  'reserve_created', 'reserve_hit', 'reserve_failed'] as const).filter(key => props.status?.openai_ws?.[key] !== undefined))
 </script>
 
 <template>

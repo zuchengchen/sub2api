@@ -676,6 +676,11 @@ export default {
         wsMode: 'WS mode',
         wsModeDesc:
           'Applies only to the current OpenAI account type. Select Off to disable WS. Other modes use the selected connection method only when gateway.openai_ws.mode_router_v2_enabled=true; otherwise, they use the context pool.',
+        newPool: 'Spare connection pool (experimental)',
+        newPoolAuto: 'Automatic (on for OAuth, off for other account types)',
+        newPoolOn: 'On',
+        newPoolOff: 'Off',
+        newPoolHint: 'After the first successful connection, each account keeps 3 spare connections by default, with a maximum of 10. Connections bind to a session on first use and expire after 5 idle minutes by default. Account capacity and upstream backoff limits apply.',
         wsModeOff: 'Off (off)',
         wsModeCtxPool: 'Context Pool (ctx_pool)',
         wsModePassthrough: 'Passthrough (passthrough)',

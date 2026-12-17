@@ -84,6 +84,9 @@ type openAIWSUnauthorizedAttemptCapture struct {
 
 type openAIWSAcquireRequest struct {
 	// Local request metadata. Never sent on the wire.
+	reserveRoute      string
+	reserveSession    string
+	skipReserve       bool
 	sessionGeneration uint64
 	oauthReuseScope   string
 	httpOrigin        bool // diagnostic only, including when a dial has no backoff lease
@@ -113,6 +116,8 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	reserveRoute        string
+	reserveSession      string
 	sessionGeneration   uint64
 	oauthReuseScope     string
 	oauthOwner          openAIOAuthOwner
@@ -336,6 +341,9 @@ type openAIWSConn struct {
 	id string
 	ws openAIWSClientConn
 
+	// Guarded by the account pool lock. The original dial key remains immutable.
+	reserveFree            bool
+	reserveBinding         *openAIWSHandshakeCompatibilityKey
 	modelAttempt           openAIWSModelAttempt
 	handshakeHeaders       http.Header
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
@@ -599,11 +607,12 @@ func (c *openAIWSConn) release() {
 	if c == nil {
 		return
 	}
+	// Publish the idle timestamp before exposing the lease to another borrower.
+	c.touch()
 	select {
 	case c.leaseCh <- struct{}{}:
 	default:
 	}
-	c.touch()
 }
 
 func (c *openAIWSConn) close() {
@@ -853,10 +862,13 @@ func (c *openAIWSConn) handshakeHeader(name string) string {
 }
 
 func (c *openAIWSConn) matchesHandshakeCompatibility(compatibility openAIWSHandshakeCompatibilityKey) bool {
-	return c != nil && !c.cookieUnassigned && !c.cookieDraining.Load() && !c.cookieExpired(time.Now()) && c.effectiveHandshakeCompatibility() == compatibility
+	return c != nil && !c.reserveFree && !c.cookieUnassigned && !c.cookieDraining.Load() && !c.cookieExpired(time.Now()) && c.effectiveHandshakeCompatibility() == compatibility
 }
 
 func (c *openAIWSConn) effectiveHandshakeCompatibility() openAIWSHandshakeCompatibilityKey {
+	if c.reserveBinding != nil {
+		return *c.reserveBinding
+	}
 	key := c.handshakeCompatibility
 	if key.cookieGeneration != "" {
 		key.cookieScope = c.cookieScope
@@ -868,7 +880,7 @@ func (c *openAIWSConn) effectiveHandshakeCompatibility() openAIWSHandshakeCompat
 // Identity and user/session scope still have to match; only the generation
 // itself may change when the same account rotates its Cookie.
 func (c *openAIWSConn) matchesPreferredHandshakeCompatibility(compatibility openAIWSHandshakeCompatibilityKey) bool {
-	if c == nil || c.cookieUnassigned || c.cookieExpired(time.Now()) {
+	if c == nil || c.reserveFree || c.cookieUnassigned || c.cookieExpired(time.Now()) {
 		return false
 	}
 	key := c.effectiveHandshakeCompatibility()
@@ -917,6 +929,7 @@ type openAIWSAccountPool struct {
 	generation               uint64
 	lastCleanupAt            time.Time
 	lastAcquire              *openAIWSAcquireRequest
+	reservePauseUntil        time.Time
 	prewarmActive            bool
 	prewarmUntil             time.Time
 	prewarmFails             int
@@ -971,7 +984,12 @@ type openAIWSPoolMetrics struct {
 }
 
 type openAIWSConnPool struct {
-	cfg *config.Config
+	reserveCtx         context.Context
+	stopReserve        context.CancelFunc
+	reserveMu          sync.Mutex
+	reserveWG          sync.WaitGroup
+	loadReserveAccount func(context.Context, int64) (*Account, error)
+	cfg                *config.Config
 	// 通过接口解耦底层 WS 客户端实现，默认使用 coder/websocket。
 	clientDialer      openAIWSClientDialer
 	cookieValidatorMu sync.RWMutex
@@ -1043,6 +1061,7 @@ func newOpenAIWSConnPool(cfg *config.Config) *openAIWSConnPool {
 		clientDialer: newDefaultOpenAIWSClientDialer(),
 		workerStopCh: make(chan struct{}),
 	}
+	pool.reserveCtx, pool.stopReserve = context.WithCancel(context.Background())
 	pool.startBackgroundWorkers()
 	return pool
 }
@@ -1091,6 +1110,12 @@ func (p *openAIWSConnPool) Close() {
 		if p.workerStopCh != nil {
 			close(p.workerStopCh)
 		}
+		p.reserveMu.Lock()
+		if p.stopReserve != nil {
+			p.stopReserve()
+		}
+		p.reserveMu.Unlock()
+		p.reserveWG.Wait()
 		p.workerWg.Wait()
 		// 遍历所有账户池，关闭全部空闲连接。
 		p.accounts.Range(func(key, value any) bool {
@@ -1282,7 +1307,14 @@ func (p *openAIWSConnPool) runBackgroundCleanupSweep(now time.Time) {
 		}
 		evicted := p.cleanupAccountLocked(ap, now, maxConns)
 		ap.lastCleanupAt = now
+		var refill int64
+		if ap.lastAcquire != nil && ap.lastAcquire.reserveRoute != "" {
+			refill = ap.lastAcquire.Account.ID
+		}
 		ap.mu.Unlock()
+		if refill > 0 {
+			p.ensureTargetIdleAsync(refill)
+		}
 		if len(evicted) > 0 {
 			results = append(results, cleanupResult{evicted: evicted})
 		}
@@ -1387,8 +1419,27 @@ retryAcquire:
 		ap.mu.Unlock()
 		return nil, errOpenAIWSCookieRetired
 	}
+	// Cookie or identity-less requests can coexist with bound sessions.
+	// Only a known new route or an account opt-out invalidates the old pool.
+	if req.reserveRoute != "" || (ap.lastAcquire != nil && ap.lastAcquire.reserveRoute != "" && !req.Account.useOpenAIWSNewPool()) {
+		if ap.lastAcquire != nil && ap.lastAcquire.reserveRoute != req.reserveRoute {
+			ap.lastAcquire = nil
+		}
+		for id, conn := range ap.conns {
+			if conn == nil || conn.handshakeCompatibility.reserveRoute == "" || conn.isLeased() || conn.waiters.Load() > 0 || p.isConnPinnedLocked(ap, id) {
+				continue
+			}
+			if (conn.handshakeCompatibility.reserveRoute != req.reserveRoute || p.reserveExpired(conn, now)) && conn.tryAcquire() {
+				delete(ap.conns, id)
+				evicted = append(evicted, conn)
+			}
+		}
+		if len(evicted) > 0 {
+			ap.signalChangedLocked()
+		}
+	}
 	if !candidate && (ap.lastCleanupAt.IsZero() || now.Sub(ap.lastCleanupAt) >= openAIWSAcquireCleanupInterval) {
-		evicted = p.cleanupAccountLocked(ap, now, effectiveMaxConns)
+		evicted = append(evicted, p.cleanupAccountLocked(ap, now, effectiveMaxConns)...)
 		ap.lastCleanupAt = now
 	}
 	pickStartedAt := time.Now()
@@ -1585,6 +1636,17 @@ retryAcquire:
 		}
 	}
 
+	if conn := ap.takeReserveLocked(req, compatibility, now); conn != nil {
+		connPick := time.Since(pickStartedAt)
+		p.recordConnPickDuration(connPick)
+		ap.mu.Unlock()
+		closeOpenAIWSConns(evicted)
+		recordOpenAIWSRecoveryEvent("reserve_hit")
+		p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
+		p.ensureTargetIdleAsync(accountID)
+		return &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick}, nil
+	}
+
 	// Prefer an already-bound compatible socket above. A verified spare has
 	// never served a business turn, so it also satisfies fresh-connection mode.
 	if compatibility.cookieGeneration != "" && !compatibility.cookieProbe && !req.CookieWarmup {
@@ -1738,6 +1800,9 @@ retryAcquire:
 			return nil, errOpenAIWSConnClosed
 		}
 		if dialErr != nil {
+			if req.reserveRoute != "" && !errors.Is(dialErr, context.Canceled) {
+				ap.pauseReserveLocked(dialErr, time.Now())
+			}
 			if !errors.Is(dialErr, errOpenAIWSEdgeBackoff) {
 				ap.prewarmFails++
 				ap.prewarmFailAt = time.Now()
@@ -1868,7 +1933,11 @@ func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 		ap.mu.Unlock()
 		return
 	}
-	ap.lastAcquire = cloneOpenAIWSPersistentAcquireRequest(&req)
+	if req.reserveRoute != "" {
+		ap.lastAcquire = req.reserveTemplate()
+	} else {
+		ap.lastAcquire = cloneOpenAIWSPersistentAcquireRequest(&req)
+	}
 	if strings.TrimSpace(req.Headers.Get(openAICookieWSGenerationHeader)) != "" {
 		ap.cookieExpiresAts[key.cookieSlot], _ = openAIWSCookieExpiry(req.Headers)
 	}
@@ -2120,6 +2189,12 @@ func (p *openAIWSConnPool) cleanupAccountLocked(ap *openAIWSAccountPool, now tim
 		if p.isConnPinnedLocked(ap, id) {
 			continue
 		}
+		if p.reserveExpired(conn, now) && conn.waiters.Load() == 0 && conn.tryAcquire() {
+			delete(ap.conns, id)
+			evicted = append(evicted, conn)
+			p.metrics.scaleDownTotal.Add(1)
+			continue
+		}
 		if !conn.isLeased() && conn.waiters.Load() == 0 &&
 			!conn.supportsIdlePingWithoutReader() &&
 			conn.idleDuration(now) >= openAIWSConnIdleRecycleAfter {
@@ -2164,6 +2239,10 @@ func (p *openAIWSConnPool) cleanupAccountLocked(ap *openAIWSAccountPool, now tim
 			key := conn.handshakeCompatibility
 			if key.cookieGeneration != "" && !key.cookieProbe && !conn.cookieDraining.Load() && !conn.cookieExpired(now) &&
 				key.cookieGeneration == ap.cookieGenerations[key.cookieSlot] {
+				continue
+			}
+			// Reserved and session-bound sockets have independent limits.
+			if key.reserveRoute != "" {
 				continue
 			}
 			trimEligibleCount++
@@ -2342,6 +2421,25 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64) {
 	}
 	if ap.lastAcquire.Headers.Get(openAICookieWSGenerationHeader) != "" && effectiveMaxConns > 1 {
 		effectiveMaxConns--
+	}
+	if route := ap.lastAcquire.reserveRoute; route != "" {
+		minimum, _ := p.reserveLimits()
+		if p.reserveCtx == nil || now.Before(ap.reservePauseUntil) || ap.spareCountLocked(route) >= minimum ||
+			len(ap.conns)+ap.creating >= effectiveMaxConns {
+			return
+		}
+		p.reserveMu.Lock()
+		defer p.reserveMu.Unlock()
+		if p.reserveCtx.Err() != nil {
+			return
+		}
+		ap.prewarmActive = true
+		p.reserveWG.Add(1)
+		go func(gen uint64) {
+			defer p.reserveWG.Done()
+			p.fillReserve(ap, gen, route)
+		}(ap.generation)
+		return
 	}
 	target := p.targetConnCountLocked(ap, effectiveMaxConns)
 	current := len(ap.conns) + ap.creating
@@ -2602,6 +2700,7 @@ func (p *openAIWSConnPool) ClearAccount(accountID int64) {
 		}
 	}
 	ap.lastAcquire = nil
+	ap.reservePauseUntil = time.Time{}
 	ap.cookieGenerations = [openAICookieWSSlotCount]string{}
 	ap.cookieExpiresAts = [openAICookieWSSlotCount]time.Time{}
 	ap.retiredCookieGenerations = nil
@@ -3066,7 +3165,7 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 // Bind the exact credentials before handing control to a network dial.
 // A rotation during the handshake must not relabel the old connection.
 func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
-	if req.oauthReuseScope == "" {
+	if req.oauthReuseScope == "" && req.reserveRoute == "" {
 		return req.handshakeCompatibility()
 	}
 	req.Headers = headers
@@ -3076,6 +3175,9 @@ func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers ht
 		} else {
 			req.Account = owner
 		}
+	}
+	if req.reserveRoute != "" {
+		req.reserveRoute = req.reserveRouteKey(headers)
 	}
 	if req.Account.IsOpenAIAgentIdentity() {
 		if openAIWSAgentAssertionMatches(req.Account, headers.Get("Authorization")) {
@@ -3095,6 +3197,11 @@ func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers ht
 func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
 	key.sessionGeneration = req.sessionGeneration
+	if req.reserveRoute != "" {
+		key.reserveRoute = req.reserveRoute
+		key.reserveSession = req.reserveSession
+		key.bindFullIdentity(req.Headers)
+	}
 	if req.oauthReuseScope != "" {
 		// A new refresh token or token version can leave both the bearer
 		// and OAuth owner unchanged. Compare the same local credential
@@ -3151,16 +3258,21 @@ func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Head
 	if mode == codexFingerprintOff && key.cookieGeneration == "" {
 		return key
 	}
-	key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
 	if mode == codexFingerprintDevice && key.cookieGeneration == "" {
+		key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
 		return key
 	}
+	key.bindFullIdentity(headers)
+	return key
+}
+
+func (key *openAIWSHandshakeCompatibilityKey) bindFullIdentity(headers http.Header) {
+	key.codexInstallationID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-installation-id")
 	key.sessionIDHyphen = normalizeOpenAIWSStableIdentityHeader(headers, "session-id")
 	key.sessionIDUnderscore = normalizeOpenAIWSStableIdentityHeader(headers, "session_id")
 	key.threadID = normalizeOpenAIWSStableIdentityHeader(headers, "thread-id")
 	key.clientRequestID = normalizeOpenAIWSStableIdentityHeader(headers, "x-client-request-id")
 	key.codexWindowID = normalizeOpenAIWSStableIdentityHeader(headers, "x-codex-window-id")
-	return key
 }
 
 func openAIWSCookieExpiry(headers http.Header) (time.Time, error) {

@@ -2032,6 +2032,15 @@
             />
           </div>
         </div>
+        <div v-if="openaiResponsesWebSocketV2Mode === OPENAI_WS_MODE_CTX_POOL && !isOpenAICompatibleProviderManaged" class="mt-4">
+          <label for="edit-openai-new-pool" class="input-label">{{ t('admin.accounts.openai.newPool') }}</label>
+          <select id="edit-openai-new-pool" v-model="openAIReserveMode" data-testid="edit-openai-new-pool" class="input">
+            <option value="auto">{{ t('admin.accounts.openai.newPoolAuto') }}</option>
+            <option value="on">{{ t('admin.accounts.openai.newPoolOn') }}</option>
+            <option value="off">{{ t('admin.accounts.openai.newPoolOff') }}</option>
+          </select>
+          <p class="input-hint">{{ t('admin.accounts.openai.newPoolHint') }}</p>
+        </div>
       </div>
 
       <!-- OpenAI 请求时区：手动覆盖优先，留空按账号出口 IP 自动确定 -->
@@ -4195,6 +4204,7 @@ const isOpenAICompatibleProviderManaged = computed(
     props.account.type === 'apikey' &&
     openAICompatibleProviderSelection.value !== 'custom'
 )
+const openAIReserveMode = ref<'auto' | 'on' | 'off'>('auto')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_CTX_POOL)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const codexCLIOnlyEnabled = ref(false)
@@ -4730,6 +4740,9 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
   openAICompatibleProviderSelection.value = readOpenAICompatibleProviderSelection(extra)
   openAICompactModelMappings.value = []
+  openAIReserveMode.value = typeof extra?.openai_ws_new_pool === 'boolean'
+    ? (extra.openai_ws_new_pool ? 'on' : 'off')
+    : 'auto'
   openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_CTX_POOL
   openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   codexCLIOnlyEnabled.value = false
@@ -6164,6 +6177,11 @@ const handleSubmit = async () => {
       } else if (props.account.type === 'apikey') {
         newExtra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
         newExtra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+      }
+      if (openAIReserveMode.value === 'auto') {
+        delete newExtra.openai_ws_new_pool
+      } else {
+        newExtra.openai_ws_new_pool = openAIReserveMode.value === 'on'
       }
       delete newExtra.responses_websockets_v2_enabled
       delete newExtra.openai_ws_enabled

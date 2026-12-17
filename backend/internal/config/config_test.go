@@ -597,6 +597,9 @@ func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	if cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor != 5.0 {
 		t.Fatalf("Gateway.OpenAIWS.APIKeyMaxConnsFactor = %v, want 5.0", cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor)
 	}
+	require.Equal(t, 3, cfg.Gateway.OpenAIWS.ReserveMinIdle)
+	require.Equal(t, 10, cfg.Gateway.OpenAIWS.ReserveMaxIdle)
+	require.Equal(t, 300, cfg.Gateway.OpenAIWS.ReuseIdleSeconds)
 	if cfg.Gateway.OpenAIWS.StickySessionTTLSeconds != 3600 {
 		t.Fatalf("Gateway.OpenAIWS.StickySessionTTLSeconds = %d, want 3600", cfg.Gateway.OpenAIWS.StickySessionTTLSeconds)
 	}
@@ -2403,6 +2406,16 @@ func TestValidateConfig_OpenAIWSRules(t *testing.T) {
 			name:    "max_ingress_connections_per_api_key 不能为负数",
 			mutate:  func(c *Config) { c.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = -1 },
 			wantErr: "gateway.openai_ws.max_ingress_connections_per_api_key",
+		},
+		{
+			name:    "reserve_min_idle 不能大于 reserve_max_idle",
+			mutate:  func(c *Config) { c.Gateway.OpenAIWS.ReserveMinIdle = 11; c.Gateway.OpenAIWS.ReserveMaxIdle = 10 },
+			wantErr: "gateway.openai_ws.reserve_min_idle",
+		},
+		{
+			name:    "reuse_idle_seconds 不能为负数",
+			mutate:  func(c *Config) { c.Gateway.OpenAIWS.ReuseIdleSeconds = -1 },
+			wantErr: "gateway.openai_ws.reuse_idle_seconds",
 		},
 		{
 			name:    "min_idle_per_account 不能为负数",
