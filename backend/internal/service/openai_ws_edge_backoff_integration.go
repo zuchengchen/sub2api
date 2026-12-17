@@ -103,6 +103,14 @@ func (s *OpenAIGatewayService) openAIWSEdgeDialHook(apiKey *APIKey, finalModel s
 		safeHTTP := !info.native && req.httpOrigin && req.safeHTTPConfirmation
 		adaptive := safeHTTP && req.adaptiveEligible && s.cfg != nil && s.cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled
 		lease, bypass, wait := registry.acquireTransport(ctx, key, time.Now(), info.native, adaptive, &decision)
+		// An auth refresh can change only the credential revision, leaving
+		// the bearer unchanged. A deferred checkout otherwise rescans with
+		// the entry identity or bridges using its superseded credentials.
+		if (bypass || wait != nil) && req.oauthReuseScope != "" && req.compatibilityAtDial(owner, info.Headers) != req.handshakeCompatibility() {
+			decision.BridgeDenied = "account_ineligible"
+			recordOpenAIWSRecoveryEvent("backoff")
+			return nil, (&openAIWSEdgeWait{http: !info.native}).failure(&decision)
+		}
 		if !info.native && wait != nil && !safeHTTP {
 			opts, ok := ctx.Value(openAIWSEdgeWaitKey{}).(openAIWSEdgeWaitOptions)
 			if !ok {

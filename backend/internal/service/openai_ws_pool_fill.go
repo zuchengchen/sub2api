@@ -11,6 +11,54 @@ import (
 	"time"
 )
 
+// Only the live checkout and its bounded worker need these digests. Neither
+// the connection nor lastAcquire retains the model or group for this check.
+type openAIWSFillEligibility struct {
+	group, model [sha256.Size]byte
+	ungrouped    bool
+}
+
+func newOpenAIWSFillEligibility(key *APIKey, model string) openAIWSFillEligibility {
+	group, ok := openAIWSEffectiveGroupID(key)
+	model = strings.TrimSpace(model)
+	if !ok || key.ID <= 0 || key.UserID <= 0 || model == "" {
+		return openAIWSFillEligibility{}
+	}
+	return openAIWSFillEligibility{
+		group:     sha256.Sum256([]byte(strconv.FormatInt(group, 10))),
+		model:     sha256.Sum256([]byte(model)),
+		ungrouped: group == 0,
+	}
+}
+
+func (e openAIWSFillEligibility) allows(s *OpenAIGatewayService, a *Account) bool {
+	if e == (openAIWSFillEligibility{}) || a == nil || !a.IsSchedulable() || s.quotaCooldownFailure(a) != nil {
+		return false
+	}
+	// The selected model has already been mapped. A denial is keyed by
+	// the exact outbound name, including compact and passthrough aliases.
+	limits, _ := a.Extra[modelRateLimitsKey].(map[string]any)
+	for model := range limits {
+		if sha256.Sum256([]byte(model)) == e.model && a.isRateLimitActiveForKey(model) {
+			return false
+		}
+	}
+	if s.cfg.UsesSharedSimpleModePool() {
+		return true
+	}
+	if e.ungrouped {
+		return a.matchesSchedulingGroup(nil)
+	}
+	// A full repository read includes the group edge. A stale binding
+	// without a live group must not authorize a speculative connection.
+	for _, binding := range a.AccountGroups {
+		if sha256.Sum256([]byte(strconv.FormatInt(binding.GroupID, 10))) == e.group {
+			return binding.AccountID == a.ID && binding.Group != nil && binding.Group.ID == binding.GroupID && binding.Group.IsActive()
+		}
+	}
+	return false
+}
+
 // This is a read-only reference, never a lease. A background dial must
 // neither confirm a first strike nor claim the next half-open probe.
 type openAIWSFillGuard struct {
@@ -268,7 +316,16 @@ func (p *openAIWSConnPool) openAIWSFillAuth(ctx context.Context, req openAIWSAcq
 	if !a.IsOpenAIOAuth() || !canRecoverOpenAIOAuth(a) || s.openAITokenProvider == nil {
 		return nil, nil, errOpenAIWSFillAuthChanged
 	}
-	return s.refreshOpenAIWSAuthHeaders(ctx, a, headers)
+	updated, owner, err := s.refreshOpenAIWSAuthHeaders(ctx, a, headers)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The token provider may have read a more recent account during auth.
+	if !req.fillEligibility.allows(s, owner) || !sameOpenAIModelAttemptRoute(a, owner) ||
+		codexWireTLSProfileName(a) != codexWireTLSProfileName(owner) {
+		return nil, nil, errOpenAIWSFillAuthChanged
+	}
+	return updated, owner, nil
 }
 
 func (p *openAIWSConnPool) openAIWSFillAccount(ctx context.Context, req openAIWSAcquireRequest) (*Account, error) {
@@ -281,7 +338,7 @@ func (p *openAIWSConnPool) openAIWSFillAccount(ctx context.Context, req openAIWS
 	}
 	a, err := s.accountRepo.GetByID(ctx, req.Account.ID)
 	if err != nil || a == nil || a.ID != req.Account.ID || a.Platform != req.Account.Platform ||
-		a.Type != req.Account.Type || !a.IsSchedulable() || a.Concurrency != req.Account.Concurrency ||
+		a.Type != req.Account.Type || !req.fillEligibility.allows(s, a) || a.Concurrency != req.Account.Concurrency ||
 		resolveAccountProxyURL(a) != req.ProxyURL || (a.ProxyID != nil && a.Proxy == nil) {
 		return nil, errOpenAIWSFillAuthChanged
 	}
@@ -367,8 +424,9 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 		actual, err := p.openAIWSFillAccount(ctx, req)
 		var conn *openAIWSConn
 		if err == nil {
-			req.Account = actual
-			conn, err = p.dialConnBeforeOpen(ctx, req, func(dialCtx context.Context) error {
+			dialReq := req
+			dialReq.Account = actual
+			conn, err = p.dialConnBeforeOpen(ctx, dialReq, func(dialCtx context.Context) error {
 				ap.mu.Lock()
 				defer ap.mu.Unlock()
 				if err := dialCtx.Err(); err != nil {

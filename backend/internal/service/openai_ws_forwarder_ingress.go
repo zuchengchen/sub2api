@@ -1297,6 +1297,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		req := cloneOpenAIWSAcquireRequest(baseAcquireReq)
 		req.reconnecting = !initialAcquire || turn > 1 || forceNewConn
 		if !cookieWS {
+			if c != nil {
+				req.fillEligibility = newOpenAIWSFillEligibility(getAPIKeyFromContext(c), currentUpstreamModel)
+			}
 			req.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, req.ProxyURL, currentUpstreamModel, ingressMode)
 			req.reuseModelProtocol = hashOpenAIWSEdgeDialParts(currentUpstreamModel, ingressMode)
 		}

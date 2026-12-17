@@ -33,6 +33,7 @@ func newOpenAIWSFillFixture(t *testing.T, limit, minimum int) (*openAIWSConnPool
 		return snapshotOpenAIInferenceAttemptAccount(account), nil
 	}}}
 	req := openAIWSAcquireRequest{Account: account, WSURL: "wss://fixture.invalid/v1/responses",
+		fillEligibility: newOpenAIWSFillEligibility(&APIKey{ID: 1, UserID: 1}, "model-one"),
 		oauthReuseScope: hashOpenAIWSEdgeDialParts("scope-one"), reuseModelProtocol: hashOpenAIWSEdgeDialParts("model-one", "http_responses"),
 		Headers:         http.Header{"Authorization": {"Bearer synthetic"}},
 		BeforeFreshDial: oauthReliabilityPoolEdgeHook(registry, key)}

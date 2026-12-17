@@ -157,6 +157,16 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	if plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
 		row := startOpenAIWSDial(ctx, req)
 		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+		// A successful upgrade after an OAuth endpoint or identity change
+		// cannot prove recovery of the requested route. Do not publish the
+		// connection or send the admitted turn to a different endpoint.
+		if ws, ok := conn.(*coderOpenAIWSClientConn); ok && ws != nil && err == nil && ws.authAttemptChanged &&
+			req.Account != nil && req.Account.IsOpenAIOAuth() {
+			_ = ws.CloseNow()
+			err = &openAIWSHandshakeError{Err: errors.New("websocket upgrade changed the OAuth route"), authAttemptChanged: true}
+			row.finish(0, nil, err)
+			return nil, 0, nil, err
+		}
 		if conn == nil && err == nil {
 			// Keep the caller's existing nil-connection handling. Do not
 			// publish a successful handshake without a usable connection.

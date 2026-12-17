@@ -83,7 +83,8 @@ type openAIWSUnauthorizedAttemptCapture struct {
 }
 
 type openAIWSAcquireRequest struct {
-	fillRoute string
+	fillEligibility openAIWSFillEligibility
+	fillRoute       string
 	// Local request metadata. Never sent on the wire.
 	sessionGeneration                                       uint64
 	oauthReuseScope                                         string

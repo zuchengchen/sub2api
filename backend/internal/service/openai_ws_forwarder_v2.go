@@ -441,6 +441,9 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		ProxyURL:           proxyURL,
 	}
 	if !cookieWS {
+		if c != nil {
+			acquireRequest.fillEligibility = newOpenAIWSFillEligibility(getAPIKeyFromContext(c), mappedModel)
+		}
 		acquireRequest.oauthReuseScope = openAIWSOAuthReuseScope(c, account, wsURL, proxyURL, mappedModel, "http_responses")
 		acquireRequest.reuseModelProtocol = hashOpenAIWSEdgeDialParts(mappedModel, "http_responses")
 	}
