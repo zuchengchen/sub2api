@@ -11,7 +11,7 @@ import (
 )
 
 func TestGolden_CodexSourcePreconnectSingleSlotAffinity(t *testing.T) {
-	for _, route := range []string{"eligible", "stale_soft_affinity", "strict_affinity", "force_new"} {
+	for _, route := range []string{"eligible", "stale_soft_affinity", "strict_affinity", "force_new", "tls_profile"} {
 		t.Run(route, func(t *testing.T) {
 			s, c, account := sourceTestHandshake(t)
 			account.Extra["openai_oauth_responses_websockets_v2_mode"] = OpenAIWSIngressModeCtxPool
@@ -36,6 +36,8 @@ func TestGolden_CodexSourcePreconnectSingleSlotAffinity(t *testing.T) {
 				req.PreferredConnID = "evicted"
 			case "strict_affinity":
 				req.PreferredConnID, req.ForcePreferredConn = "evicted", true
+			case "tls_profile":
+				account.Extra["codex_tls_profile"] = "nodejs24"
 			case "force_new":
 				req.ForceNewConn = true
 			}

@@ -571,6 +571,20 @@ func TestValidateOpenAIFirstOutputTimeoutMinimum(t *testing.T) {
 	require.NoError(t, cfg.Validate())
 }
 
+func TestOpenAIWSAdaptiveHTTPConfig(t *testing.T) {
+	resetViperWithJWTSecret(t)
+	cfg, err := Load()
+	require.NoError(t, err)
+	require.False(t, cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled)
+	for _, setting := range []string{"true", "false"} {
+		t.Setenv("GATEWAY_OPENAI_WS_ADAPTIVE_HTTP_ENABLED", setting)
+		cfg, err = Load()
+		require.NoError(t, err)
+		require.Equal(t, setting == "true", cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled)
+		require.True(t, cfg.Gateway.OpenAIWS.SessionDisableEnabled)
+	}
+}
+
 func TestLoadDefaultOpenAIWSConfig(t *testing.T) {
 	resetViperWithJWTSecret(t)
 

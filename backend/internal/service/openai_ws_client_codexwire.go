@@ -155,10 +155,24 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	// the existing dialer rather than silently bypassing their configured proxy.
 	plaintextProxy := target != nil && (target.Scheme == "ws" || target.Scheme == "http") && strings.TrimSpace(req.ProxyURL) != ""
 	if plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
-		recordOpenAIWSRecoveryEvent("dial")
+		row := startOpenAIWSDial(ctx, req)
 		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
-		if status == http.StatusForbidden {
-			recordOpenAIWSRecoveryEvent("forbidden")
+		// A successful upgrade after an OAuth endpoint or identity change
+		// cannot prove recovery of the requested route. Do not publish the
+		// connection or send the admitted turn to a different endpoint.
+		if ws, ok := conn.(*coderOpenAIWSClientConn); ok && ws != nil && err == nil && ws.authAttemptChanged &&
+			req.Account != nil && req.Account.IsOpenAIOAuth() {
+			_ = ws.CloseNow()
+			err = &openAIWSHandshakeError{Err: errors.New("websocket upgrade changed the OAuth route"), authAttemptChanged: true}
+			row.finish(0, nil, err)
+			return nil, 0, nil, err
+		}
+		if conn == nil && err == nil {
+			// Keep the caller's existing nil-connection handling. Do not
+			// publish a successful handshake without a usable connection.
+			row.finish(status, responseHeaders, errOpenAIWSConnClosed)
+		} else {
+			row.finish(status, responseHeaders, err)
 		}
 		return conn, status, responseHeaders, err
 	}
@@ -190,7 +204,7 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	if cfg.Gateway.OpenAIWS.DialTimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.Gateway.OpenAIWS.DialTimeoutSeconds) * time.Second
 	}
-	recordOpenAIWSRecoveryEvent("dial")
+	row := startOpenAIWSDial(ctx, req)
 	wsConn, res, err := codexwire.DialWS(ctx, req.WSURL, ordered, req.ProxyURL, codexwire.DialOptions{
 		DisableCompression: openAIWSCompressionDisabled(ctx),
 		TLSProfile:         profile,
@@ -202,13 +216,13 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		var body []byte
 		if res != nil {
 			status = res.StatusCode
-			if status == http.StatusForbidden {
-				recordOpenAIWSRecoveryEvent("forbidden")
-			}
 			respHeaders = res.Headers
 			body = res.Body
 		}
-		return nil, status, respHeaders, &openAIWSHandshakeError{Body: body, Err: err, modelBodyIncomplete: res != nil && res.BodyIncomplete}
+		failure := &openAIWSHandshakeError{Body: body, Err: err, modelBodyIncomplete: res != nil && res.BodyIncomplete}
+		row.finish(status, respHeaders, failure)
+		return nil, status, respHeaders, failure
 	}
+	row.finish(http.StatusSwitchingProtocols, res.Headers, nil)
 	return &codexWireClientConn{conn: wsConn}, 0, res.Headers, nil
 }

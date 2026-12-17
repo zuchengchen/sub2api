@@ -132,7 +132,7 @@ func TestGolden_CodexSourcePreconnectNoInference(t *testing.T) {
 func TestGolden_CodexSourcePreconnectFirstFrameOwnership(t *testing.T) {
 	const url = "wss://upstream.invalid/responses"
 	const mode = OpenAIWSIngressModePassthrough
-	for _, change := range []string{"none", "user", "key", "account", "group", "model", "proxy", "authorization", "token-version", "previous", "background", "expired", "cancelled", "fallback", "mode"} {
+	for _, change := range []string{"none", "user", "key", "account", "group", "model", "proxy", "authorization", "token-version", "tls-profile", "previous", "background", "expired", "cancelled", "fallback", "mode"} {
 		t.Run(change, func(t *testing.T) {
 			s, c, a := sourceTestHandshake(t)
 			h := http.Header{"Authorization": []string{"synthetic"}}
@@ -164,6 +164,8 @@ func TestGolden_CodexSourcePreconnectFirstFrameOwnership(t *testing.T) {
 				a.ProxyID = &id
 			case "authorization":
 				h.Set("Authorization", "changed")
+			case "tls-profile":
+				a.Extra["codex_tls_profile"] = "none"
 			case "token-version":
 				a.Credentials["_token_version"] = int64(7)
 			case "previous":

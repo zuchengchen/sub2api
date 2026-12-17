@@ -95,8 +95,18 @@ func (s *OpenAIGatewayService) refreshOpenAIWSAuthHeaders(ctx context.Context, a
 	if !canRecoverOpenAIOAuth(owner) {
 		return headers, nil, nil
 	}
-	if s.openAITokenProvider.accountRepo != nil {
-		latest, readErr := s.openAITokenProvider.accountRepo.GetByID(ctx, owner.ID)
+	if repo := s.openAITokenProvider.accountRepo; repo != nil {
+		// Re-read at dial time, including the proxy and group bindings. The
+		// committed PostgreSQL reader loads them in one snapshot. Transactions
+		// and other repositories retain their own GetByID semantics.
+		load := repo.GetByID
+		if reader, ok := repo.(interface {
+			HasCommittedOpenAISchedulingRead(context.Context) bool
+			GetOpenAIAccountForScheduling(context.Context, int64) (*Account, error)
+		}); ok && reader.HasCommittedOpenAISchedulingRead(ctx) {
+			load = reader.GetOpenAIAccountForScheduling
+		}
+		latest, readErr := load(ctx, owner.ID)
 		if readErr != nil || latest == nil || !sameOpenAIOAuthOwner(owner, latest) || !latest.IsActive() || !canRecoverOpenAIOAuth(latest) {
 			return nil, nil, errors.New("OpenAI OAuth credential state is unavailable")
 		}
@@ -136,6 +146,9 @@ func (s *OpenAIGatewayService) acquireOpenAIWSWithAuthRecovery(ctx context.Conte
 	// Do not reuse another connection authenticated with the rejected token.
 	// Active leases belong to other turns and must not be closed by this retry.
 	retry := cloneOpenAIWSAcquireRequest(initial)
+	retry.reconnecting = true
+	retry.adaptiveEligible = false
+	retry.safeHTTPConfirmation = false
 	retry.Headers = headers
 	retry.ForceNewConn = true
 	lease, err = pool.Acquire(ctx, retry)

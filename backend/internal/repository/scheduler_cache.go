@@ -257,6 +257,9 @@ type schedulerCache struct {
 	rdb            *redis.Client
 	mgetChunkSize  int
 	writeChunkSize int
+	// The regular and admin repositories share this cache and may be
+	// constructed on either side of scheduler startup.
+	modelRejectionLoader atomic.Pointer[schedulerAccountLoader]
 
 	// now 是进程内快照缓存判定条目年龄的时钟。
 	now func() time.Time
@@ -1277,6 +1280,7 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 	}
 
 	type metaWrite struct {
+		id             int64
 		platform       string
 		previous       *redis.StatusCmd
 		atomicPrevious *redis.Cmd
@@ -1304,8 +1308,10 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 			if write.astraVersion != nil {
 				// Retain the version check and atomic update for both projections even
 				// when only one of the two payloads changed since the planning read.
-				previous := pipe.Eval(ctx, schedulerWriteAstraAccountScript, []string{schedulerAccountKey(write.keyID), schedulerAccountMetaKey(write.keyID)}, write.fullPayload, write.metaPayload, *write.astraVersion)
-				metaWrites = append(metaWrites, metaWrite{platform: write.platform, atomicPrevious: previous})
+				keys := []string{schedulerAccountKey(write.keyID), schedulerAccountMetaKey(write.keyID), schedulerAccountMetaRevisionKey}
+				previous := pipe.Eval(ctx, schedulerWriteAstraAccountScript, keys,
+					write.fullPayload, write.metaPayload, *write.astraVersion, c.modelRejectionLoader.Load() != nil)
+				metaWrites = append(metaWrites, metaWrite{id: accountIDs[start+offset], platform: write.platform, atomicPrevious: previous})
 				queued++
 			} else {
 				if change.fullChanged {
@@ -1349,13 +1355,34 @@ func (c *schedulerCache) writeAccountIDs(ctx context.Context, accounts []service
 				return nil, cmdErr
 			}
 		}
+		var conflicts map[int64]string
 		for _, write := range metaWrites {
 			if write.atomicPrevious != nil {
+				// A normal result is the previous metadata string or redis.Nil.
+				// Only a conflict returns a one-element array with the digest.
+				if _, ok := write.atomicPrevious.Val().([]any); ok {
+					result, err := write.atomicPrevious.StringSlice()
+					if err != nil || len(result) != 1 || result[0] == "" {
+						execFailed = true
+						return nil, errors.New("invalid scheduler model rejection fingerprint")
+					}
+					if conflicts == nil {
+						conflicts = make(map[int64]string)
+					}
+					conflicts[write.id] = result[0]
+					continue
+				}
 				previous, err := write.atomicPrevious.Text()
 				write.previous = redis.NewStatusResult(previous, err)
 			}
 			if schedulerMetaPlatformChanged(write.previous, write.platform) {
 				platformChanged = true
+			}
+		}
+		if len(conflicts) > 0 {
+			if err := c.resolveModelRejectionConflicts(ctx, conflicts); err != nil {
+				execFailed = true
+				return nil, err
 			}
 		}
 	}

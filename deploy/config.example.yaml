@@ -516,6 +516,9 @@ gateway:
     allow_store_recovery: false
     # 记录会话级 WS 回退。临时错误在 5 分钟和 Retry-After 均到期后由前台请求恢复。
     session_disable_enabled: true
+    # 同账号 WS 恢复探测反复遭明确边缘拒绝时延长安全 HTTP 保护，最长 60 秒。
+    # 仅适用于允许回退的新 HTTP 请求，修改后重启生效。
+    adaptive_http_enabled: false
     # 0 跟随上游消息大小限制，未知时使用 15 MiB。大消息在可安全转换时走 HTTP。
     http_bridge_threshold_bytes: 0
     # 是否由网关主动向上游 WS 发送 ping

@@ -94,6 +94,7 @@ type sourceHandshakeBinding struct {
 	scope                openAIWSSessionScope
 	keyID, userID        int64
 	model, mode, session string
+	tlsProfile           string
 	owner                openAIOAuthOwner
 	digest               [sha256.Size]byte
 }
@@ -121,7 +122,8 @@ func sourceHandshakeIdentity(c *gin.Context, account *Account, model, mode strin
 	if scope.Ephemeral || identity.ClientThreadID == "" || identity.ClientThreadID != identity.ClientSessionID || identity.ClientThreadID != c.GetHeader("thread-id") {
 		return sourceHandshakeBinding{}
 	}
-	return sourceHandshakeBinding{scope: scope, keyID: key.ID, userID: key.UserID, model: model, mode: mode, session: identity.ClientThreadID, owner: openAIOAuthOwnerForAccount(account)}
+	return sourceHandshakeBinding{scope: scope, keyID: key.ID, userID: key.UserID, model: model, mode: mode, session: identity.ClientThreadID,
+		tlsProfile: codexWireTLSProfileName(account), owner: openAIOAuthOwnerForAccount(account)}
 }
 
 // CodexSourcePreconnection owns a handshake only. There is no request body
@@ -218,12 +220,12 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	var rejection *openAIWSDialError
 	switch mode {
 	case OpenAIWSIngressModePassthrough:
-		p.dial, err = s.dialOpenAIWSPassthrough(dialCtx, view, account, url, h, model, model, nil)
+		p.dial, err = s.dialOpenAIWSPassthrough(dialCtx, view, account, url, h, model, model, nil, nil)
 		rejection = p.dial.dialErr
 		p.binding.digest = p.dial.handshakeDigest
 	case OpenAIWSIngressModeCtxPool:
 		proxy := resolveAccountProxyURL(account)
-		req := openAIWSAcquireRequest{oauthReuseScope: openAIWSOAuthReuseScope(c, account, url, proxy, model, mode), preconnect: true, ForceNewConn: true, Account: account, WSURL: url, ProxyURL: proxy, Headers: h,
+		req := openAIWSAcquireRequest{reuseModelProtocol: hashOpenAIWSEdgeDialParts(model, mode), oauthReuseScope: openAIWSOAuthReuseScope(c, account, url, proxy, model, mode), preconnect: true, ForceNewConn: true, Account: account, WSURL: url, ProxyURL: proxy, Headers: h,
 			captureUnauthorizedAttempt: &openAIWSUnauthorizedAttemptCapture{resolve: s.openAIInferenceAuthAttemptAccount},
 			HeadersFactory: func(ctx context.Context, headers http.Header) (http.Header, *Account, error) {
 				sent, owner, e := s.refreshOpenAIWSAuthHeaders(ctx, account, headers)

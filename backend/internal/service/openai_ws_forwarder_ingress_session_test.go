@@ -4532,6 +4532,24 @@ func (c *openAIWSWriteFailAfterFirstTurnConn) Close() error {
 	return nil
 }
 
+func TestOpenAIWSConnPoolDisconnectBeforeAcquireDoesNotDial(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+	pool := newOpenAIWSConnPool(cfg)
+	defer pool.Close()
+	dialer := &openAIWSCountingDialer{}
+	pool.setClientDialerForTest(dialer)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	lease, err := pool.Acquire(ctx, openAIWSAcquireRequest{
+		Account: &Account{ID: 115, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1},
+		WSURL:   "wss://example.com/v1/responses",
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, lease)
+	require.Zero(t, dialer.DialCount())
+}
+
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnectStillDrainsUpstream(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -4645,7 +4663,13 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"custom-original-model","stream":false,"service_tier":"flex"}`))
 	cancelWrite()
 	require.NoError(t, err)
-	// 立即关闭客户端，模拟客户端在 relay 期间断连。
+	// 客户端写完首帧时，服务端可能还在获取连接。等上游收到业务请求再断开，
+	// 确保本例覆盖执行后的用量收尾，避免误触发执行前的取消保护。
+	require.Eventually(t, func() bool {
+		captureConn.mu.Lock()
+		defer captureConn.mu.Unlock()
+		return len(captureConn.writes) == 1 && captureConn.writes[0]["type"] == "response.create"
+	}, 3*time.Second, time.Millisecond)
 	require.NoError(t, clientConn.CloseNow(), "模拟 ingress 客户端提前断连")
 
 	select {

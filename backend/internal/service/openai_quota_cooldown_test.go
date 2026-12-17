@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -35,10 +36,15 @@ func (r *quotaCooldownTestRepo) SetOpenAIQuotaCooldown(_ context.Context, _ int6
 	if expected != nil && (r.account.RateLimitedAt == nil || !r.account.RateLimitedAt.Equal(*expected)) {
 		return false, nil
 	}
+	now := time.Now()
+	// Match SetOpenAIQuotaCooldown. A later provisional timestamp during
+	// an active quota window does not install a second lookup generation.
+	if provisional && !persistedOpenAIQuotaDeadline(&r.account, now).IsZero() {
+		return false, nil
+	}
 	if r.account.RateLimitResetAt != nil && !until.After(*r.account.RateLimitResetAt) {
 		return false, nil
 	}
-	now := time.Now()
 	r.account.RateLimitedAt, r.account.RateLimitResetAt = &now, &until
 	r.account.Extra = map[string]any{OpenAIQuotaCooldownExtraKey: float64(until.Unix()), OpenAIQuotaProvisionalExtraKey: provisional}
 	if expected != nil {
@@ -90,8 +96,8 @@ func TestOpenAIQuotaSignalRequiresAccountEvidence(t *testing.T) {
 }
 
 func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
-	for _, state := range []string{"exhausted", "available", "newer_rejection"} {
-		t.Run(state, func(t *testing.T) {
+	for _, state := range []string{"exhausted", "available", "newer_rejection", "next_second"} {
+		run := func(t *testing.T) {
 			ctx := context.Background()
 			a := Account{ID: 13501, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Status: StatusActive, Schedulable: true}
 			repo := &quotaCooldownTestRepo{account: a, settled: make(chan struct{})}
@@ -117,9 +123,15 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("quota query did not start")
 			}
+			if state == "next_second" {
+				// Cross the Unix-second boundary while the first query is blocked.
+				time.Sleep(time.Second)
+			}
 			for range 5 {
 				require.True(t, gateway.handleOpenAIAccountUpstreamError(ctx, &a, 429, nil, body))
 			}
+			synctest.Wait()
+			inFlight := calls.Load()
 			stale := a
 			gateway.ReportOpenAIAccountScheduleResult(&stale, "gpt-5.2", true, nil)
 			require.True(t, gateway.isOpenAIAccountRequestRuntimeBlocked(&stale, "gpt-5.2", false))
@@ -132,6 +144,8 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 			require.True(t, fail.ShouldRetryNextAccount())
 			require.WithinDuration(t, time.Now().Add(time.Minute), fail.QuotaResetAt, 2*time.Second)
 			if state == "newer_rejection" {
+				// Distinct generation for the conditional write below.
+				time.Sleep(time.Microsecond)
 				known := []byte(fmt.Sprintf(`{"type":"error","error":{"code":"usage_limit_reached","resets_at":%d}}`, time.Now().Add(2*time.Hour).Unix()))
 				require.True(t, s.HandleUpstreamError(ctx, &a, http.StatusTooManyRequests, nil, known))
 			}
@@ -141,8 +155,15 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("quota query did not settle")
 			}
+			synctest.Wait()
+			require.Equal(t, int32(1), inFlight)
 			require.Equal(t, int32(1), calls.Load())
 			switch state {
+			case "next_second":
+				// The earlier available result cannot clear a newer local rejection.
+				pending := gateway.quotaCooldownFailure(&stale)
+				require.NotNil(t, pending)
+				require.True(t, pending.QuotaResetAt.Equal(time.Now().Add(time.Minute)))
 			case "available":
 				require.Eventually(t, func() bool { return gateway.quotaCooldownFailure(&stale) == nil }, time.Second, time.Millisecond)
 			case "newer_rejection":
@@ -150,7 +171,8 @@ func TestOpenAIQuotaCooldownMissingResetCoalescesAndRechecks(t *testing.T) {
 			case "exhausted":
 				require.Eventually(t, func() bool { return time.Until(gateway.quotaCooldownFailure(&stale).QuotaResetAt) > 59*time.Minute }, time.Second, time.Millisecond)
 			}
-		})
+		}
+		t.Run(state, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }
 
