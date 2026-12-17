@@ -19,6 +19,106 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type wsOAuthDialReader struct {
+	*openAIRecoveryRepo
+	committed bool
+	current   *Account
+	afterHit  *Account
+	err       error
+	reads     []string
+}
+
+func (r *wsOAuthDialReader) HasCommittedOpenAISchedulingRead(context.Context) bool {
+	return r.committed
+}
+
+func (r *wsOAuthDialReader) GetOpenAIAccountForScheduling(ctx context.Context, id int64) (*Account, error) {
+	r.reads = append(r.reads, "committed")
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if id != r.account.ID {
+		return nil, ErrAccountNotFound
+	}
+	return r.current, r.err
+}
+
+func (r *wsOAuthDialReader) GetByID(ctx context.Context, id int64) (*Account, error) {
+	r.reads = append(r.reads, "ordinary")
+	return r.openAIRecoveryRepo.GetByID(ctx, id)
+}
+
+func (r *wsOAuthDialReader) GetOpenAICachedInferenceAccount(context.Context, int64) (*Account, error) {
+	r.reads = append(r.reads, "inference")
+	return r.afterHit, nil
+}
+
+func TestOpenAIWSOAuthDialCommittedRead(t *testing.T) {
+	selected, repo, _, provider := newOpenAIRecoveryFixture()
+	reader := &wsOAuthDialReader{openAIRecoveryRepo: repo, committed: true}
+	provider.accountRepo = reader
+	svc := &OpenAIGatewayService{openAITokenProvider: provider}
+	headers := make(http.Header)
+	headers.Set("Authorization", "Bearer original")
+	for _, token := range []string{"first", "rotated"} {
+		reader.current = snapshotOAuthRefreshAccount(selected)
+		reader.current.Credentials["access_token"] = token
+		reader.current.Proxy = &Proxy{ID: 12}
+		reader.current.GroupIDs = []int64{42}
+		got, owner, err := svc.refreshOpenAIWSAuthHeaders(t.Context(), selected, headers)
+		require.NoError(t, err)
+		require.Equal(t, "Bearer "+token, got.Get("Authorization"))
+		require.Same(t, reader.current, owner)
+		require.Equal(t, "Bearer original", headers.Get("Authorization"))
+	}
+	require.Equal(t, []string{"committed", "committed"}, reader.reads)
+
+	// A transaction cannot be replaced by an outside committed read.
+	reader.committed = false
+	_, owner, err := svc.refreshOpenAIWSAuthHeaders(t.Context(), selected, headers)
+	require.NoError(t, err)
+	require.Equal(t, selected.GetOpenAIAccessToken(), owner.GetOpenAIAccessToken())
+	require.Equal(t, []string{"committed", "committed", "ordinary"}, reader.reads)
+}
+
+func TestOpenAIWSOAuthDialCommittedReadRejectsInvalidState(t *testing.T) {
+	for _, scenario := range []string{"error", "canceled", "missing", "owner", "inactive", "disabled_after_cache_hit"} {
+		t.Run(scenario, func(t *testing.T) {
+			selected, repo, _, provider := newOpenAIRecoveryFixture()
+			reader := &wsOAuthDialReader{openAIRecoveryRepo: repo, committed: true, current: snapshotOAuthRefreshAccount(selected)}
+			provider.accountRepo = reader
+			svc := &OpenAIGatewayService{openAITokenProvider: provider}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			want := []string{"committed"}
+			switch scenario {
+			case "error":
+				reader.err = errors.New("read failed")
+			case "canceled":
+				cancel()
+			case "missing":
+				reader.current = nil
+			case "owner":
+				reader.current.Credentials["chatgpt_user_id"] = "other"
+			case "inactive":
+				reader.current.Status = AccountStatusInactive
+			case "disabled_after_cache_hit":
+				cache := newOpenAITokenCacheStub()
+				cache.tokens[OpenAITokenCacheKey(selected)] = selected.GetOpenAIAccessToken()
+				provider.tokenCache = cache
+				reader.afterHit = snapshotOAuthRefreshAccount(selected)
+				reader.afterHit.Status = AccountStatusInactive
+				want = append(want, "inference")
+			}
+			headers, owner, err := svc.refreshOpenAIWSAuthHeaders(ctx, selected, make(http.Header))
+			require.Error(t, err)
+			require.Nil(t, headers)
+			require.Nil(t, owner)
+			require.Equal(t, want, reader.reads, "never fall back to the earlier selection")
+		})
+	}
+}
+
 func TestOpenAIWSOAuthRecovery_LocalHandshakeRefreshOnce(t *testing.T) {
 	for _, rejectsReplacement := range []bool{false, true} {
 		t.Run(map[bool]string{false: "refresh_then_upgrade", true: "refresh_then_401"}[rejectsReplacement], func(t *testing.T) {
