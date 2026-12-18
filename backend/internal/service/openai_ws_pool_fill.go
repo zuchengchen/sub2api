@@ -196,6 +196,49 @@ func openAIWSFillHeadersAllowed(headers http.Header) bool {
 // these entries separate from the foreground strike and probe registry.
 const openAIWSMaxFillRejections = 64
 
+// Only a single Retry-After on the original handshake can extend the
+// background rejection window. Foreground recovery has its own policy.
+func openAIWSFillRejectionDelay(err error, now time.Time) time.Duration {
+	const ceiling = 5 * time.Minute
+	dial, ok := openAIWSDialForbidden(err)
+	var timeout interface{ Timeout() bool }
+	if !ok || !openAIWSDialAuthAttemptUnchanged(err) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		return openAIWSPrewarmFailureWindow
+	}
+	var raw string
+	for name, values := range dial.ResponseHeaders {
+		if !strings.EqualFold(name, "Retry-After") {
+			continue
+		}
+		if len(values) != 1 || raw != "" {
+			return openAIWSPrewarmFailureWindow
+		}
+		raw = strings.Trim(values[0], " \t")
+		if raw == "" {
+			return openAIWSPrewarmFailureWindow
+		}
+	}
+	if raw == "" {
+		return openAIWSPrewarmFailureWindow
+	}
+	if raw[0] < '0' || raw[0] > '9' {
+		at, err := http.ParseTime(raw)
+		if err != nil {
+			return openAIWSPrewarmFailureWindow
+		}
+		return max(openAIWSPrewarmFailureWindow, min(ceiling, at.Sub(now)))
+	}
+	// Saturate before multiplication, but still validate every remaining digit.
+	seconds := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return openAIWSPrewarmFailureWindow
+		}
+		seconds = min(int(ceiling/time.Second), seconds*10+int(raw[i]-'0'))
+	}
+	return max(openAIWSPrewarmFailureWindow, time.Duration(seconds)*time.Second)
+}
+
 func (req openAIWSAcquireRequest) fillRejectionKey() openAIWSEdgeBackoffKey {
 	if req.fillGuard.key != (openAIWSEdgeBackoffKey{}) {
 		return req.fillGuard.key
@@ -435,6 +478,13 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 				return p.checkFillLocked(ap, req, generation, 1)
 			})
 		}
+		// Parse upstream input outside the pool lock. Only the confirmed
+		// edge-rejection branch below can apply this deadline.
+		var retryUntil time.Time
+		if err != nil && req.fillTarget != "" && ctx.Err() == nil {
+			now := time.Now()
+			retryUntil = now.Add(openAIWSFillRejectionDelay(err, now))
+		}
 		ap.mu.Lock()
 		if reserved {
 			ap.creating--
@@ -473,7 +523,14 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 					if ap.rejectedFillUntil == nil {
 						ap.rejectedFillUntil = make(map[openAIWSEdgeBackoffKey]time.Time)
 					}
-					ap.rejectedFillUntil[req.fillRejectionKey()] = time.Now().Add(openAIWSPrewarmFailureWindow)
+					key := req.fillRejectionKey()
+					until := time.Now().Add(openAIWSPrewarmFailureWindow)
+					if retryUntil.After(until) {
+						until = retryUntil
+					}
+					if until.After(ap.rejectedFillUntil[key]) {
+						ap.rejectedFillUntil[key] = until
+					}
 				}
 				recordOpenAIWSEdgeAction("fill_edge_rejected")
 			default:
@@ -487,6 +544,7 @@ func (p *openAIWSConnPool) prewarmConns(accountID int64, req openAIWSAcquireRequ
 			}
 			return
 		}
+		conn.observeFillAdmission(&processOpenAIWSPool)
 		ap.conns[conn.id] = conn
 		ap.prewarmFails = 0
 		ap.prewarmFailAt = time.Time{}

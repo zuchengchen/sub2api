@@ -114,7 +114,30 @@ func TestOpsHandlerWorkerRuntimeStatusReturnsProcessLocalSnapshots(t *testing.T)
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
 	require.Equal(t, 0, body.Code)
 	require.Equal(t, "process", body.Data.Scope)
-	require.ElementsMatch(t, []string{"adaptive_http_enabled", "dials", "reuse_misses", "actions"}, slices.Collect(maps.Keys(body.Data.Transport)))
+	require.ElementsMatch(t, []string{"adaptive_http_enabled", "dials", "reuse_misses", "actions", "pool"}, slices.Collect(maps.Keys(body.Data.Transport)))
+	var pool map[string]map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(body.Data.Transport["pool"], &pool))
+	require.ElementsMatch(t, []string{"foreground", "fill", "latency_ms"}, slices.Collect(maps.Keys(pool)))
+	require.ElementsMatch(t, []string{"admitted", "used", "pending", "unused_closed"}, slices.Collect(maps.Keys(pool["fill"])))
+	require.ElementsMatch(t, []string{"delivered", "reused", "failed", "canceled"}, slices.Collect(maps.Keys(pool["foreground"])))
+	require.ElementsMatch(t, []string{"foreground_dial_success", "foreground_dial_failure", "background_dial_success", "background_dial_failure", "foreground_queue"}, slices.Collect(maps.Keys(pool["latency_ms"])))
+	for name, raw := range pool["latency_ms"] {
+		var distribution struct {
+			Count   *uint64  `json:"count"`
+			Bounds  []int    `json:"bounds_ms"`
+			Buckets []uint64 `json:"buckets"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &distribution), name)
+		require.NotNil(t, distribution.Count, name)
+		require.NotEmpty(t, distribution.Bounds, name)
+		require.Zero(t, distribution.Bounds[0], name)
+		require.Len(t, distribution.Buckets, len(distribution.Bounds)+1, name)
+		var samples uint64
+		for _, n := range distribution.Buckets {
+			samples += n
+		}
+		require.Equal(t, *distribution.Count, samples, name)
+	}
 	require.ElementsMatch(t, []string{"dial", "reused", "forbidden", "backoff", "probe",
 		"bridge_attempt", "bridge_success", "bridge_failure", "terminal_edge", "output_turns", "first_output_ms"}, slices.Collect(maps.Keys(body.Data.OpenAIWS)))
 	require.ElementsMatch(t, []string{"openai_first_send", "openai_extra_send", "openai_recovery_send", "queue_admitted", "queue_denied", "queue_canceled", "queue_wait_us", "usage_request_timeout", "usage_request_canceled", "usage_query_timeout", "usage_query_canceled", "usage_user_unavailable", "usage_unknown"}, slices.Collect(maps.Keys(body.Data.GatewayRecovery)))

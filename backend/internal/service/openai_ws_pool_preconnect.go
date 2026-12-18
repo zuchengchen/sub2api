@@ -131,5 +131,6 @@ func (l *openAIWSConnLease) commitPreconnect() bool {
 	ap.conns[conn.id] = conn
 	l.committed.Store(true)
 	ap.mu.Unlock()
+	processOpenAIWSPool.checkout(l, nil, 0)
 	return true
 }

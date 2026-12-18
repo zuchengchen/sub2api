@@ -156,7 +156,9 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	plaintextProxy := target != nil && (target.Scheme == "ws" || target.Scheme == "http") && strings.TrimSpace(req.ProxyURL) != ""
 	if plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
 		row := startOpenAIWSDial(ctx, req)
+		started := time.Now()
 		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
+		elapsed := time.Since(started)
 		// A successful upgrade after an OAuth endpoint or identity change
 		// cannot prove recovery of the requested route. Do not publish the
 		// connection or send the admitted turn to a different endpoint.
@@ -164,9 +166,11 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			req.Account != nil && req.Account.IsOpenAIOAuth() {
 			_ = ws.CloseNow()
 			err = &openAIWSHandshakeError{Err: errors.New("websocket upgrade changed the OAuth route"), authAttemptChanged: true}
+			processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, false, elapsed)
 			row.finish(0, nil, err)
 			return nil, 0, nil, err
 		}
+		processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, conn != nil && err == nil && status < 400, elapsed)
 		if conn == nil && err == nil {
 			// Keep the caller's existing nil-connection handling. Do not
 			// publish a successful handshake without a usable connection.
@@ -205,11 +209,13 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		timeout = time.Duration(cfg.Gateway.OpenAIWS.DialTimeoutSeconds) * time.Second
 	}
 	row := startOpenAIWSDial(ctx, req)
+	started := time.Now()
 	wsConn, res, err := codexwire.DialWS(ctx, req.WSURL, ordered, req.ProxyURL, codexwire.DialOptions{
 		DisableCompression: openAIWSCompressionDisabled(ctx),
 		TLSProfile:         profile,
 		HandshakeTimeout:   timeout,
 	})
+	processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, err == nil && wsConn != nil, time.Since(started))
 	if err != nil {
 		status := 0
 		respHeaders := http.Header(nil)
