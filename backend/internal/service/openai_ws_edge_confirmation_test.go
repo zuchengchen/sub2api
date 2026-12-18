@@ -497,7 +497,12 @@ func TestOpenAIWSEdgeHTTPCheckoutDeadlineCannotAuthorizeFallback(t *testing.T) {
 	pool.setClientDialerForTest(&openAIWSFakeDialer{})
 	checkout, cancel := context.WithTimeout(parent, 30*time.Millisecond)
 	defer cancel()
+	before := processOpenAIWSPool.snapshot().Foreground
 	_, err = pool.Acquire(withOpenAIWSEdgeHTTPWait(checkout, time.Time{}), req)
+	after := processOpenAIWSPool.snapshot().Foreground
+	require.Equal(t, before.Delivered, after.Delivered)
+	require.Equal(t, before.Failed, after.Failed)
+	require.Equal(t, before.Canceled+1, after.Canceled)
 	var failure *UpstreamFailoverError
 	require.ErrorAs(t, err, &failure)
 	require.Equal(t, NextAccountStop, failure.NextAccountAction)

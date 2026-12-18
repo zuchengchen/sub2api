@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { OpsWorkerRuntimeStatus } from '@/api/admin/ops'
+import OpsWSPoolMetrics from './OpsWSPoolMetrics.vue'
 
 const props = defineProps<{
   status: OpsWorkerRuntimeStatus | null
@@ -16,12 +17,12 @@ const wsCounters = ['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_a
 </script>
 
 <template>
-  <div class="rounded-2xl border border-gray-200/70 bg-[var(--glass-bg-content)] p-4 shadow-sm dark:border-white/10">
+  <div :aria-busy="loading" class="min-w-0 rounded-2xl border border-gray-200/70 bg-[var(--glass-bg-content)] p-4 shadow-sm dark:border-white/10">
     <div class="mb-3 flex items-center justify-between">
       <h3 class="text-sm font-bold text-gray-900 dark:text-white">{{ t('admin.ops.workerRuntime.title') }}</h3>
       <span class="text-[10px] text-gray-500">{{ t('admin.ops.workerRuntime.scope') }}</span>
     </div>
-    <div v-if="loading" class="h-8 animate-pulse rounded bg-gray-200 dark:bg-gray-700" />
+    <div v-if="loading && !status" class="h-8 animate-pulse rounded bg-gray-200 dark:bg-gray-700" />
     <div v-else-if="!status" class="text-xs text-gray-500">{{ t('admin.ops.workerRuntime.unavailable') }}</div>
     <div v-else class="space-y-2">
       <div class="text-xs text-gray-600 dark:text-gray-300">
@@ -43,6 +44,7 @@ const wsCounters = ['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_a
           </div>
         </dl>
       </details>
+      <OpsWSPoolMetrics :pool="status.openai_ws_transport?.pool" />
     </div>
   </div>
 </template>

@@ -381,6 +381,7 @@ type openAIWSConn struct {
 	// unusable 表示空闲期收到数据被判为脏连接：持有令牌不再借出，由池在锁外关闭。
 	unusable atomic.Bool
 
+	fillUse        atomic.Pointer[openAIWSFillUse]
 	businessWrites atomic.Uint64
 	waiters        atomic.Int32
 	createdAtNano  atomic.Int64
@@ -612,11 +613,12 @@ func (c *openAIWSConn) release() {
 	if c == nil {
 		return
 	}
+	// The next borrower can read lastUsedNano as soon as it receives the token.
+	c.touch()
 	select {
 	case c.leaseCh <- struct{}{}:
 	default:
 	}
-	c.touch()
 }
 
 func (c *openAIWSConn) close() {
@@ -635,6 +637,9 @@ func (c *openAIWSConn) closeWith(force bool) {
 	}
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
+		if use := c.fillUse.Load(); use != nil {
+			use.close()
+		}
 		if c.ws != nil {
 			if forceCloser, ok := c.ws.(openAIWSForceCloser); ok && force {
 				_ = forceCloser.CloseNow()
@@ -1329,9 +1334,12 @@ type openAIWSAcquireQueueWait struct {
 	queued      bool
 	rewoken     bool
 	total       time.Duration
+	// Forced affinity and waiting for a canceled fill are not part of the
+	// historical lease wait field. Include them only in the new histogram.
+	extraWait time.Duration
 }
 
-func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireRequest) (*openAIWSConnLease, error) {
+func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireRequest) (lease *openAIWSConnLease, err error) {
 	if req.CookieWarmup {
 		if req.Headers.Get(openAICookieWSGenerationHeader) == "" || req.Headers.Get(openAICookieWSScopeHeader) != "" || req.Headers.Get(openAICookieWSProbeHeader) == "1" {
 			return nil, errors.New("invalid cookie warmup request")
@@ -1344,7 +1352,20 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		p.metrics.acquireTotal.Add(1)
 	}
 	queueWait := &openAIWSAcquireQueueWait{}
-	lease, err := p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0, queueWait)
+	// Count the final handoff once, across retries and broadcast wakeups.
+	// Private preconnects are counted on commit, never on reservation.
+	if !req.backgroundFill && !req.CookieWarmup && !req.preconnect && req.Headers.Get(openAICookieWSProbeHeader) != "1" {
+		defer func() {
+			// The HTTP confirmation path can mask cancellation with a safe
+			// stop error. Keep that error for the caller, classify locally.
+			outcome := err
+			if err != nil && ctx != nil && ctx.Err() != nil {
+				outcome = ctx.Err()
+			}
+			processOpenAIWSPool.checkout(lease, outcome, queueWait.total+queueWait.extraWait)
+		}()
+	}
+	lease, err = p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0, queueWait)
 	if (lease == nil || !lease.reused) && queueWait.miss != "" {
 		recordOpenAIWSReuseMiss(queueWait.miss)
 	}
@@ -1524,7 +1545,9 @@ retryAcquire:
 			waitStart := time.Now()
 			p.metrics.acquireQueueWaitTotal.Add(1)
 
-			if err := preferredConn.acquire(ctx); err != nil {
+			waitErr := preferredConn.acquire(ctx)
+			queueWait.extraWait += time.Since(waitStart)
+			if err := waitErr; err != nil {
 				if errors.Is(err, errOpenAIWSConnClosed) {
 					p.evictConn(accountID, preferredConn.id)
 					if retry < 1 {
@@ -1687,10 +1710,12 @@ retryAcquire:
 		done := ap.fill.done
 		ap.mu.Unlock()
 		closeOpenAIWSConns(evicted)
+		started := time.Now()
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-done:
+			queueWait.extraWait += time.Since(started)
 			goto retryAcquire
 		}
 	}
@@ -1736,10 +1761,12 @@ retryAcquire:
 			changedCh := ap.changeChannelLocked()
 			ap.mu.Unlock()
 			closeOpenAIWSConns(evicted)
+			started := time.Now()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-changedCh:
+				queueWait.extraWait += time.Since(started)
 				goto retryAcquire
 			}
 		}
