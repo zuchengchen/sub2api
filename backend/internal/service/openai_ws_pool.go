@@ -1355,7 +1355,15 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	// Count the final handoff once, across retries and broadcast wakeups.
 	// Private preconnects are counted on commit, never on reservation.
 	if !req.backgroundFill && !req.CookieWarmup && !req.preconnect && req.Headers.Get(openAICookieWSProbeHeader) != "1" {
-		defer func() { processOpenAIWSPool.checkout(lease, err, queueWait.total+queueWait.extraWait) }()
+		defer func() {
+			// The HTTP confirmation path can mask cancellation with a safe
+			// stop error. Keep that error for the caller, classify locally.
+			outcome := err
+			if err != nil && ctx != nil && ctx.Err() != nil {
+				outcome = ctx.Err()
+			}
+			processOpenAIWSPool.checkout(lease, outcome, queueWait.total+queueWait.extraWait)
+		}()
 	}
 	lease, err = p.acquire(ctx, cloneOpenAIWSAcquireRequest(req), 0, queueWait)
 	if (lease == nil || !lease.reused) && queueWait.miss != "" {
@@ -1753,10 +1761,12 @@ retryAcquire:
 			changedCh := ap.changeChannelLocked()
 			ap.mu.Unlock()
 			closeOpenAIWSConns(evicted)
+			started := time.Now()
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case <-changedCh:
+				queueWait.extraWait += time.Since(started)
 				goto retryAcquire
 			}
 		}

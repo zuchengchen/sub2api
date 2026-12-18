@@ -59,7 +59,12 @@ func TestOpenAIWSConnPoolInterruptedHintRescanCannotAuthorizeFallback(t *testing
 					}
 					return lease, err
 				}
+				before := processOpenAIWSPool.snapshot().Foreground
 				lease, err := pool.Acquire(withOpenAIWSEdgeHTTPWait(checkout, time.Time{}), req)
+				after := processOpenAIWSPool.snapshot().Foreground
+				require.Equal(t, before.Delivered, after.Delivered)
+				require.Equal(t, mode == "cancel" || mode == "timeout", after.Canceled-before.Canceled == 1)
+				require.EqualValues(t, 1, (after.Canceled-before.Canceled)+(after.Failed-before.Failed))
 				require.Nil(t, lease)
 				var failure *UpstreamFailoverError
 				require.ErrorAs(t, err, &failure)

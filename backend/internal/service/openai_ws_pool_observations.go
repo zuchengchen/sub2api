@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"sync"
@@ -173,10 +174,29 @@ func (u *openAIWSFillUse) countUnusedLocked() {
 	}
 }
 
+// The HTTP path may forward the client's own generate:false request. Keep
+// the existing write counters independent of the new fill-use classification.
+func openAIWSFillClientPrewarm(value any) bool {
+	switch v := value.(type) {
+	case json.RawMessage:
+		return openAIWSNonGeneratingPrewarm(v)
+	case map[string]any:
+		generate, ok := v["generate"].(bool)
+		if !ok || generate {
+			return false
+		}
+		_, previous := v["previous_response_id"]
+		_, conversation := v["conversation"]
+		input, array := v["input"].([]any)
+		return array && input != nil && len(input) == 0 && !previous && !conversation
+	}
+	return false
+}
+
 func (l *openAIWSConnLease) writeRequest(ctx context.Context, value any, timeout time.Duration, business bool, origin string) error {
 	var use *openAIWSFillUse
 	if business && l != nil && l.conn != nil {
-		if marker := l.conn.fillUse.Load(); marker != nil && marker.begin() {
+		if marker := l.conn.fillUse.Load(); marker != nil && !openAIWSFillClientPrewarm(value) && marker.begin() {
 			use = marker
 		}
 	}

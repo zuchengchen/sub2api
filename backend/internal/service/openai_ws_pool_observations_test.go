@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -61,6 +62,9 @@ func TestOpenAIWSPoolFillUsageActualWrite(t *testing.T) {
 	require.NotNil(t, second.conn.fillUse.Load())
 	require.NoError(t, second.PingWithTimeout(time.Second))
 	require.NoError(t, second.writeRequest(t.Context(), map[string]any{"generate": false, "input": []any{}}, time.Second, false, "ctx_pool"))
+	for _, v := range []any{map[string]any{"generate": false, "input": []any{}}, json.RawMessage(`{"type":"response.create","generate":false,"input":[]}`)} {
+		require.NoError(t, second.writeRequest(t.Context(), v, time.Second, true, "http_stream"))
+	}
 	interim := processOpenAIWSPool.snapshot()
 	require.EqualValues(t, 2, interim.Fill.Pending-before.Fill.Pending)
 	for range 2 {
@@ -215,5 +219,29 @@ func TestOpenAIWSPoolCheckoutDenominatorAndWait(t *testing.T) {
 		idx := slices.Index(queue.BoundsMS[:], int64(20))
 		require.NotEqual(t, -1, idx)
 		require.EqualValues(t, 2, queue.Buckets[idx]-before.LatencyMS.ForegroundQueue.Buckets[idx])
+	})
+}
+
+func TestOpenAIWSPoolWaitForIncompatibleSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, req, _, _ := newOpenAIWSFillFixture(t, 1, 0)
+		defer pool.Close()
+		pool.clientDialer = &openAIWSCountingDialer{}
+		first, err := pool.Acquire(t.Context(), req)
+		require.NoError(t, err)
+		before := processOpenAIWSPool.snapshot().LatencyMS.ForegroundQueue
+		req.Headers.Set("X-Codex-Beta-Features", "remote_compaction_v2")
+		go func() {
+			time.Sleep(12 * time.Millisecond)
+			first.Release()
+		}()
+		second, err := pool.Acquire(t.Context(), req)
+		require.NoError(t, err)
+		defer second.Release()
+		require.False(t, second.Reused())
+		after := processOpenAIWSPool.snapshot().LatencyMS.ForegroundQueue
+		require.EqualValues(t, 1, after.Count-before.Count)
+		i := slices.Index(after.BoundsMS[:], int64(20))
+		require.EqualValues(t, 1, after.Buckets[i]-before.Buckets[i])
 	})
 }
