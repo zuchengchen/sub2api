@@ -1529,15 +1529,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				return nil, blocked
 			}
 		}
-		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
+		if err := lease.writeRequest(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout(), businessWrite, "ctx_pool"); err != nil {
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
 				false,
 			)
-		}
-		if businessWrite {
-			recordOpenAIWSBusinessWrite(&lease.conn.businessWrites, "ctx_pool")
 		}
 		if debugEnabled {
 			logOpenAIWSModeDebug(

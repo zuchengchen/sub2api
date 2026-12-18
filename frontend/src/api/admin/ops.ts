@@ -1325,9 +1325,35 @@ export async function getBillingOutboxHealth(): Promise<OpsBillingOutboxHealth> 
   return data
 }
 
+// Buckets are non-cumulative, with one extra bucket above the last upper bound.
+export interface OpsWSPoolHistogram {
+  count: number
+  bounds_ms: number[]
+  buckets: number[]
+}
+
+export interface OpsWSPoolSnapshot {
+  fill: { admitted: number; used: number; unused_closed: number; pending: number }
+  foreground: { delivered: number; reused: number; failed: number; canceled: number }
+  latency_ms: {
+    foreground_dial_success: OpsWSPoolHistogram
+    foreground_dial_failure: OpsWSPoolHistogram
+    background_dial_success: OpsWSPoolHistogram
+    background_dial_failure: OpsWSPoolHistogram
+    foreground_queue: OpsWSPoolHistogram
+  }
+}
+
 export interface OpsWorkerRuntimeStatus {
   scope: string
   // Process counters are absent on older servers. They do not follow the time picker.
+  openai_ws_transport?: {
+    adaptive_http_enabled?: boolean
+    dials?: Record<string, Record<string, number>>
+    reuse_misses?: Record<string, number>
+    actions?: Record<string, number>
+    pool?: OpsWSPoolSnapshot
+  }
   openai_ws?: {
     dial: number
     reused: number

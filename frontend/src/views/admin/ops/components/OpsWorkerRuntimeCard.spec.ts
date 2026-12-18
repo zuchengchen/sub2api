@@ -22,6 +22,7 @@ describe('OpsWorkerRuntimeCard', () => {
     expect(wrapper.text()).toContain('account-expiry')
     expect(wrapper.text()).toContain('admin.ops.workerRuntime.title')
     expect(wrapper.find('details').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.ops.wsPool.unavailable')
   })
 
   it('shows process counters separately from request counts and retains zeroes', () => {
@@ -38,6 +39,7 @@ describe('OpsWorkerRuntimeCard', () => {
       },
     })
     expect(wrapper.get('details').text()).toContain('admin.ops.wsRecovery.scope')
+    expect(wrapper.text()).toContain('admin.ops.wsPool.unavailable')
     expect(wrapper.findAll('dd').map((d) => d.text())).toEqual(['120', '98', '24', '4', '2', '10', '8', '2', '0', '9', '810'])
   })
 })

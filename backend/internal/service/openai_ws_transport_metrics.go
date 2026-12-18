@@ -148,14 +148,16 @@ func (row openAIWSCounters) finish(status int, headers http.Header, err error) {
 }
 
 type OpenAIWSTransportSnapshot struct {
-	AdaptiveHTTPEnabled bool                         `json:"adaptive_http_enabled"`
-	Dials               map[string]map[string]uint64 `json:"dials"`
-	ReuseMisses         map[string]uint64            `json:"reuse_misses"`
-	Actions             map[string]uint64            `json:"actions"`
+	Pool                OpenAIWSPoolObservationSnapshot `json:"pool"`
+	AdaptiveHTTPEnabled bool                            `json:"adaptive_http_enabled"`
+	Dials               map[string]map[string]uint64    `json:"dials"`
+	ReuseMisses         map[string]uint64               `json:"reuse_misses"`
+	Actions             map[string]uint64               `json:"actions"`
 }
 
 func (s *OpsService) SnapshotOpenAIWSTransport() OpenAIWSTransportSnapshot {
 	snapshot := OpenAIWSTransportSnapshot{
+		Pool:                processOpenAIWSPool.snapshot(),
 		AdaptiveHTTPEnabled: s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled,
 		Dials:               make(map[string]map[string]uint64, len(openAIWSDials)),
 		ReuseMisses:         openAIWSReuseMisses.snapshot(), Actions: openAIWSEdgeActions.snapshot(),

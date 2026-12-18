@@ -829,12 +829,11 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		cleanExit = true
 		return nil, blocked
 	}
-	var writeErr error
+	var outgoing any = payload
 	if len(frameBytes) > 0 {
-		writeErr = lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(frameBytes), s.openAIWSWriteTimeout())
-	} else {
-		writeErr = lease.WriteJSONWithContextTimeout(ctx, payload, s.openAIWSWriteTimeout())
+		outgoing = json.RawMessage(frameBytes)
 	}
+	writeErr := lease.writeRequest(ctx, outgoing, s.openAIWSWriteTimeout(), true, openAIWSDialOrigin(ctx, acquireRequest))
 	if writeErr != nil {
 		lease.MarkBroken()
 		logOpenAIWSModeInfo(
@@ -846,7 +845,6 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		)
 		return nil, wrapOpenAIWSFallback("write_request", writeErr)
 	}
-	recordOpenAIWSBusinessWrite(&lease.conn.businessWrites, openAIWSDialOrigin(ctx, acquireRequest))
 	if prewarmTrial != nil && prewarmTrial.skipped {
 		c.Set(responsesStatelessCacheActionKey, "full_input_written")
 	}
