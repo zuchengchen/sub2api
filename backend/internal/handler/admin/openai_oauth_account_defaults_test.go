@@ -15,6 +15,7 @@ import (
 
 func TestOpenAIOAuthCreateDefaultsAccountEndpoints(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	concurrencyLimit, unlimited := 7, 0
 	for _, batch := range []bool{false, true} {
 		for _, tc := range []struct {
 			name, platform, accountType string
@@ -22,8 +23,8 @@ func TestOpenAIOAuthCreateDefaultsAccountEndpoints(t *testing.T) {
 			want                        int
 		}{
 			{name: "OAuth omitted", platform: service.PlatformOpenAI, accountType: service.AccountTypeOAuth, want: 10},
-			{name: "OAuth explicit", platform: service.PlatformOpenAI, accountType: service.AccountTypeOAuth, provided: intPtr(7), want: 7},
-			{name: "OAuth unlimited", platform: service.PlatformOpenAI, accountType: service.AccountTypeOAuth, provided: intPtr(0)},
+			{name: "OAuth explicit", platform: service.PlatformOpenAI, accountType: service.AccountTypeOAuth, provided: &concurrencyLimit, want: 7},
+			{name: "OAuth unlimited", platform: service.PlatformOpenAI, accountType: service.AccountTypeOAuth, provided: &unlimited},
 			{name: "API key unchanged", platform: service.PlatformOpenAI, accountType: service.AccountTypeAPIKey},
 			{name: "Claude unchanged", platform: service.PlatformAnthropic, accountType: service.AccountTypeOAuth},
 		} {
@@ -58,7 +59,8 @@ func TestOpenAIOAuthCreateDefaultsAccountEndpoints(t *testing.T) {
 }
 
 func TestOpenAIOAuthCreateDefaultsCodexImport(t *testing.T) {
-	for _, concurrency := range []*int{nil, intPtr(7), intPtr(0)} {
+	concurrencyLimit, unlimited := 7, 0
+	for _, concurrency := range []*int{nil, &concurrencyLimit, &unlimited} {
 		svc := newCodexImportMemoryAdminService(nil)
 		h := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 		result, err := h.importCodexSessions(context.Background(), CodexSessionImportRequest{

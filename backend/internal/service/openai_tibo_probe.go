@@ -14,6 +14,11 @@ const openAITiboProbeBodyLimit = 4 << 20
 
 var errOpenAITiboAccountUnavailable = errors.New("tibo account is unavailable")
 
+// OpenAITiboProbePayload returns the fixed Tibo probe for the account editor.
+func OpenAITiboProbePayload() map[string]any {
+	return openAITiboProbePayload()
+}
+
 func openAITiboProbePayload() map[string]any {
 	return map[string]any{
 		"model": openAICodexTicketDefaultModel, "store": false,
