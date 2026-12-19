@@ -31,6 +31,7 @@ import (
 	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
 	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
@@ -317,6 +318,117 @@ func TestSIWCStorageAndRefreshIntegration(t *testing.T) {
 		require.Equal(t, "post-disconnect-refresh", current.grant.Grant.RefreshToken)
 	})
 
+	t.Run("revocation wins over a concurrent save", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, upgradeDB)))
+		accounts := repository.NewAccountRepository(entClient, upgradeDB, nil)
+		enteredRevoke := make(chan struct{})
+		allowRevoke := make(chan struct{})
+		release := sync.OnceFunc(func() { close(allowRevoke) })
+		defer release()
+		handler := &Handler{
+			ownerID:  ownerID,
+			store:    storage,
+			accounts: accounts,
+			auth:     blockingRevokeAuth{entered: enteredRevoke, release: allowRevoke},
+			proxies: siwcProxyReader{
+				{ID: 1, Protocol: "http", Host: "first.test", Port: 8080, Status: service.StatusActive},
+				{ID: 2, Protocol: "http", Host: "second.test", Port: 8080, Status: service.StatusActive},
+			},
+		}
+		router := gin.New()
+		adminRoutes := router.Group("/api/v1/admin", func(c *gin.Context) {
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: ownerID})
+			c.Set("auth_method", "jwt")
+			c.Next()
+		})
+		handler.Register(adminRoutes)
+		settingsURL := fmt.Sprintf("http://127.0.0.1/api/v1/admin/accounts/%d/siwc", accountID)
+		call := func(method, body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequestWithContext(ctx, method, settingsURL, strings.NewReader(body))
+			req.RemoteAddr = "127.0.0.1:1234"
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+		status := func(rec *httptest.ResponseRecorder) accountStatus {
+			t.Helper()
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var envelope struct{ Data accountStatus }
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+			return envelope.Data
+		}
+		await := func(result <-chan *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+			t.Helper()
+			select {
+			case rec := <-result:
+				return rec
+			case <-ctx.Done():
+				t.Fatal("SIWC settings request did not finish")
+				return nil
+			}
+		}
+
+		// Exercise the same endpoints the editor uses to save and reopen.
+		require.Equal(t, protocolCodex, status(call(http.MethodPut, `{"protocol":"codex","proxy_ids":[1]}`)).Protocol)
+		boundSIWC := accountStatus{Enabled: true, Bound: true, Protocol: protocolSIWC, ProxyIDs: []int64{1}}
+		require.Equal(t, boundSIWC, status(call(http.MethodPut, `{"protocol":"siwc","proxy_ids":[1]}`)))
+		require.Equal(t, boundSIWC, status(call(http.MethodGet, "")))
+
+		revoked := make(chan *httptest.ResponseRecorder, 1)
+		go func() { revoked <- call(http.MethodDelete, "") }()
+		select {
+		case <-enteredRevoke:
+			// The real revoke handler calls the mock with the grant row locked.
+		case rec := <-revoked:
+			t.Fatalf("revoke finished before taking the grant lock: HTTP %d, %s", rec.Code, rec.Body.String())
+		case <-time.After(10 * time.Second):
+			t.Fatal("revoke did not lock the SIWC grant")
+		}
+
+		const enableWithDifferentProxy = `{"protocol":"siwc","proxy_ids":[2]}`
+		saved := make(chan *httptest.ResponseRecorder, 1)
+		go func() { saved <- call(http.MethodPut, enableWithDifferentProxy) }()
+		// Prove the PUT is waiting on a PostgreSQL lock before allowing DELETE to commit.
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			var waiting bool
+			require.NoError(collect, upgradeDB.QueryRowContext(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM pg_stat_activity
+					WHERE datname = current_database()
+					  AND wait_event_type = 'Lock'
+					  AND cardinality(pg_blocking_pids(pid)) > 0
+					  AND query LIKE '%openai_siwc_grants%'
+				)`).Scan(&waiting))
+			assert.True(collect, waiting, "settings PUT must wait for the revoke transaction")
+		}, 10*time.Second, 20*time.Millisecond)
+		release()
+
+		revokeStatus := status(await(revoked))
+		require.NotNil(t, revokeStatus.RemoteRevocationConfirmed)
+		require.True(t, *revokeStatus.RemoteRevocationConfirmed)
+		finalStatus := accountStatus{Enabled: true, Bound: false, Protocol: protocolCodex, ProxyIDs: []int64{1}}
+		revokeStatus.RemoteRevocationConfirmed = nil
+		require.Equal(t, finalStatus, revokeStatus)
+
+		failed := await(saved)
+		require.Equal(t, http.StatusConflict, failed.Code, failed.Body.String())
+		require.Contains(t, failed.Body.String(), errGrantRequired.Error())
+		require.Equal(t, finalStatus, status(call(http.MethodGet, "")))
+		retry := call(http.MethodPut, enableWithDifferentProxy)
+		require.Equal(t, http.StatusConflict, retry.Code, retry.Body.String())
+		require.Contains(t, retry.Body.String(), errGrantRequired.Error())
+		require.Equal(t, finalStatus, status(call(http.MethodGet, "")))
+
+		persisted, err := storage.read(ctx, ownerID, accountID)
+		require.NoError(t, err)
+		require.Equal(t, protocolCodex, persisted.protocol)
+		require.Equal(t, []int64{1}, persisted.proxyIDs)
+		require.Empty(t, persisted.grant.Grant.AccessToken)
+		require.Empty(t, persisted.grant.Grant.RefreshToken)
+	})
+
 	t.Run("soft delete clears the associated grant", func(t *testing.T) {
 		_, err := upgradeDB.ExecContext(ctx, "UPDATE accounts SET deleted_at=now() WHERE id=$1", accountID)
 		require.NoError(t, err)
@@ -432,4 +544,20 @@ func (a *disconnectingAuth) Refresh(_ context.Context, grant Grant, _ string) (G
 	grant.RefreshToken = "post-disconnect-refresh"
 	grant.ExpiresAt = time.Now().Add(time.Hour)
 	return grant, nil
+}
+
+type blockingRevokeAuth struct {
+	authorizationClient
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (a blockingRevokeAuth) Revoke(ctx context.Context, _ Grant, _ string) error {
+	close(a.entered)
+	select {
+	case <-a.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
