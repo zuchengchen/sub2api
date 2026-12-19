@@ -23,6 +23,9 @@ import (
 )
 
 type Account struct {
+	AuthConnectionID        string
+	AuthConnectionRevision  int64
+	ParentAccountID         *int64
 	ID                      int64
 	Name                    string
 	Notes                   *string
@@ -31,6 +34,7 @@ type Account struct {
 	Credentials             map[string]any
 	Extra                   map[string]any
 	ProxyID                 *int64
+	InitialProxyIDs         []int64
 	ProxyFallbackOriginID   *int64
 	ProxyFallbackOriginName *string // 仅展示用
 	Concurrency             int
@@ -85,6 +89,10 @@ type Account struct {
 	headerOverrideCacheRawLen         int
 	headerOverrideCacheRawSig         uint64
 }
+
+func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
+
+func (a *Account) IsCredentialShadow() bool { return a.IsShadow() }
 
 type OpenAIEndpointCapability string
 
@@ -221,6 +229,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if a.ValidateInitialProxy() != nil {
+		return false
+	}
 	if !a.IsActive() || !a.Schedulable || a.IsOpenAIFreePlan() {
 		return false
 	}
@@ -1414,7 +1425,7 @@ func isCodexOAuthAccount(a *Account) bool {
 // cli-chat-proxy 报 "version (none)" 426)。Codex 保真仅适用 openai(或
 // platform 缺省视为 openai 的 legacy 账号);其余 OAuth 平台一律排除。
 func (a *Account) UsesOpenAICodexProtocol() bool {
-	if a == nil {
+	if a == nil || a.IsSIWCEnabled() || a.usesManagedBPS() {
 		return false
 	}
 	switch a.Platform {
@@ -1924,6 +1935,12 @@ func (a *Account) GetOpenAISessionID() string {
 }
 
 func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapability) bool {
+	if a.HasManagedOpenAIConnections() && a.AuthConnectionID == "" {
+		return a.managedConnectionSupports(string(capability))
+	}
+	if validateOpenAIConnectionKind(a) != nil {
+		return false
+	}
 	if a == nil {
 		return false
 	}

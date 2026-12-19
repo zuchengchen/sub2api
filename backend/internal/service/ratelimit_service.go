@@ -30,6 +30,7 @@ type RateLimitService struct {
 	settingService        *SettingService
 	tokenCacheInvalidator TokenCacheInvalidator
 	runtimeBlocker        AccountRuntimeBlocker
+	openAITOTP429Rotator  openAITOTP429Rotator
 	codexProbeSender      openAICodexProbeSender
 	// ollamaCloudUsageProbe is the optional Ollama Cloud usage probe scheduler
 	// injected via SetOllamaCloudUsageProbeScheduler. See
@@ -334,6 +335,7 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 // HandleUpstreamError 处理上游错误响应，标记账号状态
 // 返回是否应该停止该账号的调度
 func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool) {
+	ctx = s.maybeRotateOpenAITOTPOn429(ctx, account, statusCode)
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(statusCode, responseBody) {
 		if recordOpenAIFreePlan(ctx, s.accountRepo, account) {

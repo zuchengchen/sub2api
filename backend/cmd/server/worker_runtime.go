@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"log"
+	"path/filepath"
 	"sync"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/setup"
 	"github.com/Wei-Shaw/sub2api/internal/workerruntime"
 )
 
@@ -32,6 +34,7 @@ func provideWorkerRuntime(
 	dirtyWorkRepo service.SchedulerDirtyWorkRepository,
 	ownershipRepo service.SchedulerOwnershipRepository,
 	dirtyProcessor service.SchedulerSnapshotDirtyProcessor,
+	openAICredentials *openAICredentialWorkers,
 ) (*workerruntime.Runtime, error) {
 	accountExpiryWorker, err := service.NewAccountExpiryWorker(accountExpiry)
 	if err != nil {
@@ -103,6 +106,9 @@ func provideWorkerRuntime(
 		channelMonitorV2Worker,
 		outboxCleanupWorker,
 	}
+	if openAICredentials != nil {
+		components = append(components, openAICredentials.operations, openAICredentials.proxyWarm)
+	}
 	if schedulerDirtyWorkWorker != nil {
 		components = append(components, schedulerDirtyWorkWorker)
 	}
@@ -129,6 +135,22 @@ func provideWorkerRuntime(
 		return nil, err
 	}
 	return runtime, nil
+}
+
+type openAICredentialWorkers struct {
+	operations workerruntime.Component
+	proxyWarm  *workerruntime.PeriodicJob
+}
+
+func provideOpenAICredentialWorkers(guard *service.AccountTokenGuardV2Service, relogin *service.OpenAIReloginService, accounts service.AccountRepository, proxies service.ProxyRepository) (*openAICredentialWorkers, error) {
+	warm, err := service.NewOpenAISIWCProxyWarmWorker(accounts, proxies)
+	if err != nil {
+		return nil, err
+	}
+	return &openAICredentialWorkers{
+		operations: service.NewOpenAICredentialOperationsWorker(guard, relogin, filepath.Join(setup.GetDataDir(), "mihomo-codex")),
+		proxyWarm:  warm,
+	}, nil
 }
 
 type cleanupStep struct {

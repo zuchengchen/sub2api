@@ -180,7 +180,14 @@ func TestOllamaCloudUsageSessionRouteOmitsAuditBody(t *testing.T) {
 
 func TestSIWCCallbackRouteOmitsAuditBody(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	require.Contains(t, auditBodyOmittedRoutes, "POST /api/v1/admin/accounts/:id/siwc/callback")
+	routes := []struct {
+		pattern string
+		path    string
+	}{
+		{"/api/v1/admin/accounts/:id/siwc/callback", "/api/v1/admin/accounts/7/siwc/callback"},
+		{"/api/v1/admin/accounts/:id/auth-connections/:connection_id/callback", "/api/v1/admin/accounts/7/auth-connections/connection/callback"},
+		{"/api/v1/admin/accounts/:id/auth-connections/:connection_id/authorization-status", "/api/v1/admin/accounts/7/auth-connections/connection/authorization-status"},
+	}
 
 	repository := &auditCaptureRepository{}
 	auditService := service.NewAuditLogService(repository, nil)
@@ -193,22 +200,27 @@ func TestSIWCCallbackRouteOmitsAuditBody(t *testing.T) {
 		c.Next()
 	})
 	router.Use(gin.HandlerFunc(NewAuditLogMiddleware(auditService)))
-	router.POST("/api/v1/admin/accounts/:id/siwc/callback", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"ok": true})
-	})
-
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/admin/accounts/7/siwc/callback",
-		bytes.NewBufferString(`{"callback":"http://127.0.0.1:1455/auth/callback?state=audit-canary&code=audit-canary-code"}`))
-	request.Header.Set("Content-Type", "application/json")
-	recorder := httptest.NewRecorder()
-	router.ServeHTTP(recorder, request)
-	require.Equal(t, http.StatusOK, recorder.Code)
+	for _, route := range routes {
+		router.POST(route.pattern, func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"ok": true})
+		})
+	}
+	for _, route := range routes {
+		request := httptest.NewRequest(http.MethodPost, route.path,
+			bytes.NewBufferString(`{"session_id":"audit-canary-session","callback_url":"http://127.0.0.1:1455/auth/callback?state=audit-canary&code=audit-canary-code"}`))
+		request.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, request)
+		require.Equal(t, http.StatusOK, recorder.Code)
+	}
 	auditService.Stop()
 
 	repository.mu.Lock()
 	logs := append([]*service.AuditLog(nil), repository.logs...)
 	repository.mu.Unlock()
-	require.Len(t, logs, 1)
-	require.Equal(t, "<credential-bearing body omitted>", logs[0].RequestBody)
-	require.NotContains(t, logs[0].RequestBody, "audit-canary")
+	require.Len(t, logs, len(routes))
+	for _, log := range logs {
+		require.Equal(t, "<credential-bearing body omitted>", log.RequestBody)
+		require.NotContains(t, log.RequestBody, "audit-canary")
+	}
 }

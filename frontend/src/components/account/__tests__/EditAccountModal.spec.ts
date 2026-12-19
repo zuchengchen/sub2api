@@ -56,15 +56,14 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
-const siwcMocks = vi.hoisted(() => ({
-  status: vi.fn().mockRejectedValue({ status: 404 }),
-  save: vi.fn()
-}))
-
+const siwcStatusMock = vi.hoisted(() => vi.fn().mockRejectedValue({ status: 404 }))
 vi.mock('@/api/admin/siwc', async importOriginal => ({
   ...(await importOriginal<typeof import('@/api/admin/siwc')>()),
-  getSIWCStatus: siwcMocks.status,
-  saveSIWCSettings: siwcMocks.save
+  getSIWCStatus: siwcStatusMock
+}))
+vi.mock('@/api/admin/openaiAuthConnections', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/api/admin/openaiAuthConnections')>()),
+  listAuthConnections: vi.fn().mockResolvedValue([])
 }))
 
 import EditAccountModal from '../EditAccountModal.vue'
@@ -2613,172 +2612,59 @@ describe('EditAccountModal ollama_cloud regressions', () => {
 })
 
 describe('SIWC main editor', () => {
-  const boundCodex = { bound: true, enabled: true, protocol: 'codex', proxy_ids: [] }
-  const boundSIWC = { ...boundCodex, protocol: 'siwc' }
-  const nameInput = '[data-tour="edit-account-form-name"]'
   const protocolSelect = '[data-testid="siwc-protocol"]'
-  const submitForm = async (wrapper: ReturnType<typeof mountModal>) => {
-    await wrapper.get('form#edit-account-form').trigger('submit')
-    await flushPromises()
-  }
 
   beforeEach(() => {
-    siwcMocks.status.mockReset().mockResolvedValue(boundCodex)
-    siwcMocks.save.mockReset().mockResolvedValue(boundSIWC)
+    siwcStatusMock.mockReset().mockResolvedValue({ bound: true, enabled: false })
     updateAccountMock.mockReset()
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
   })
 
   afterEach(() => {
-    siwcMocks.status.mockReset().mockRejectedValue({ status: 404 })
-    siwcMocks.save.mockReset()
+    siwcStatusMock.mockReset().mockRejectedValue({ status: 404 })
   })
 
-  it('keeps a SIWC selection local until main Save, then reloads the persisted protocol on reopen', async () => {
+  it('persists protocol and account details together and reloads protocol on reopen', async () => {
     const account = buildOpenAIOAuthParentAccount()
-    let finishAccountUpdate!: () => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(resolve => {
-      finishAccountUpdate = () => resolve({ ...account, name: 'Renamed' })
-    }))
-    siwcMocks.save.mockImplementationOnce(async () => {
-      siwcMocks.status.mockResolvedValue(boundSIWC)
-      return boundSIWC
-    })
+    const saved = { ...account, name: 'Updated account', extra: { openai_siwc: true } }
+    updateAccountMock.mockResolvedValueOnce(saved)
     const wrapper = mountModal(account)
     try {
       await flushPromises()
-      await wrapper.get(nameInput).setValue('Renamed')
+      await wrapper.get('[data-tour="edit-account-form-name"]').setValue(saved.name)
       await wrapper.get(protocolSelect).setValue('siwc')
-      expect(siwcMocks.save).not.toHaveBeenCalled()
       expect(updateAccountMock).not.toHaveBeenCalled()
 
-      await submitForm(wrapper)
-      expect(updateAccountMock.mock.calls).toEqual([[account.id, expect.objectContaining({ name: 'Renamed' })]])
-      expect(siwcMocks.save).not.toHaveBeenCalled()
-
-      finishAccountUpdate()
+      await wrapper.get('form#edit-account-form').trigger('submit')
       await flushPromises()
-      expect(siwcMocks.save.mock.calls).toEqual([
-        [account.id, { protocol: 'siwc', proxy_ids: [] }, expect.any(AbortSignal)]
-      ])
-      expect(wrapper.emitted('updated')).toEqual([[expect.objectContaining({ id: account.id, name: 'Renamed' })]])
-      expect(wrapper.emitted('close')).toHaveLength(1)
+      expect(updateAccountMock).toHaveBeenCalledTimes(1)
+      expect(updateAccountMock).toHaveBeenCalledWith(account.id, expect.objectContaining({
+        name: saved.name,
+        extra: expect.objectContaining({ openai_siwc: true, openai_proxy_mode: 'single', openai_proxy_ids: [] })
+      }))
+      expect(wrapper.emitted('updated')).toEqual([[saved]])
 
       await wrapper.setProps({ show: false })
-      await wrapper.setProps({ show: true, account: { ...account, name: 'Renamed' } })
+      await wrapper.setProps({ account: saved, show: true })
       await flushPromises()
-      expect(siwcMocks.status).toHaveBeenCalledTimes(2)
       expect(wrapper.get<HTMLSelectElement>(protocolSelect).element.value).toBe('siwc')
     } finally {
       wrapper.unmount()
     }
   })
 
-  it('retains drafts after a confirmed partial save and retries only the SIWC write', async () => {
+  it('keeps account saving available when SIWC status is unavailable', async () => {
     const account = buildOpenAIOAuthParentAccount()
-    updateAccountMock.mockResolvedValue({ ...account, name: 'Renamed' })
-    siwcMocks.save.mockRejectedValueOnce(new Error('private-error-canary'))
+    siwcStatusMock.mockRejectedValue({ status: 404 })
+    updateAccountMock.mockResolvedValueOnce(account)
     const wrapper = mountModal(account)
     try {
       await flushPromises()
-      await wrapper.get(nameInput).setValue('Renamed')
-      await wrapper.get(protocolSelect).setValue('siwc')
-      await submitForm(wrapper)
-
-      expect(wrapper.get('[role="alert"]').text()).toBe('admin.accounts.siwc.partialSave')
-      expect(wrapper.text()).not.toContain('private-error-canary')
-      expect(wrapper.get<HTMLInputElement>(nameInput).element.value).toBe('Renamed')
-      expect(wrapper.get<HTMLSelectElement>(protocolSelect).element.value).toBe('siwc')
-      expect(wrapper.get('[data-testid="siwc-saved-protocol"]').exists()).toBe(true)
-      expect(wrapper.emitted('close')).toBeUndefined()
-      expect(wrapper.emitted('updated')).toBeUndefined()
-      expect(siwcMocks.status).toHaveBeenCalledTimes(2)
-
-      await submitForm(wrapper)
-
-      expect(updateAccountMock).toHaveBeenCalledTimes(1)
-      expect(siwcMocks.save).toHaveBeenCalledTimes(2)
-      expect(siwcMocks.save).toHaveBeenNthCalledWith(
-        2, account.id, { protocol: 'siwc', proxy_ids: [] }, expect.any(AbortSignal)
-      )
-      expect(wrapper.emitted('updated')).toHaveLength(1)
-      expect(wrapper.emitted('close')).toHaveLength(1)
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('accepts a lost save response only after readback confirms the requested protocol', async () => {
-    const account = buildOpenAIOAuthParentAccount()
-    updateAccountMock.mockResolvedValue(account)
-    siwcMocks.save.mockRejectedValueOnce(new Error('network interrupted'))
-    siwcMocks.status.mockReset().mockResolvedValueOnce(boundCodex).mockResolvedValueOnce(boundSIWC)
-    const wrapper = mountModal(account)
-    try {
+      expect(wrapper.get(protocolSelect + ' option[value="siwc"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('form#edit-account-form').trigger('submit')
       await flushPromises()
-      await wrapper.get(protocolSelect).setValue('siwc')
-      await submitForm(wrapper)
-
       expect(updateAccountMock).toHaveBeenCalledTimes(1)
-      expect(siwcMocks.save).toHaveBeenCalledTimes(1)
-      expect(siwcMocks.status).toHaveBeenCalledTimes(2)
       expect(wrapper.emitted('updated')).toEqual([[account]])
-      expect(wrapper.emitted('close')).toHaveLength(1)
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('discards an old submit continuation if the edited account changes while the ordinary update is pending', async () => {
-    const account = buildOpenAIOAuthParentAccount()
-    const nextAccount = { ...account, id: 42, name: 'Second OAuth account' }
-    let finishAccountUpdate!: () => void
-    updateAccountMock.mockImplementationOnce(() => new Promise(resolve => {
-      finishAccountUpdate = () => resolve(account)
-    })).mockResolvedValueOnce(nextAccount)
-    const wrapper = mountModal(account)
-    try {
-      await flushPromises()
-      await wrapper.get(protocolSelect).setValue('siwc')
-      await submitForm(wrapper)
-      expect(updateAccountMock.mock.calls).toEqual([[account.id, expect.any(Object)]])
-
-      await wrapper.setProps({ account: nextAccount })
-      await flushPromises()
-      expect(siwcMocks.status).toHaveBeenLastCalledWith(nextAccount.id, expect.any(AbortSignal))
-      finishAccountUpdate()
-      await flushPromises()
-      expect(siwcMocks.save).not.toHaveBeenCalled()
-      expect(wrapper.emitted('close')).toBeUndefined()
-      expect(wrapper.get<HTMLInputElement>(nameInput).element.value).toBe(nextAccount.name)
-      expect(wrapper.get<HTMLSelectElement>(protocolSelect).element.value).toBe('codex')
-
-      await submitForm(wrapper)
-      expect(updateAccountMock).toHaveBeenNthCalledWith(2, nextAccount.id, expect.any(Object))
-      expect(siwcMocks.save).not.toHaveBeenCalled()
-      expect(wrapper.emitted('updated')).toEqual([[nextAccount]])
-      expect(wrapper.emitted('close')).toHaveLength(1)
-    } finally {
-      wrapper.unmount()
-    }
-  })
-
-  it('keeps ordinary OAuth account saving available when SIWC is unavailable', async () => {
-    const account = buildOpenAIOAuthParentAccount()
-    updateAccountMock.mockResolvedValue({ ...account, name: 'Renamed' })
-    siwcMocks.status.mockRejectedValue({ status: 404 })
-    const wrapper = mountModal(account)
-    try {
-      await flushPromises()
-      expect(siwcMocks.status.mock.calls).toEqual([[account.id, expect.any(AbortSignal)]])
-      expect(wrapper.find(protocolSelect).exists()).toBe(false)
-      await wrapper.get(nameInput).setValue('Renamed')
-      await submitForm(wrapper)
-
-      expect(updateAccountMock.mock.calls).toEqual([[account.id, expect.objectContaining({ name: 'Renamed' })]])
-      expect(siwcMocks.save).not.toHaveBeenCalled()
-      expect(wrapper.emitted('updated')).toHaveLength(1)
-      expect(wrapper.emitted('close')).toHaveLength(1)
     } finally {
       wrapper.unmount()
     }

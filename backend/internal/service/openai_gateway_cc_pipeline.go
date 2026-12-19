@@ -135,7 +135,8 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 		return nil
 	}
 	tempUnscheduled := false
-	if !inference401 && c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
+	siwcUnauthorized := account.IsSIWCEnabled() && resp.StatusCode == http.StatusUnauthorized
+	if !inference401 && !siwcUnauthorized && c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
 		stateCtx, cancelState := openAIAccountStateContext(ctx)
 		tempUnscheduled = s.rateLimitService.CheckErrorPolicy(stateCtx, account, resp.StatusCode, respBody, upstreamModel) == ErrorPolicyTempUnscheduled
 		cancelState()

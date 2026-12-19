@@ -25,7 +25,30 @@ type openaiOAuthService struct {
 	tokenURL string
 }
 
+func (s *openaiOAuthService) tokenURLForClient(clientID string) string {
+	if clientID != openai.ExcelClientID {
+		return s.tokenURL
+	}
+	endpoint, err := url.Parse(s.tokenURL)
+	if err != nil {
+		return s.tokenURL
+	}
+	query := endpoint.Query()
+	query.Set("unified", "true")
+	endpoint.RawQuery = query.Encode()
+	return endpoint.String()
+}
+
 func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {
+	if strings.TrimSpace(clientID) == openai.ExcelClientID {
+		if redirectURI == "" {
+			redirectURI = openai.ExcelRedirectURI
+		}
+		return s.requestExcelOAuthToken(ctx, proxyURL, url.Values{
+			"grant_type": {"authorization_code"}, "client_id": {openai.ExcelClientID},
+			"code": {code}, "redirect_uri": {redirectURI}, "code_verifier": {codeVerifier},
+		})
+	}
 	client, err := createOpenAICodeExchangeClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
@@ -94,6 +117,11 @@ func (s *openaiOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 }
 
 func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refreshToken, proxyURL, clientID string) (*openai.TokenResponse, error) {
+	if clientID == openai.ExcelClientID {
+		return s.requestExcelOAuthToken(ctx, proxyURL, url.Values{
+			"grant_type": {"refresh_token"}, "client_id": {openai.ExcelClientID}, "refresh_token": {refreshToken},
+		})
+	}
 	client, err := createOpenAIReqClient(proxyURL)
 	if err != nil {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create HTTP client: %v", err)
@@ -137,6 +165,23 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 		return nil, openai.NewRefreshTokenError(resp.StatusCode, resp.Bytes())
 	}
 	return &tokenResp, nil
+}
+
+func (s *openaiOAuthService) requestExcelOAuthToken(ctx context.Context, proxyURL string, form url.Values) (*openai.TokenResponse, error) {
+	client, err := getSharedReqClient(reqClientOptions{ProxyURL: proxyURL, Timeout: 120 * time.Second})
+	if err != nil {
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "Excel OAuth transport is unavailable")
+	}
+	var token openai.TokenResponse
+	resp, err := client.R().SetContext(ctx).SetFormDataFromValues(form).SetSuccessResult(&token).
+		Post(s.tokenURLForClient(openai.ExcelClientID))
+	if err != nil || resp == nil {
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_REQUEST_FAILED", "Excel OAuth request failed")
+	}
+	if !resp.IsSuccessState() {
+		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED", "Excel OAuth exchange failed: status %d", resp.StatusCode)
+	}
+	return &token, nil
 }
 
 // RetireAuthClient replaces this account's saved auth transport after a

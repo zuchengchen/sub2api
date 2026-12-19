@@ -41,6 +41,10 @@ func (Proxy) Fields() []ent.Field {
 			MaxLen(255).
 			NotEmpty(),
 		field.Int("port"),
+		field.String("mihomo_node_id").
+			MaxLen(128).
+			Optional().Nillable().
+			Comment("Managed Mihomo node identity for a dedicated static proxy listener."),
 		field.String("username").
 			MaxLen(100).
 			Optional().

@@ -44,6 +44,7 @@ func TestProvideWorkerRuntimeRegistersAndStartsPilots(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		nil,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -100,6 +101,7 @@ func TestProvideWorkerRuntimeRegistersTokenRefreshOnlyWhenEnabled(t *testing.T) 
 			service.NewOpsSystemLogSink(nil),
 			service.NewChannelMonitorV2Aggregator(nil, nil, nil),
 			service.NewOutboxCleanupService(nil, nil, nil, 30*24*time.Hour),
+			nil,
 			nil,
 			nil,
 			nil,

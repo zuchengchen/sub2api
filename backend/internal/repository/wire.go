@@ -71,6 +71,9 @@ var ProviderSet = wire.NewSet(
 	NewAdminGroupRepository,
 	NewCompositeModelRouteRepository,
 	NewAccountRepository,
+	ProvideOpenAIOAuthReauthRepository,
+	NewOpenAISessionExportRepository,
+	NewAccountTokenGuardV2Repository,
 	NewAdminAccountRepository,
 	NewProxyRepository,
 	NewRedeemCodeRepository,
@@ -141,6 +144,7 @@ var ProviderSet = wire.NewSet(
 
 	// Encryptors
 	NewAESEncryptor,
+	NewOpenAICredentialEncryptor,
 	NewKeyPouchImportStore,
 
 	// Backup infrastructure
