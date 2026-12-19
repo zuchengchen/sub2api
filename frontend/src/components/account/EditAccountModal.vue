@@ -40,6 +40,14 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
+      <SIWCAccountSettings
+        v-if="show && account.platform === 'openai' && account.type === 'oauth'"
+        ref="siwcSettings"
+        :account-id="account.id"
+        :proxies="proxies"
+        :saving="submitting"
+      />
+
       <!-- API Key fields (only for apikey type) -->
       <div v-if="account.type === 'apikey'" class="space-y-4">
         <OpenAICompatibleProviderPresetSelector
@@ -1778,12 +1786,6 @@
         <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
-      <SIWCAccountSettings
-        v-if="show && account.platform === 'openai' && account.type === 'oauth'"
-        :account-id="account.id"
-        :proxies="proxies"
-      />
-
       <UpstreamRequestIdHeaderField
         v-model="upstreamRequestIdHeader"
         :platform="account.platform"
@@ -3335,13 +3337,13 @@
 
     <template #footer>
       <div v-if="account" class="flex justify-end gap-3">
-        <button @click="handleClose" type="button" class="btn btn-secondary">
+        <button @click="handleClose" type="button" class="btn btn-secondary" :disabled="submitting && !!siwcSettings">
           {{ t('common.cancel') }}
         </button>
         <button
           type="submit"
           form="edit-account-form"
-          :disabled="submitting"
+          :disabled="submitting || siwcSettings?.submitBlocked"
           class="btn btn-primary"
           data-tour="account-form-submit"
         >
@@ -3668,6 +3670,13 @@ interface TempUnschedRuleForm {
 
 // State
 const submitting = ref(false)
+const siwcSettings = ref<InstanceType<typeof SIWCAccountSettings> | null>(null)
+let editSession = 0
+let savedAccountUpdate: { payload: string; account: Account } | undefined
+
+function isCurrentEdit(accountID: number, session: number) {
+  return props.show && props.account?.id === accountID && editSession === session
+}
 const editBaseUrl = ref('https://api.anthropic.com')
 const editApiKey = ref('')
 
@@ -5514,6 +5523,14 @@ const clearMixedChannelDialog = () => {
   mixedChannelWarningAction.value = null
 }
 
+watch([() => props.show, () => props.account?.id], () => {
+  editSession++
+  savedAccountUpdate = undefined
+  submitting.value = false
+  mixedChannelConfirmed.value = false
+  clearMixedChannelDialog()
+}, { flush: 'sync' })
+
 const openMixedChannelDialog = (opts: {
   response?: CheckMixedChannelResponse
   message?: string
@@ -5538,7 +5555,11 @@ const withMixedChannelConfirmFlag = (payload: Record<string, unknown>) => {
   return cloned
 }
 
-const ensureMixedChannelConfirmed = async (onConfirm: () => Promise<void>): Promise<boolean> => {
+const ensureMixedChannelConfirmed = async (
+  accountID: number,
+  session: number,
+  onConfirm: () => Promise<void>
+): Promise<boolean> => {
   if (!needsMixedChannelCheck()) {
     return true
   }
@@ -5555,19 +5576,23 @@ const ensureMixedChannelConfirmed = async (onConfirm: () => Promise<void>): Prom
       group_ids: form.group_ids,
       account_id: props.account.id
     })
+    if (!isCurrentEdit(accountID, session)) return false
     if (!result.has_risk) {
       return true
     }
     openMixedChannelDialog({
       response: result,
       onConfirm: async () => {
+        if (!isCurrentEdit(accountID, session)) return
         mixedChannelConfirmed.value = true
         await onConfirm()
       }
     })
     return false
   } catch (error: any) {
-    appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    if (isCurrentEdit(accountID, session)) {
+      appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
+    }
     return false
   }
 }
@@ -5576,10 +5601,19 @@ const formatDateTimeLocal = formatDateTimeLocalInput
 const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Methods
-const handleClose = () => {
+const closeEditor = () => {
+  const saved = savedAccountUpdate?.account
+  savedAccountUpdate = undefined
+  editSession++
+  submitting.value = false
   mixedChannelConfirmed.value = false
   clearMixedChannelDialog()
   emit('close')
+  if (saved) emit('updated', saved)
+}
+
+const handleClose = () => {
+  if (!submitting.value || !siwcSettings.value) closeEditor()
 }
 
 const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Account): Promise<Account> => {
@@ -5619,34 +5653,52 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
   return updatedAccount
 }
 
-const submitUpdateAccount = async (accountID: number, updatePayload: Record<string, unknown>) => {
+const submitUpdateAccount = async (accountID: number, session: number, updatePayload: Record<string, unknown>) => {
+  const settings = siwcSettings.value
+  if (!isCurrentEdit(accountID, session) || settings?.submitBlocked) return
   submitting.value = true
   try {
-    let updatedAccount = await adminAPI.accounts.update(accountID, withMixedChannelConfirmFlag(updatePayload))
-    updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
+    const payload = withMixedChannelConfirmFlag(updatePayload)
+    const payloadKey = settings ? JSON.stringify(payload) : ''
+    let updatedAccount: Account
+    if (savedAccountUpdate?.payload === payloadKey) {
+      updatedAccount = savedAccountUpdate.account
+    } else {
+      updatedAccount = await adminAPI.accounts.update(accountID, payload)
+      if (!isCurrentEdit(accountID, session)) return
+      updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
+      if (!isCurrentEdit(accountID, session)) return
+      if (settings) savedAccountUpdate = { payload: payloadKey, account: updatedAccount }
+    }
+    if (settings && !(await settings.saveForAccount(accountID))) return
+    if (!isCurrentEdit(accountID, session)) return
+    savedAccountUpdate = undefined
     appStore.showSuccess(t('admin.accounts.accountUpdated'))
     emit('updated', updatedAccount)
-    handleClose()
+    closeEditor()
   } catch (error: any) {
+    if (!isCurrentEdit(accountID, session)) return
     if (error.status === 409 && error.error === 'mixed_channel_warning' && needsMixedChannelCheck()) {
       openMixedChannelDialog({
         message: error.message,
         onConfirm: async () => {
+          if (!isCurrentEdit(accountID, session)) return
           mixedChannelConfirmed.value = true
-          await submitUpdateAccount(accountID, updatePayload)
+          await submitUpdateAccount(accountID, session, updatePayload)
         }
       })
       return
     }
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   } finally {
-    submitting.value = false
+    if (isCurrentEdit(accountID, session)) submitting.value = false
   }
 }
 
 const handleSubmit = async () => {
-  if (!props.account) return
+  if (!props.account || submitting.value || siwcSettings.value?.submitBlocked) return
   const accountID = props.account.id
+  const session = editSession
   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
     appStore.showError(t('admin.accounts.pleaseSelectStatus'))
     return
@@ -6434,14 +6486,14 @@ const handleSubmit = async () => {
       delete sanitizedExtra.codex_auto_reset_credit_state
     }
 
-    const canContinue = await ensureMixedChannelConfirmed(async () => {
-      await submitUpdateAccount(accountID, updatePayload)
+    const canContinue = await ensureMixedChannelConfirmed(accountID, session, async () => {
+      await submitUpdateAccount(accountID, session, updatePayload)
     })
-    if (!canContinue) {
+    if (!canContinue || submitting.value) {
       return
     }
 
-    await submitUpdateAccount(accountID, updatePayload)
+    await submitUpdateAccount(accountID, session, updatePayload)
   } catch (error: any) {
     appStore.showError(error.message || t('admin.accounts.failedToUpdate'))
   }
@@ -6455,11 +6507,12 @@ const handleMixedChannelConfirm = async () => {
     return
   }
   clearMixedChannelDialog()
+  const session = editSession
   submitting.value = true
   try {
     await action()
   } finally {
-    submitting.value = false
+    if (session === editSession) submitting.value = false
   }
 }
 

@@ -11,14 +11,18 @@ SIWC grant data. Reauthorize after a restore. The feature is disabled when the
 owner ID is zero.
 
 In **Accounts → Edit** for your OpenAI OAuth account, open the SIWC settings and
-start browser authorization. Choose your intended ChatGPT workspace. If the
+start browser authorization. Open or copy the authorization link, then choose
+your intended ChatGPT workspace. If the
 browser cannot open the loopback callback, paste its complete address directly
 into the account editor. The callback contains a one-time credential and should
 only be entered there. The verified email must match the stored OAuth account,
 and the saved SIWC registration also pins its signed subject. The SIWC grant
 has separate storage and can be revoked separately.
 
-After binding, choose and save **SIWC** to enable the private account action.
+After binding, select **SIWC API** under **OpenAI request protocol** and save the
+account editor to enable the private account action. Reopen the editor to see
+the saved protocol and binding status. If the editor reports a partial save,
+review the saved SIWC status and retry the remaining changes.
 Use **Run Tibo test** to check the streaming path from this Sub2API instance.
 To use the private inference routes in the connected app, send the owner's
 Sub2API administrator Bearer JWT with `X-Admin-UI-Request: 1` and
@@ -38,7 +42,7 @@ workspace and the ChatGPT plan. Sub2API returns the upstream eligibility
 classification and ends the request. Manage usage or disconnect the app in
 ChatGPT settings. If remote revocation could not be confirmed, the editor
 reports that the local authorization was cleared and directs you to disconnect
-it in ChatGPT. Selecting **Codex** and saving disables private SIWC inference
+it in ChatGPT. Selecting **Codex** and saving the account disables private SIWC inference
 for the account. Setting the owner ID back to zero and restarting turns off
 the feature. Revoke first to confirm upstream disconnection before deleting an
 account or the owner user. Deletion clears the local grant. Migration
