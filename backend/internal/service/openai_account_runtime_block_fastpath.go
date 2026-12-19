@@ -93,6 +93,9 @@ func isOpenAIAccount(account *Account) bool {
 // handleOpenAIAccountUpstreamError expects canonicalModel to be the model used
 // for scheduling after applying account mapping exactly once.
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) bool {
+	if account.IsSIWCEnabled() && account.AuthConnectionID == "" {
+		return false
+	}
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
 	}
@@ -119,6 +122,16 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 				defer cancel()
 				return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
 			}
+		}
+		return false
+	}
+	if account != nil && account.AuthConnectionID != "" &&
+		!isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) && statusCode != http.StatusTooManyRequests {
+		if (isOpenAIUnauthorizedError(statusCode, responseBody) || statusCode == http.StatusForbidden || statusCode >= 500) &&
+			s != nil && s.excelOAuthReauth != nil {
+			stateCtx, cancel := openAIAccountStateContext(ctx)
+			defer cancel()
+			_ = s.excelOAuthReauth.FailAuthConnection(stateCtx, account, statusCode)
 		}
 		return false
 	}

@@ -96,7 +96,9 @@ func isOpenAIGPT56OrLaterModel(model string) bool {
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
-
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
 	if exhausted := s.quotaCooldownFailure(account); exhausted != nil {
 		return nil, exhausted
 	}
@@ -147,6 +149,16 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		writeOpenAIResponseAuthOwnerError(c, err)
 		return nil, err
 	}
+	var err error
+	account, err = s.prepareAuthConnection(ctx, c, account, account, gjson.GetBytes(body, "model").String())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if attemptResult != nil {
+			attemptResult.AuthConnectionID = account.AuthConnectionID
+		}
+	}()
 	traceOpenAIInbound(ctx, c, account, body)
 	var initialInputEffort string
 	if account.IsOpenAIApiKey() {
@@ -244,6 +256,18 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			},
 		})
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
+	}
+	if account.usesManagedBPS() {
+		if err := validateOpenAIConnectionKind(account); err != nil {
+			return nil, err
+		}
+		if openAIInferenceAccountDisabled(account) {
+			return nil, withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
+		}
+		return s.forwardExcelBPS(ctx, c, account, body, startTime)
+	}
+	if account.IsSIWCEnabled() {
+		return s.forwardOpenAISIWCGatewayRequest(ctx, c, account, body, startTime)
 	}
 	managedModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	managedNonReasoning := false
@@ -2155,6 +2179,9 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	if account.IsSIWCEnabled() {
+		return buildOpenAISIWCGatewayRequest(ctx, c, account, body, token)
+	}
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {

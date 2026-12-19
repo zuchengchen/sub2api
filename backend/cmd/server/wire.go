@@ -54,6 +54,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 
 		// Runtime and cleanup composition
 		provideWorkerRuntime,
+		provideOpenAICredentialWorkers,
 		provideCleanup,
 
 		// Application struct

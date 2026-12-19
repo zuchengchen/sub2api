@@ -588,6 +588,7 @@ func proxyEntityToService(m *dbent.Proxy) *service.Proxy {
 		return nil
 	}
 	out := &service.Proxy{
+		MihomoNodeID:   derefString(m.MihomoNodeID),
 		ID:             m.ID,
 		Name:           m.Name,
 		Protocol:       m.Protocol,

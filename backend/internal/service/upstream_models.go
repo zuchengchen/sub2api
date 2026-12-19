@@ -1180,6 +1180,9 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 }
 
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {
+	if err := s.openaiGatewayService.validateLegacyOpenAITransport(req.Context(), account); err != nil {
+		return nil, err
+	}
 	if account.IsOpenAIOAuth() {
 		// Keep the models endpoint's own retry policy. The official models
 		// client shares device transport, but has no Responses 401 replay loop.

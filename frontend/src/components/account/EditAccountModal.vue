@@ -40,12 +40,17 @@
         <p class="input-hint">{{ t('admin.accounts.notesHint') }}</p>
       </div>
 
-      <SIWCAccountSettings
-        v-if="show && account.platform === 'openai' && account.type === 'oauth'"
-        ref="siwcSettings"
+      <OpenAIAuthConnections
+        v-if="openAIProtocolSupported"
         :account-id="account.id"
-        :proxies="proxies"
-        :saving="submitting"
+        :account-type="account.type"
+        :active="show"
+      />
+      <SIWCAccountSettings
+        v-if="openAIProtocolSupported"
+        v-model:enabled="siwcEnabled"
+        :account-id="account.id"
+        :active="show"
       />
 
       <!-- API Key fields (only for apikey type) -->
@@ -1783,7 +1788,15 @@
           <label class="input-label mb-0">{{ t('admin.accounts.proxy') }}</label>
           <ProxyAdBanner />
         </div>
-        <ProxySelector v-model="form.proxy_id" :proxies="proxies" />
+        <OpenAIProxySettings
+          v-if="openAIProtocolSupported"
+          v-model:mode="openAIProxyMode"
+          v-model:single-proxy-id="form.proxy_id"
+          v-model:proxy-ids="openAIProxyIds"
+          :proxies="proxies"
+          :current-account-id="account.id"
+        />
+        <ProxySelector v-else v-model="form.proxy_id" :proxies="proxies" />
       </div>
 
       <UpstreamRequestIdHeaderField
@@ -3337,13 +3350,13 @@
 
     <template #footer>
       <div v-if="account" class="flex justify-end gap-3">
-        <button @click="handleClose" type="button" class="btn btn-secondary" :disabled="submitting && !!siwcSettings">
+        <button @click="handleClose" type="button" class="btn btn-secondary" :disabled="submitting && openAIProtocolSupported">
           {{ t('common.cancel') }}
         </button>
         <button
           type="submit"
           form="edit-account-form"
-          :disabled="submitting || siwcSettings?.submitBlocked"
+          :disabled="submitting"
           class="btn btn-primary"
           data-tour="account-form-submit"
         >
@@ -3418,6 +3431,8 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UpstreamRequestIdHeaderField from '@/components/account/UpstreamRequestIdHeaderField.vue'
 import OpenAIRequestTimezoneField from '@/components/account/OpenAIRequestTimezoneField.vue'
 import SIWCAccountSettings from '@/components/account/SIWCAccountSettings.vue'
+import OpenAIAuthConnections from '@/components/account/OpenAIAuthConnections.vue'
+import OpenAIProxySettings from '@/components/account/OpenAIProxySettings.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import Icon from '@/components/icons/Icon.vue'
 import ProxySelector from '@/components/common/ProxySelector.vue'
@@ -3670,9 +3685,11 @@ interface TempUnschedRuleForm {
 
 // State
 const submitting = ref(false)
-const siwcSettings = ref<InstanceType<typeof SIWCAccountSettings> | null>(null)
+const openAIProtocolSupported = computed(() => props.account?.platform === 'openai' && props.account.type === 'oauth')
+const siwcEnabled = ref(false)
+const openAIProxyMode = ref<'single' | 'request'>('single')
+const openAIProxyIds = ref<number[]>([])
 let editSession = 0
-let savedAccountUpdate: { payload: string; account: Account } | undefined
 
 function isCurrentEdit(accountID: number, session: number) {
   return props.show && props.account?.id === accountID && editSession === session
@@ -4713,7 +4730,14 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   editVertexProjectId.value = ''
   editVertexClientEmail.value = ''
   editVertexLocation.value = 'us-central1'
-	const extra = newAccount.extra as Record<string, unknown> | undefined
+  const extra = newAccount.extra as Record<string, unknown> | undefined
+  siwcEnabled.value = extra?.openai_siwc === true
+  const hasUnifiedProxyMode = Object.prototype.hasOwnProperty.call(extra ?? {}, 'openai_proxy_mode')
+  openAIProxyMode.value = (hasUnifiedProxyMode ? extra?.openai_proxy_mode : extra?.openai_excel_bps_proxy_mode) === 'request'
+    ? 'request' : 'single'
+  const configuredProxyIds = hasUnifiedProxyMode ? extra?.openai_proxy_ids : extra?.openai_excel_bps_proxy_ids
+  openAIProxyIds.value = Array.isArray(configuredProxyIds)
+    ? configuredProxyIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0) : []
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
   openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
@@ -5525,7 +5549,6 @@ const clearMixedChannelDialog = () => {
 
 watch([() => props.show, () => props.account?.id], () => {
   editSession++
-  savedAccountUpdate = undefined
   submitting.value = false
   mixedChannelConfirmed.value = false
   clearMixedChannelDialog()
@@ -5602,18 +5625,15 @@ const parseDateTimeLocal = parseDateTimeLocalInput
 
 // Methods
 const closeEditor = () => {
-  const saved = savedAccountUpdate?.account
-  savedAccountUpdate = undefined
   editSession++
   submitting.value = false
   mixedChannelConfirmed.value = false
   clearMixedChannelDialog()
   emit('close')
-  if (saved) emit('updated', saved)
 }
 
 const handleClose = () => {
-  if (!submitting.value || !siwcSettings.value) closeEditor()
+  if (!submitting.value || !openAIProtocolSupported.value) closeEditor()
 }
 
 const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Account): Promise<Account> => {
@@ -5654,25 +5674,14 @@ const persistGrokMediaEligibility = async (accountID: number, updatedAccount: Ac
 }
 
 const submitUpdateAccount = async (accountID: number, session: number, updatePayload: Record<string, unknown>) => {
-  const settings = siwcSettings.value
-  if (!isCurrentEdit(accountID, session) || settings?.submitBlocked) return
+  if (!isCurrentEdit(accountID, session)) return
   submitting.value = true
   try {
     const payload = withMixedChannelConfirmFlag(updatePayload)
-    const payloadKey = settings ? JSON.stringify(payload) : ''
-    let updatedAccount: Account
-    if (savedAccountUpdate?.payload === payloadKey) {
-      updatedAccount = savedAccountUpdate.account
-    } else {
-      updatedAccount = await adminAPI.accounts.update(accountID, payload)
-      if (!isCurrentEdit(accountID, session)) return
-      updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
-      if (!isCurrentEdit(accountID, session)) return
-      if (settings) savedAccountUpdate = { payload: payloadKey, account: updatedAccount }
-    }
-    if (settings && !(await settings.saveForAccount(accountID))) return
+    let updatedAccount = await adminAPI.accounts.update(accountID, payload)
     if (!isCurrentEdit(accountID, session)) return
-    savedAccountUpdate = undefined
+    updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
+    if (!isCurrentEdit(accountID, session)) return
     appStore.showSuccess(t('admin.accounts.accountUpdated'))
     emit('updated', updatedAccount)
     closeEditor()
@@ -5696,7 +5705,11 @@ const submitUpdateAccount = async (accountID: number, session: number, updatePay
 }
 
 const handleSubmit = async () => {
-  if (!props.account || submitting.value || siwcSettings.value?.submitBlocked) return
+  if (!props.account || submitting.value) return
+  if (openAIProtocolSupported.value && openAIProxyMode.value === 'request' && openAIProxyIds.value.length === 0) {
+    appStore.showError(t('admin.accounts.openai.bpsProxyRequired'))
+    return
+  }
   const accountID = props.account.id
   const session = editSession
   if (form.status !== 'active' && form.status !== 'inactive' && form.status !== 'error') {
@@ -6371,6 +6384,9 @@ const handleSubmit = async () => {
       // 指纹收敛模式：默认 full + 实验投影开启。off / false 必须显式落键，
       // 删键会被后端当成缺省全收敛。
       if (props.account.type === 'oauth') {
+        newExtra.openai_siwc = siwcEnabled.value
+        newExtra.openai_proxy_mode = openAIProxyMode.value
+        newExtra.openai_proxy_ids = [...openAIProxyIds.value]
         newExtra.codex_fingerprint_mode = codexFingerprintMode.value
         newExtra.codex_experimental_fingerprint_convergence = codexFingerprintConvergence.value
       }

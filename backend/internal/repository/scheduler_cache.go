@@ -1194,6 +1194,7 @@ func decodeCachedAccountPayload(payload string) (*service.Account, error) {
 	if err := json.Unmarshal([]byte(payload), &account); err != nil {
 		return nil, err
 	}
+	account.GuardInitialProxy()
 	return &account, nil
 }
 
@@ -1587,6 +1588,7 @@ func (c *schedulerCache) mgetChunked(ctx context.Context, keys []string) ([]any,
 func buildSchedulerMetadataAccount(account service.Account) service.Account {
 	metadata := service.Account{
 		ID:                      account.ID,
+		ParentAccountID:         account.ParentAccountID,
 		Name:                    account.Name,
 		Platform:                account.Platform,
 		Type:                    account.Type,
@@ -1756,6 +1758,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_ws_force_http",
 		"openai_responses_mode",
 		"openai_responses_supported",
+		"openai_connections_managed",
+		"openai_auth_connections",
 		openai_compat.ExtraKeyCompatibleProvider,
 		// 透传开关必须进投影：候选过滤(ListSchedulableAccounts)读的是本投影，
 		// 而 Account.IsModelSupported 靠 extra 上的这两个键短路 model_mapping 白名单。

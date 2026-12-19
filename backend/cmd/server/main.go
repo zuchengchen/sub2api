@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/setup"
@@ -64,7 +65,25 @@ func main() {
 	// Parse command line flags
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")
 	showVersion := flag.Bool("version", false, "Show version information")
+	prepareSIWCRollback := flag.Bool("prepare-siwc-rollback", false, "Project SIWC rollback settings after stopping the server and workers")
 	flag.Parse()
+
+	if *prepareSIWCRollback {
+		if *showVersion || *setupMode || flag.NArg() != 0 {
+			log.Fatal("prepare-siwc-rollback must be used by itself")
+		}
+		cfg, err := config.LoadForBootstrap()
+		if err != nil {
+			log.Fatalf("Failed to load rollback config: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := repository.PrepareLegacySIWCRollback(ctx, cfg); err != nil {
+			log.Fatalf("Failed to prepare SIWC rollback: %v", err)
+		}
+		log.Println("SIWC rollback settings are ready")
+		return
+	}
 
 	if *showVersion {
 		log.Printf("Sub2API %s (commit: %s, built: %s)\n", Version, Commit, Date)

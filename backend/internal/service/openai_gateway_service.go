@@ -243,8 +243,9 @@ type OpenAIUsage struct {
 
 // OpenAIForwardResult represents the result of forwarding
 type OpenAIForwardResult struct {
-	RequestID  string
-	ResponseID string
+	AuthConnectionID string
+	RequestID        string
+	ResponseID       string
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
@@ -483,6 +484,9 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
+	siwcGatewayCredentials OpenAISIWCGatewayCredentials
+	excelOAuthReauth       *OpenAIOAuthReauthService
+
 	accountRepo           AccountRepository
 	usageLogRepo          UsageLogRepository
 	usageBillingRepo      UsageBillingRepository
@@ -599,6 +603,10 @@ func (s *OpenAIGatewayService) SetSupportDecisionReader(reader SupportDecisionRe
 	if s != nil {
 		s.supportDecisionReader = reader
 	}
+}
+
+func (s *OpenAIGatewayService) SetOpenAIAuthConnections(connections *OpenAIOAuthReauthService) {
+	s.excelOAuthReauth = connections
 }
 
 // NewOpenAIGatewayService creates a new OpenAIGatewayService
@@ -1335,8 +1343,39 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 }
 
 func (s *OpenAIGatewayService) getAccessToken(ctx context.Context, account *Account, inference bool) (string, string, error) {
+	if err := validateOpenAIConnectionKind(account); err != nil {
+		return "", "", err
+	}
+	if s.excelOAuthReauth != nil {
+		if err := s.excelOAuthReauth.validateAuthConnectionPolicy(ctx, account); err != nil {
+			return "", "", err
+		}
+	}
 	if inference && openAIInferenceAccountDisabled(account) {
 		return "", "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
+	}
+	if account.IsSIWCEnabled() {
+		attempt := openaiSIWCFromContext(ctx)
+		if attempt == nil || attempt.accountID != account.ID {
+			return "", "", errOpenAISIWCGrantUnavailable
+		}
+		return attempt.grant.AccessToken, "siwc", nil
+	}
+	if account != nil && account.AuthConnectionID != "" {
+		if account.usesManagedBPS() {
+			return "", "", errors.New("Excel BPS authorization requires its own Responses transport")
+		}
+		if s.excelOAuthReauth == nil {
+			return "", "", errors.New("authorization connection service unavailable")
+		}
+		token, err := s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, account.AuthConnectionID)
+		if account.GetExtraString("openai_connection_kind") == "api_key" {
+			return token, "apikey", err
+		}
+		return token, "oauth", err
+	}
+	if account.HasManagedOpenAIConnections() {
+		return "", "", errors.New("select a capable authorization connection before requesting credentials")
 	}
 	switch account.Type {
 	case AccountTypeOAuth:

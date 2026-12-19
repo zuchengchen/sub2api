@@ -511,6 +511,25 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	if account.IsOpenAI() {
+		gateway := s.openaiGatewayService
+		if gateway == nil {
+			gateway = &OpenAIGatewayService{}
+		}
+		model := firstNonEmpty(strings.TrimSpace(modelID), openai.DefaultTestModel)
+		probe := c.Request.Clone(ctx)
+		probe.URL = &url.URL{Path: "/v1/responses"}
+		if isOpenAIImageModel(account.GetMappedModel(model)) {
+			probe.URL.Path = "/v1/images/generations"
+		}
+		account, err = gateway.prepareAuthConnection(ctx, &gin.Context{Request: probe}, account, account, model)
+		if err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+	}
 	bindAccountTestPlatform(c, account)
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
@@ -1000,6 +1019,18 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// account model mapping. Native remote compaction v2 rides the ordinary
 	// /responses wire and does NOT apply the legacy compact-only mapping
 	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
+	if account.usesManagedBPS() {
+		if mode == AccountTestModeCompact || isOpenAIImageModel(account.GetMappedModel(testModelID)) {
+			return s.sendErrorAndEnd(c, "This test mode is not supported by the Excel BPS connection")
+		}
+		return s.testOpenAIResponsesGatewayAccountConnection(c, account, testModelID, prompt)
+	}
+	if account.IsSIWCEnabled() {
+		if isOpenAIImageModel(account.GetMappedModel(testModelID)) {
+			return s.sendErrorAndEnd(c, "This test mode is not supported by SIWC")
+		}
+		return s.testOpenAIResponsesGatewayAccountConnection(c, account, testModelID, prompt)
+	}
 	testModelID = routeOpenAIAccountModel(account, testModelID, account.GetMappedModel(testModelID))
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)
@@ -1156,7 +1187,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A read-only intelligent test can run with a prepared identity. Only the
 	// ordinary connection test may attest to this account's stored credential.
 	var refreshAPI *OAuthRefreshAPI
-	if intelligentContext(ctx) == nil && s.openaiGatewayService != nil && s.openaiGatewayService.openAITokenProvider != nil {
+	if account.AuthConnectionID == "" && intelligentContext(ctx) == nil && s.openaiGatewayService != nil && s.openaiGatewayService.openAITokenProvider != nil {
 		refreshAPI = s.openaiGatewayService.openAITokenProvider.refreshAPI
 	}
 	rejection := refreshAPI.openAIRejectionForAccount(account)
@@ -1188,7 +1219,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, req, resp, body)
 		}
-		if isOpenAIUnauthorizedError(resp.StatusCode, body) {
+		if account.AuthConnectionID == "" && isOpenAIUnauthorizedError(resp.StatusCode, body) {
 			refreshAPI.rejectVerifiedOpenAIAccess(account, sentAuthorization)
 			if s.accountRepo != nil {
 				errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))

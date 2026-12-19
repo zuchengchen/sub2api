@@ -157,6 +157,11 @@ func InitEnt(cfg *config.Config) (*ent.Client, *sql.DB, error) {
 		return nil, nil, fmt.Errorf("validate config after secret bootstrap: %w", err)
 	}
 
+	if err := reconcileLegacySIWCAtStartup(migrationCtx, drv.DB(), client, cfg); err != nil {
+		_ = client.Close()
+		return nil, nil, fmt.Errorf("reconcile legacy SIWC grants: %w", err)
+	}
+
 	seedCtx, seedCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer seedCancel()
 	if err := ensureSimpleModeStartup(seedCtx, client, cfg); err != nil {

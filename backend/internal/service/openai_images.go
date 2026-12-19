@@ -832,6 +832,9 @@ func (s *OpenAIGatewayService) ForwardImages(
 	if err := s.CheckOpenAIAstraModelPolicy(ctx, account, policyModel); err != nil {
 		return nil, err
 	}
+	if account.IsSIWCEnabled() {
+		return nil, fmt.Errorf("SIWC does not support image generation; select Codex for this account")
+	}
 	switch account.Type {
 	case AccountTypeAPIKey:
 		return s.forwardOpenAIImagesAPIKey(ctx, c, account, body, parsed, channelMappedModel)

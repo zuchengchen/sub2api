@@ -107,7 +107,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
 	if exhausted := s.quotaCooldownFailure(account); exhausted != nil {
 		return nil, exhausted
 	}
@@ -133,6 +136,16 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := s.CheckOpenAIAstraModelPolicy(ctx, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel)); err != nil {
 		return nil, err
 	}
+	projected, selectionErr := s.prepareAuthConnection(ctx, c, account, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
+	if selectionErr != nil {
+		return nil, selectionErr
+	}
+	account = projected
+	defer func() {
+		if forwardResult != nil {
+			forwardResult.AuthConnectionID = account.AuthConnectionID
+		}
+	}()
 	nativeReplayModel := normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
 	nativeReplayAuthorization := nativeReasoningChatAuthorization{mode: NativeReasoningReplayModeOff}
 	if isCodexOAuthAccount(account) && !account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() &&
@@ -640,6 +653,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, c, account, responsesBody)
+	if siwcErr != nil {
+		return nil, siwcErr
+	}
+	defer releaseSIWC()
+	ctx = siwcCtx
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
@@ -794,6 +813,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 
 		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if completeErrorBody && isSIWCEligibilityRejection(account, resp.StatusCode, respBody) {
+			_ = resp.Body.Close()
+			return nil, writeSIWCGatewayEligibilityRejection(c, account, resp, false)
+		}
 		diagnosticBody := responsesBody
 		if nativeChat != nil && nativeChat.searchReplay != nil {
 			diagnosticBody = nativeChat.searchReplay.body
