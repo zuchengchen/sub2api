@@ -33,8 +33,8 @@ export async function startSIWCAuthorization(id: number, signal: AbortSignal): P
   return (await apiClient.post<{ url: string }>(path(id) + '/start', undefined, { signal })).data.url
 }
 
-export async function completeSIWCAuthorization(id: number, callback: string, signal: AbortSignal): Promise<void> {
-  await apiClient.post(path(id) + '/callback', { callback }, { signal, timeout: 45000 })
+export async function completeSIWCAuthorization(id: number, callback: string, signal: AbortSignal): Promise<SIWCStatus> {
+  return (await apiClient.post<SIWCStatus>(path(id) + '/callback', { callback }, { signal, timeout: 45000 })).data
 }
 
 export async function saveSIWCSettings(id: number, settings: SIWCSettings, signal: AbortSignal): Promise<SIWCStatus> {

@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { SIWCStatus } from '@/api/admin/siwc'
 import type { Proxy } from '@/types'
@@ -47,8 +47,9 @@ describe('SIWC account settings', () => {
     vi.resetAllMocks()
     mocks.getSIWCStatus.mockResolvedValue(status)
     mocks.startSIWCAuthorization.mockResolvedValue(authorizationURL)
-    mocks.completeSIWCAuthorization.mockResolvedValue(undefined)
+    mocks.completeSIWCAuthorization.mockResolvedValue({ ...status, bound: true })
   })
+  afterEach(() => vi.unstubAllGlobals())
 
   it('hides SIWC configuration when access is unavailable', async () => {
     mocks.getSIWCStatus.mockRejectedValue({ status: 404 })
@@ -59,8 +60,7 @@ describe('SIWC account settings', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('keeps Codex selected after exchanging a callback and requires a separate settings save', async () => {
-    mocks.getSIWCStatus.mockResolvedValueOnce(status).mockResolvedValueOnce({ ...status, bound: true })
+  it('keeps Codex selected after binding and saves the draft only when the host form submits', async () => {
     mocks.saveSIWCSettings.mockResolvedValue({ ...status, bound: true, protocol: 'siwc', proxy_ids: [7, 9] })
     const wrapper = mountSettings()
     await flushPromises()
@@ -75,6 +75,7 @@ describe('SIWC account settings', () => {
     await flushPromises()
     expect(mocks.completeSIWCAuthorization).toHaveBeenCalledWith(42, callback, expect.any(AbortSignal))
     expect(wrapper.find('[data-testid="siwc-callback"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="siwc-binding-status"]').text()).toBe('admin.accounts.siwc.bound')
     expect(protocol.element.value).toBe('codex')
     expect(mocks.saveSIWCSettings).not.toHaveBeenCalled()
 
@@ -82,11 +83,66 @@ describe('SIWC account settings', () => {
     for (const input of wrapper.findAll('input[type="checkbox"]')) {
       await input.setValue(true)
     }
-    await wrapper.get('[data-testid="siwc-save"]').trigger('click')
-    await flushPromises()
+    expect(wrapper.find('[data-testid="siwc-save"]').exists()).toBe(false)
+    await expect(wrapper.vm.saveForAccount(42)).resolves.toBe(true)
     expect(mocks.saveSIWCSettings).toHaveBeenCalledWith(42, {
       protocol: 'siwc', proxy_ids: [7, 9]
     }, expect.any(AbortSignal))
+    expect(wrapper.find('[data-testid="siwc-test"]').exists()).toBe(true)
+  })
+
+  it('offers a selectable link and confirms copying only after the clipboard succeeds', async () => {
+    let finishCopy!: () => void
+    const writeText = vi.fn(() => new Promise<void>(resolve => { finishCopy = resolve }))
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const wrapper = mountSettings()
+    await flushPromises()
+    await wrapper.get('[data-testid="siwc-start"]').trigger('click')
+    await flushPromises()
+
+    const link = wrapper.get<HTMLInputElement>('[data-testid="siwc-authorization-url"]')
+    expect(link.element.value).toBe(authorizationURL)
+    expect(link.element.readOnly).toBe(true)
+    const copy = wrapper.get('[data-testid="siwc-copy"]')
+    await copy.trigger('click')
+    expect(writeText).toHaveBeenCalledWith(authorizationURL)
+    expect(wrapper.find('[data-testid="siwc-copy-feedback"]').exists()).toBe(false)
+    finishCopy()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="siwc-copy-feedback"]').text()).toBe('admin.accounts.siwc.linkCopied')
+
+    writeText.mockRejectedValueOnce(new Error('clipboard permission denied'))
+    await copy.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="siwc-copy-feedback"]').text()).toBe('admin.accounts.siwc.copyManually')
+    expect(link.element.value).toBe(authorizationURL)
+  })
+
+  it('clears the authorization link and unsubmitted callback when the account changes', async () => {
+    const wrapper = mountSettings()
+    await flushPromises()
+    await wrapper.get('[data-testid="siwc-start"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="siwc-callback"]').setValue(callback)
+    await wrapper.setProps({ accountId: 51 })
+    await flushPromises()
+    expect(mocks.getSIWCStatus).toHaveBeenLastCalledWith(51, expect.any(AbortSignal))
+    expect(wrapper.find('[data-testid="siwc-callback"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="siwc-authorization-url"]').exists()).toBe(false)
+    expect(mocks.completeSIWCAuthorization).not.toHaveBeenCalled()
+    await expect(wrapper.vm.saveForAccount(42)).resolves.toBe(false)
+  })
+
+  it('confirms a timed-out settings write if the reloaded protocol matches', async () => {
+    mocks.getSIWCStatus.mockResolvedValueOnce({ ...status, bound: true })
+      .mockResolvedValueOnce({ ...status, bound: true, protocol: 'siwc' })
+    mocks.saveSIWCSettings.mockRejectedValueOnce(new Error('response lost'))
+    const wrapper = mountSettings()
+    await flushPromises()
+    await wrapper.get('[data-testid="siwc-protocol"]').setValue('siwc')
+    await expect(wrapper.vm.saveForAccount(42)).resolves.toBe(true)
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="siwc-test"]').exists()).toBe(true)
   })
 
@@ -112,7 +168,7 @@ describe('SIWC account settings', () => {
     expect(mocks.revokeSIWC).toHaveBeenCalledWith(42, expect.any(AbortSignal))
     expect(wrapper.get<HTMLSelectElement>('[data-testid="siwc-protocol"]').element.value).toBe('codex')
     expect(wrapper.find('[data-testid="siwc-test"]').exists()).toBe(false)
-    expect(wrapper.get('[role="status"]').text()).toBe('admin.accounts.siwc.localRevocation')
+    expect(wrapper.text()).toContain('admin.accounts.siwc.localRevocation')
   })
 
   it('displays a completed Tibo result and disables the probe after unsaved edits', async () => {
