@@ -840,7 +840,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
 		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			service.WithPublicModelSupportMiss404(sameAccountRetry.SelectionContext(selectionCtx)),
+			service.WithOpenAIConnectionCapabilityForRequest(
+				service.WithPublicModelSupportMiss404(sameAccountRetry.SelectionContext(selectionCtx)), c,
+			),
 			apiKey.GroupID,
 			previousResponseID,
 			sessionHash,

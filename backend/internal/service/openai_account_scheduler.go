@@ -2822,7 +2822,7 @@ func accountSupportsOpenAICapabilities(ctx context.Context, account *Account, re
 	if account == nil {
 		return false
 	}
-	if !account.SupportsOpenAIEndpointCapability(requiredCapability) || !account.SupportsOpenAIImageCapability(requiredImageCapability) {
+	if !account.supportsOpenAIEndpointCapabilityForRequest(ctx, requiredCapability) || !account.SupportsOpenAIImageCapability(requiredImageCapability) {
 		return false
 	}
 	if requiredImageCapability != "" && (account.Type == AccountTypeOAuth || account.Type == AccountTypeSetupToken) {
