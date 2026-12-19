@@ -108,7 +108,7 @@ func (r legacyRow) digest() string {
 // During a rollback, the old binary may have changed a projected record. Its
 // changes are imported on the next startup. Old and new binaries must run in
 // separate deployments so that only one can spend a rotating refresh token.
-func (s *Store) Reconcile(ctx context.Context, db *sql.DB) error {
+func (s *Store) Reconcile(ctx context.Context, db *sql.DB) ([]int64, error) {
 	return visitAccounts(ctx, db, `
 		SELECT account_id FROM openai_siwc_grants
 		UNION
@@ -198,10 +198,16 @@ func (s *Store) reconcile(ctx context.Context, tx *sql.Tx, accountID int64) erro
 
 func saveAccountProtocol(ctx context.Context, tx *sql.Tx, accountID int64, enabled bool) error {
 	_, err := tx.ExecContext(ctx, `
-		UPDATE accounts
-		   SET extra = (CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
-		               || jsonb_build_object('openai_siwc', $2::boolean), updated_at = NOW()
-		 WHERE id = $1 AND deleted_at IS NULL`, accountID, enabled)
+		WITH changed AS (
+		    UPDATE accounts
+		       SET extra = (CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
+		                   || jsonb_build_object('openai_siwc', $2::boolean), updated_at = NOW()
+		     WHERE id = $1 AND deleted_at IS NULL
+		       AND extra->'openai_siwc' IS DISTINCT FROM to_jsonb($2::boolean)
+		     RETURNING id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id)
+		SELECT 'account_changed', id FROM changed`, accountID, enabled)
 	return err
 }
 
@@ -230,7 +236,14 @@ func importSettings(ctx context.Context, tx *sql.Tx, accountID int64, account ac
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, "UPDATE accounts SET extra = $2::jsonb, updated_at = NOW() WHERE id = $1", accountID, string(raw))
+	_, err = tx.ExecContext(ctx, `
+		WITH changed AS (
+		    UPDATE accounts SET extra = $2::jsonb, updated_at = NOW()
+		     WHERE id = $1 AND extra IS DISTINCT FROM $2::jsonb
+		     RETURNING id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id)
+		SELECT 'account_changed', id FROM changed`, accountID, string(raw))
 	return err
 }
 
@@ -326,43 +339,47 @@ func projectSettings(extra map[string]json.RawMessage, row *legacyRow) error {
 // PrepareRollback copies settings saved independently of a native grant
 // mutation. Stop the new API and its Worker before calling this operation.
 func (s *Store) PrepareRollback(ctx context.Context, db *sql.DB) error {
-	return visitAccounts(ctx, db, `
+	_, err := visitAccounts(ctx, db, `
 		SELECT account_id FROM openai_siwc_credentials
 		 WHERE legacy_projection_digest <> '' ORDER BY account_id`,
 		func(ctx context.Context, tx *sql.Tx, accountID int64) error {
 			return s.project(ctx, tx, accountID, false)
 		})
+	return err
 }
 
-func visitAccounts(ctx context.Context, db *sql.DB, query string, visit func(context.Context, *sql.Tx, int64) error) error {
+func visitAccounts(ctx context.Context, db *sql.DB, query string, visit func(context.Context, *sql.Tx, int64) error) ([]int64, error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			return err
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, id := range ids {
 		if err := visit(ctx, tx, id); err != nil {
-			return fmt.Errorf("SIWC legacy compatibility for account %d: %w", id, err)
+			return nil, fmt.Errorf("SIWC legacy compatibility for account %d: %w", id, err)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
