@@ -32,8 +32,28 @@ func (s *OpenAIGatewayService) doOpenAIModelUpstream(request *http.Request, prox
 }
 
 func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference bool, canonicalModel string) (response *http.Response, err error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if account.RequireInitialProxy() {
+		proxyURL = account.Proxy.URL()
+	}
+	if err := validateOpenAIConnectionKind(account); err != nil {
+		return nil, err
+	}
+	if s.excelOAuthReauth != nil {
+		if err := s.excelOAuthReauth.validateAuthConnectionPolicy(request.Context(), account); err != nil {
+			return nil, err
+		}
+	}
 	if account.IsSIWCEnabled() || openaiSIWCFromContext(request.Context()) != nil {
 		return s.sendOpenAISIWCGatewayRequest(request, account, inference, canonicalModel)
+	}
+	if account != nil && account.AuthConnectionID != "" {
+		return s.doOpenAIManagedConnectionUpstream(request, proxyURL, account, inference, canonicalModel)
+	}
+	if account.HasManagedOpenAIConnections() {
+		return nil, fmt.Errorf("select a capable authorization connection before sending")
 	}
 	modelRequest := canonicalModel != "" && account.IsOpenAICompatible()
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
@@ -455,6 +475,18 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 	account *Account,
 	useTLSFallback bool,
 ) (*http.Response, error) {
+	if account != nil && account.AuthConnectionID != "" {
+		if s.openaiGatewayService == nil {
+			return nil, fmt.Errorf("authorization connection service unavailable")
+		}
+		resp, err := s.openaiGatewayService.doOpenAIUpstream(request, proxyURL, account)
+		if err == nil && resp != nil && isOpenAIHTTPAuthRejectionForRequest(request, resp) &&
+			sameOpenAIResponsesAuthAttempt(request, resp.Request, request.Header.Get("Authorization")) &&
+			s.openaiGatewayService.excelOAuthReauth != nil {
+			_ = s.openaiGatewayService.excelOAuthReauth.FailAuthConnection(request.Context(), account, http.StatusUnauthorized)
+		}
+		return resp, err
+	}
 	if account.IsOpenAI() && account.IsOpenAIOAuthLike() {
 		// Keep the current sender/repository: intelligent tests wrap both to
 		// capture the response and suppress account-policy writes.

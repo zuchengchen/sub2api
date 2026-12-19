@@ -106,6 +106,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if account.IsSIWCEnabled() {
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "SIWC accounts require HTTP/SSE", nil)
 	}
+	if err := s.validateLegacyOpenAITransport(ctx, account); err != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "This authorization requires HTTP/SSE", err)
+	}
 	if account.Platform == PlatformOpenAI {
 		if err := ValidateOpenAIContinuationInput(firstClientMessage); err != nil {
 			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)

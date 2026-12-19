@@ -91,9 +91,15 @@ func (s *OpenAIGatewayService) recordOpenAIFreePlan(ctx context.Context, attempt
 }
 
 func (s *OpenAIGatewayService) handleOpenAIHTTPAccountUpstreamError(ctx context.Context, account *Account, response *http.Response, body []byte, model ...string) bool {
-	if account.IsSIWCEnabled() && response.StatusCode == http.StatusUnauthorized {
-		// The gateway transport already notified the exact SIWC grant.
-		return true
+	// SIWC authentication rejection was handled against the exact grant at send.
+	// The legacy SIWC grant owns no account-wide Codex quota or policy state.
+	if account.IsSIWCEnabled() {
+		if response.StatusCode == http.StatusUnauthorized {
+			return true
+		}
+		if account.AuthConnectionID == "" {
+			return false
+		}
 	}
 	if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(response.StatusCode, body) {
 		if attempt, tracked := openAIInferenceHTTPAttempt(response); tracked {

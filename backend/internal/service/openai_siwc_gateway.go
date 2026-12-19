@@ -146,10 +146,8 @@ func (s *OpenAIGatewayService) sendOpenAISIWCGatewayRequest(req *http.Request, a
 		req.Header.Get("Authorization") != "Bearer "+attempt.grant.AccessToken {
 		return nil, errOpenAISIWCGrantUnavailable
 	}
-	if check := attempt.grant.ValidateBeforeSend; check != nil {
-		if err := check(req.Context()); err != nil {
-			return nil, err
-		}
+	if account.RequireInitialProxy() && (account.Proxy == nil || attempt.grant.ProxyURL != account.Proxy.URL()) {
+		return nil, ErrOAuthInitialProxyUnavailable
 	}
 	// Conversion adapters may attach Codex headers after request construction.
 	applySIWCRequestHeaders(req)
@@ -164,6 +162,14 @@ func (s *OpenAIGatewayService) sendOpenAISIWCGatewayRequest(req *http.Request, a
 		if err := beginOpenAIRecoverySend(req.Context()); err != nil {
 			return nil, err
 		}
+	}
+	if check := attempt.grant.ValidateBeforeSend; check != nil {
+		if err := check(req.Context()); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
+		return nil, err
 	}
 	sent := req.Clone(req.Context())
 	resp, err := s.httpUpstream.Do(req, attempt.grant.ProxyURL, account.ID, account.Concurrency)

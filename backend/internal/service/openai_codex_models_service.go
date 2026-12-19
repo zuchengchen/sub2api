@@ -2186,6 +2186,9 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 		return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_REQUEST_FAILED", "create codex models request: %v", err)
 	}
 	req.Header = request.headers.Clone()
+	if err := s.validateLegacyOpenAITransport(reqCtx, request.credentialAccount); err != nil {
+		return nil, err
+	}
 	// The Codex CLI never sends If-None-Match on GET /codex/models (golden
 	// 0.163.0); it refetches when /responses reports a new X-Models-Etag. Keep
 	// conditional requests for API-key upstreams only.

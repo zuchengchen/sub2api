@@ -107,7 +107,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
-) (*OpenAIForwardResult, error) {
+) (forwardResult *OpenAIForwardResult, forwardErr error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
 	if exhausted := s.quotaCooldownFailure(account); exhausted != nil {
 		return nil, exhausted
 	}
@@ -133,6 +136,15 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := s.CheckOpenAIAstraModelPolicy(ctx, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel)); err != nil {
 		return nil, err
 	}
+	account, err := s.prepareAuthConnection(ctx, c, account, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if forwardResult != nil {
+			forwardResult.AuthConnectionID = account.AuthConnectionID
+		}
+	}()
 	nativeReplayModel := normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
 	nativeReplayAuthorization := nativeReasoningChatAuthorization{mode: NativeReasoningReplayModeOff}
 	if isCodexOAuthAccount(account) && !account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() &&

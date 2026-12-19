@@ -47,6 +47,15 @@ func (s *OpenAIGatewayService) doOpenAICodexProbeWithTransport(req *http.Request
 	if s == nil || s.httpUpstream == nil || req == nil || account == nil {
 		return nil, false, fmt.Errorf("codex probe transport is unavailable")
 	}
+	if err := s.validateLegacyOpenAITransport(req.Context(), account); err != nil {
+		return nil, false, err
+	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, false, err
+	}
+	if account.RequireInitialProxy() {
+		proxyURL = account.Proxy.URL()
+	}
 	if s.cfg == nil {
 		s = &OpenAIGatewayService{
 			cfg: codexProbeConfig(nil), httpUpstream: s.httpUpstream,

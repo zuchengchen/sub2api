@@ -511,6 +511,25 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
+	if err := account.ValidateInitialProxy(); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
+	if account.IsOpenAI() {
+		gateway := s.openaiGatewayService
+		if gateway == nil {
+			gateway = &OpenAIGatewayService{}
+		}
+		model := firstNonEmpty(strings.TrimSpace(modelID), openai.DefaultTestModel)
+		probe := c.Request.Clone(ctx)
+		probe.URL = &url.URL{Path: "/v1/responses"}
+		if isOpenAIImageModel(account.GetMappedModel(model)) {
+			probe.URL.Path = "/v1/images/generations"
+		}
+		account, err = gateway.prepareAuthConnection(ctx, &gin.Context{Request: probe}, account, account, model)
+		if err != nil {
+			return s.sendErrorAndEnd(c, err.Error())
+		}
+	}
 	bindAccountTestPlatform(c, account)
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal

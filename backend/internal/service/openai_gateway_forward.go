@@ -96,7 +96,9 @@ func isOpenAIGPT56OrLaterModel(model string) bool {
 
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
-
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	}
 	if exhausted := s.quotaCooldownFailure(account); exhausted != nil {
 		return nil, exhausted
 	}
@@ -147,6 +149,16 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		writeOpenAIResponseAuthOwnerError(c, err)
 		return nil, err
 	}
+	var err error
+	account, err = s.prepareAuthConnection(ctx, c, account, account, gjson.GetBytes(body, "model").String())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if attemptResult != nil {
+			attemptResult.AuthConnectionID = account.AuthConnectionID
+		}
+	}()
 	traceOpenAIInbound(ctx, c, account, body)
 	var initialInputEffort string
 	if account.IsOpenAIApiKey() {
