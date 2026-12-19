@@ -252,7 +252,7 @@ func (s *OpenAIGatewayService) forwardExcelBPS(ctx context.Context, c *gin.Conte
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-		s.recordManagedBPSError(ctx, account, resp.StatusCode)
+		s.recordManagedBPSError(ctx, account, resp.StatusCode, resp.Header, raw, model)
 		// Preserve the original rejection for Ops without exposing it to clients.
 		// BPS errors can echo request fields, so redact before storing diagnostics.
 		upstreamMessage := fmt.Sprintf("Excel BPS returned HTTP %d", resp.StatusCode)
@@ -381,7 +381,7 @@ func (s *OpenAIGatewayService) forwardExcelBPS(ctx context.Context, c *gin.Conte
 						IntendedStatus: upstreamFailure.Status, CountTowardsSLA: true, NonStream: !stream,
 					})
 					if upstreamFailure.Status == http.StatusTooManyRequests {
-						s.recordManagedBPSError(ctx, account, http.StatusTooManyRequests)
+						s.recordManagedBPSError(ctx, account, http.StatusTooManyRequests, resp.Header, nil, model)
 					}
 				}
 			}

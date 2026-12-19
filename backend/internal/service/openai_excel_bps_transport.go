@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service/basispoints"
+	"github.com/tidwall/gjson"
 )
 
 var errManagedBPSRoute = errors.New("managed Excel BPS route unavailable")
@@ -96,8 +97,9 @@ func (s *OpenAIGatewayService) streamManagedBPSResponse(ctx context.Context, bod
 			return nil, errors.New("Excel BPS correction connection failed")
 		}
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 			_ = resp.Body.Close()
-			s.recordManagedBPSError(ctx, account, resp.StatusCode)
+			s.recordManagedBPSError(ctx, account, resp.StatusCode, resp.Header, raw, "")
 			return nil, fmt.Errorf("Excel BPS correction returned HTTP %d", resp.StatusCode)
 		}
 		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
@@ -126,13 +128,23 @@ func (s *OpenAIGatewayService) streamManagedBPSResponse(ctx context.Context, bod
 	})
 }
 
-func (s *OpenAIGatewayService) recordManagedBPSError(ctx context.Context, account *Account, status int) {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
-		stateCtx, cancel := openAIAccountStateContext(ctx)
-		defer cancel()
-		_ = s.excelOAuthReauth.FailAuthConnection(stateCtx, account, status)
+func (s *OpenAIGatewayService) recordManagedBPSError(ctx context.Context, account *Account, status int, headers http.Header, raw []byte, model string) {
+	// Transient BPS service errors leave managed connection state intact.
+	if status < http.StatusBadRequest || status >= http.StatusInternalServerError ||
+		isOpenAIUpstreamSessionBlocked(raw) || isOpenAIRequestScoped403(account, status, raw) {
+		return
 	}
+	// Keep only allowlisted access-state evidence before the shared policy
+	// writes a durable account reason. BPS errors can echo request fields.
+	if gjson.ValidBytes(raw) {
+		for _, path := range []string{"error.code", "response.error.code", "detail.code", "code"} {
+			if code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(raw, path).String())); isOpenAIUpstreamAccessStateCode(code) {
+				raw = []byte(`{"error":{"code":"` + code + `"}}`)
+				break
+			}
+		}
+	}
+	s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, raw, model)
 }
 
 const (
