@@ -150,6 +150,9 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	requestedModel := reqModel
 	upstreamPassthroughModel := ""
 	forwardModel := routeOpenAIAccountModel(account, reqModel, reqModel)
+	if account.IsSIWCEnabled() {
+		forwardModel = normalizeOpenAIModelForUpstream(account, resolveOpenAIForwardModel(account, reqModel, ""))
+	}
 	if isOpenAIResponsesCompactPath(c) {
 		if compactModel := s.resolveOpenAICompactFallbackModel(account, reqModel); compactModel != "" {
 			forwardModel = compactModel
@@ -376,6 +379,12 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	// Get access token
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, body)
+	if siwcErr != nil {
+		return nil, siwcErr
+	}
+	defer releaseSIWC()
+	ctx = siwcCtx
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, err
@@ -438,6 +447,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			probeBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(probeBody))
+			if isSIWCEligibilityRejection(account, resp.StatusCode, probeBody) {
+				_ = resp.Body.Close()
+				return nil, writeSIWCGatewayEligibilityRejection(c, account, resp, false)
+			}
 			appendOpenAIResponsesValidationDiagnostic(c, account, body, probeBody, resp, diagnosticUpstreamAttempt)
 			if billing := openAIHTTPOverloadBilling(account, probeBody); billing != nil {
 				usage = &billing.metered
@@ -669,6 +682,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	body []byte,
 	token string,
 ) (*http.Request, error) {
+	if account.IsSIWCEnabled() {
+		return buildOpenAISIWCGatewayRequest(ctx, c, account, body, token)
+	}
 	targetURL := openaiPlatformAPIURL
 	switch account.Type {
 	case AccountTypeOAuth:

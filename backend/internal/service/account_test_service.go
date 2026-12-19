@@ -1000,6 +1000,12 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// account model mapping. Native remote compaction v2 rides the ordinary
 	// /responses wire and does NOT apply the legacy compact-only mapping
 	// (post-#5641 semantics: compact_model_mapping is /responses/compact-only).
+	if account.IsSIWCEnabled() {
+		if isOpenAIImageModel(account.GetMappedModel(testModelID)) {
+			return s.sendErrorAndEnd(c, "This test mode is not supported by SIWC")
+		}
+		return s.testSIWCAccountConnection(c, account, testModelID, prompt)
+	}
 	testModelID = routeOpenAIAccountModel(account, testModelID, account.GetMappedModel(testModelID))
 	if mode == AccountTestModeCompact {
 		return s.testOpenAICompactConnection(c, account, testModelID)

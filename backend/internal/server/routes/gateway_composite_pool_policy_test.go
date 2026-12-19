@@ -239,8 +239,10 @@ type poolPolicyRouterInput struct {
 	group    *service.Group
 	accounts []service.Account
 	cache    *countingConcurrencyCache
-	upstream *captureUpstream
+	upstream service.HTTPUpstream
 	apiKeyID int64
+	apiKey   *service.APIKey
+	usageLog service.UsageLogRepository
 }
 
 const (
@@ -268,6 +270,9 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 	compositeResolver := service.NewCompositeRouteResolver(nil)
 
 	cfg := &config.Config{RunMode: config.RunModeSimple}
+	if in.apiKey != nil {
+		cfg.RunMode = config.RunModeStandard
+	}
 	// Keep synthetic health probes out of business-attempt and quota counts.
 	cfg.Gateway.OpenAITiboRoute.Enabled = new(false)
 	cfg.Gateway.MaxBodySize = 1024 * 1024
@@ -275,8 +280,13 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 	cfg.Gateway.MaxAccountSwitches = 3
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 
+	var userRepo service.UserRepository
+	if in.apiKey != nil {
+		userRepo = &siwcGatewayRouteUserRepo{user: in.apiKey.User}
+	}
 	billingService := service.NewBillingService(cfg, nil)
-	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	billingCache := service.NewBillingCacheService(nil, userRepo, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCache.Stop)
 	concurrencyService := service.NewConcurrencyService(in.cache)
 	deferred := &service.DeferredService{}
 
@@ -287,10 +297,25 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 		compositeResolver, nil, nil,
 	)
 	openAIGateway := service.NewOpenAIGatewayService(
-		repo, nil, nil, nil, nil, nil, newStickyMemoryGatewayCache(), cfg, nil, concurrencyService,
+		repo, in.usageLog, nil, userRepo, nil, nil, newStickyMemoryGatewayCache(), cfg, nil, concurrencyService,
 		billingService, nil, billingCache, in.upstream, deferred,
 		nil, nil, nil, nil, nil, nil, nil,
 	)
+
+	apiKeyService := &service.APIKeyService{}
+	auth := servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
+		groupID := in.group.ID
+		c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
+			ID: apiKeyID, GroupID: &groupID, Group: in.group,
+			User: &service.User{ID: poolPolicyUserID, Status: service.StatusActive},
+		})
+		c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: poolPolicyUserID, Concurrency: 1})
+		c.Next()
+	})
+	if in.apiKey != nil {
+		apiKeyService = service.NewAPIKeyService(&siwcGatewayRouteAPIKeyRepo{keyBillingRouteAPIKeyRepo{apiKey: in.apiKey}}, nil, groupRepo, nil, nil, nil, cfg)
+		auth = servermiddleware.NewAPIKeyAuthMiddleware(apiKeyService, nil, cfg)
+	}
 
 	handlers := &handler.Handlers{
 		Gateway: handler.NewGatewayHandler(
@@ -299,7 +324,7 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 			cfg, nil,
 		),
 		OpenAIGateway: handler.NewOpenAIGatewayHandler(
-			openAIGateway, concurrencyService, billingCache, &service.APIKeyService{},
+			openAIGateway, concurrencyService, billingCache, apiKeyService,
 			nil, nil, nil, nil, cfg,
 		),
 		AsyncImage: handler.NewAsyncImageHandler(nil, nil),
@@ -309,17 +334,7 @@ func newCompositePoolPolicyTestRouter(t *testing.T, in poolPolicyRouterInput) (*
 	RegisterGatewayRoutes(
 		router,
 		handlers,
-		servermiddleware.APIKeyAuthMiddleware(func(c *gin.Context) {
-			groupID := in.group.ID
-			c.Set(string(servermiddleware.ContextKeyAPIKey), &service.APIKey{
-				ID:      apiKeyID,
-				GroupID: &groupID,
-				User:    &service.User{ID: poolPolicyUserID, Status: service.StatusActive},
-				Group:   in.group,
-			})
-			c.Set(string(servermiddleware.ContextKeyUser), servermiddleware.AuthSubject{UserID: poolPolicyUserID, Concurrency: 1})
-			c.Next()
-		}),
+		auth,
 		nil,
 		nil,
 		nil,

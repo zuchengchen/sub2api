@@ -640,6 +640,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, responsesBody)
+	if siwcErr != nil {
+		return nil, siwcErr
+	}
+	defer releaseSIWC()
+	ctx = siwcCtx
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
@@ -794,6 +800,10 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 
 		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if completeErrorBody && isSIWCEligibilityRejection(account, resp.StatusCode, respBody) {
+			_ = resp.Body.Close()
+			return nil, writeSIWCGatewayEligibilityRejection(c, account, resp, false)
+		}
 		diagnosticBody := responsesBody
 		if nativeChat != nil && nativeChat.searchReplay != nil {
 			diagnosticBody = nativeChat.searchReplay.body

@@ -91,6 +91,10 @@ func (s *OpenAIGatewayService) recordOpenAIFreePlan(ctx context.Context, attempt
 }
 
 func (s *OpenAIGatewayService) handleOpenAIHTTPAccountUpstreamError(ctx context.Context, account *Account, response *http.Response, body []byte, model ...string) bool {
+	if account.IsSIWCEnabled() && response.StatusCode == http.StatusUnauthorized {
+		// The gateway transport already notified the exact SIWC grant.
+		return true
+	}
 	if account.IsOpenAIOAuthLike() && openAIReportsFreePlan(response.StatusCode, body) {
 		if attempt, tracked := openAIInferenceHTTPAttempt(response); tracked {
 			account = attempt.account

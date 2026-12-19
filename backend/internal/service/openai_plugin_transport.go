@@ -32,6 +32,9 @@ func (s *OpenAIGatewayService) doOpenAIModelUpstream(request *http.Request, prox
 }
 
 func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Request, proxyURL string, account *Account, inference bool, canonicalModel string) (response *http.Response, err error) {
+	if account.IsSIWCEnabled() || openaiSIWCFromContext(request.Context()) != nil {
+		return s.sendOpenAISIWCGatewayRequest(request, account, inference, canonicalModel)
+	}
 	modelRequest := canonicalModel != "" && account.IsOpenAICompatible()
 	if err := s.maybeCompressCodexUpstreamRequest(request, account); err != nil {
 		return nil, err

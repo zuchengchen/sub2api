@@ -2856,7 +2856,7 @@ func (s *OpenAIGatewayService) isOpenAIAccountTransportCompatible(account *Accou
 	if requiredTransport == OpenAIUpstreamTransportAny || requiredTransport == OpenAIUpstreamTransportHTTPSSE {
 		return true
 	}
-	if s == nil || account == nil {
+	if s == nil || account == nil || account.IsSIWCEnabled() {
 		return false
 	}
 	if (requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2Ingress || requiredTransport == OpenAIUpstreamTransportResponsesWebsocketV2) && len(requestedModel) > 0 {

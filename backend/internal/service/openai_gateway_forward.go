@@ -245,6 +245,9 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		})
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
+	if account.IsSIWCEnabled() {
+		return s.forwardOpenAISIWCGatewayRequest(ctx, c, account, body, startTime)
+	}
 	managedModel := strings.TrimSpace(gjson.GetBytes(body, "model").String())
 	managedNonReasoning := false
 	if managedModel != "" {
@@ -2155,6 +2158,9 @@ func shouldForwardOpenAIResponsesViaRawChatCompletions(account *Account) bool {
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token string, isStream bool, promptCacheKey string, isCodexCLI bool) (*http.Request, error) {
+	if account.IsSIWCEnabled() {
+		return buildOpenAISIWCGatewayRequest(ctx, c, account, body, token)
+	}
 	// Determine target URL based on account type
 	var targetURL string
 	switch account.Type {

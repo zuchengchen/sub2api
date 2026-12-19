@@ -103,6 +103,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if exhausted := s.quotaCooldownFailure(account); exhausted != nil {
 		return exhausted
 	}
+	if account.IsSIWCEnabled() {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "SIWC accounts require HTTP/SSE", nil)
+	}
 	if account.Platform == PlatformOpenAI {
 		if err := ValidateOpenAIContinuationInput(firstClientMessage); err != nil {
 			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)

@@ -483,6 +483,8 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
+	siwcGatewayCredentials OpenAISIWCGatewayCredentials
+
 	accountRepo           AccountRepository
 	usageLogRepo          UsageLogRepository
 	usageBillingRepo      UsageBillingRepository
@@ -1337,6 +1339,13 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 func (s *OpenAIGatewayService) getAccessToken(ctx context.Context, account *Account, inference bool) (string, string, error) {
 	if inference && openAIInferenceAccountDisabled(account) {
 		return "", "", withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
+	}
+	if account.IsSIWCEnabled() {
+		attempt := openaiSIWCFromContext(ctx)
+		if attempt == nil || attempt.accountID != account.ID {
+			return "", "", errOpenAISIWCGrantUnavailable
+		}
+		return attempt.grant.AccessToken, "siwc", nil
 	}
 	switch account.Type {
 	case AccountTypeOAuth:

@@ -490,6 +490,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, responsesBody)
+	if siwcErr != nil {
+		return nil, siwcErr
+	}
+	defer releaseSIWC()
+	ctx = siwcCtx
 	token, _, err := s.getRequestCredential(ctx, c, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
@@ -620,6 +626,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// 8. Handle error response with failover
 		if resp.StatusCode >= 400 {
 			respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+			if isSIWCEligibilityRejection(account, resp.StatusCode, respBody) {
+				return nil, writeSIWCGatewayEligibilityRejection(c, account, resp, true)
+			}
 			if partial, err := s.meteredOpenAIHTTPOverload(c, resp, account, respBody, upstreamModel, openAIModelErrorMessages); partial != nil {
 				stampOpenAIModelErrorPartialResult(c, partial, responsesBody, originalModel, billingModel, upstreamModel, clientStream, startTime)
 				return partial, err
