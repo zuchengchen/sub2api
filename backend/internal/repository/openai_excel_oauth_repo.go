@@ -77,34 +77,6 @@ func (r *openAIOAuthReauthRepository) ReplaceExcelCredentials(ctx context.Contex
 	return r.mutateExcelGrant(ctx, id, expected, replacement, false, diagnosis)
 }
 
-func (r *openAIOAuthReauthRepository) ListMissingExcelAuthorizations(ctx context.Context, limit int) ([]int64, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT a.id FROM accounts a
- JOIN openai_oauth_reauth_configs c ON c.account_id=a.id
- LEFT JOIN openai_excel_oauth_credentials e ON e.account_id=a.id
- WHERE a.deleted_at IS NULL AND a.platform='openai' AND a.type='oauth'
- AND a.parent_account_id IS NULL AND a.extra->'openai_excel_bps'='true'::jsonb
- AND COALESCE(lower(trim(a.credentials->>'plan_type')),'') <> 'free'
- AND COALESCE(a.credentials->>'client_id','') <> 'app_fnr0pYvVwwFDocDumLG3H2Bp'
- AND COALESCE(a.credentials->>'auth_mode','') NOT IN ('personalAccessToken','agent_identity')
- AND c.credential_mode='password_totp' AND COALESCE(c.password_ciphertext,'') <> '' AND e.account_id IS NULL
- AND NOT EXISTS(SELECT 1 FROM openai_oauth_reauth_tasks t WHERE t.account_id=a.id
- AND (t.status IN ('queued','running','callback_processing') OR (t.oauth_profile='excel' AND t.updated_at > NOW()-INTERVAL '30 minutes')))
- ORDER BY a.id LIMIT $1`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
 func (r *openAIOAuthReauthRepository) DeleteExcelCredentials(ctx context.Context, id int64, expected string, diagnosis ...service.ExcelBPSCredentialState) error {
 	if len(diagnosis) == 0 {
 		diagnosis = []service.ExcelBPSCredentialState{service.ExcelBPSGrantFailure("")}
@@ -177,69 +149,4 @@ func (r *openAIOAuthReauthRepository) GetLatestExcelTask(ctx context.Context, ac
 		return nil, nil
 	}
 	return record, err
-}
-
-// Bring pre-existing switches into the same automatic preparation state. The
-// bounded transaction also invalidates scheduler snapshots before login runs.
-func (r *openAIOAuthReauthRepository) PrepareMissingExcelRoutes(ctx context.Context) error {
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.QueryContext(ctx, `WITH candidates AS (
- SELECT a.id FROM accounts a WHERE a.deleted_at IS NULL AND a.platform='openai' AND a.type='oauth'
- AND a.parent_account_id IS NULL AND a.extra->'openai_excel_bps'='true'::jsonb
- AND COALESCE(a.extra->'openai_excel_bps_authorization_pending','false'::jsonb)<>'true'::jsonb
- AND COALESCE(a.credentials->>'client_id','')<>'app_fnr0pYvVwwFDocDumLG3H2Bp'
- AND NOT EXISTS(SELECT 1 FROM openai_excel_oauth_credentials e WHERE e.account_id=a.id AND e.credentials_ciphertext<>'')
- ORDER BY a.id LIMIT 50 FOR UPDATE OF a SKIP LOCKED)
- UPDATE accounts SET extra=extra||'{"openai_excel_bps_authorization_pending":true}'::jsonb,updated_at=NOW()
- WHERE id IN (SELECT id FROM candidates) RETURNING id`)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	_ = rows.Close()
-	if err != nil {
-		return err
-	}
-	// A save racing the successful callback may carry an older preparation
-	// marker. Reconcile it from the persisted grant without another login.
-	readyRows, err := tx.QueryContext(ctx, `UPDATE accounts a SET extra=extra-'openai_excel_bps_authorization_pending',updated_at=NOW()
- WHERE a.id IN (SELECT b.id FROM accounts b WHERE b.deleted_at IS NULL
- AND b.extra->'openai_excel_bps'='true'::jsonb AND b.extra->'openai_excel_bps_authorization_pending'='true'::jsonb
- AND EXISTS(SELECT 1 FROM openai_excel_oauth_credentials e WHERE e.account_id=b.id AND e.credentials_ciphertext<>'')
- ORDER BY b.id LIMIT 50 FOR UPDATE OF b SKIP LOCKED) RETURNING a.id`)
-	if err != nil {
-		return err
-	}
-	for readyRows.Next() {
-		var id int64
-		if err := readyRows.Scan(&id); err != nil {
-			_ = readyRows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	err = readyRows.Err()
-	_ = readyRows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := enqueueSchedulerOutbox(ctx, tx, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +19,10 @@ import (
 type OpenAIExcelOAuthRepository interface {
 	CreateExcelTask(context.Context, int64, string) (*OpenAIOAuthReauthTaskRecord, error)
 	GetLatestExcelTask(context.Context, int64) (*OpenAIOAuthReauthTaskRecord, error)
-	PrepareMissingExcelRoutes(context.Context) error
 	GetExcelCredentials(context.Context, int64) (string, error)
 	ApplyExcelCredentials(context.Context, *OpenAIOAuthReauthTaskRecord, map[string]any, string, ...ExcelBPSCredentialState) (bool, error)
 	ReplaceExcelCredentials(context.Context, int64, string, string, ...ExcelBPSCredentialState) (bool, error)
 	DeleteExcelCredentials(context.Context, int64, string, ...ExcelBPSCredentialState) error
-	ListMissingExcelAuthorizations(context.Context, int) ([]int64, error)
 }
 
 func reauthTaskProfile(record *OpenAIOAuthReauthTaskRecord) string {
@@ -117,42 +114,6 @@ func (s *OpenAIOAuthReauthService) applyExcelReauthCredentials(ctx context.Conte
 		return nil, err
 	}
 	return safeReauthTask(final), nil
-}
-
-// Runs with the existing credential worker lifecycle. Includes existing enabled
-// accounts and quality/bulk switches; one task per account and a bounded retry.
-func (s *OpenAIOAuthReauthService) QueueMissingExcelAuthorizations(ctx context.Context) error {
-	repo, ok := s.repo.(OpenAIExcelOAuthRepository)
-	if !ok {
-		return nil
-	}
-	if s.settings != nil {
-		value, err := s.settings.GetValue(ctx, SettingKeyExcelBPSEnabled)
-		if err != nil && !errors.Is(err, ErrSettingNotFound) {
-			return err
-		}
-		if value == "false" {
-			return nil
-		}
-	}
-	if err := repo.PrepareMissingExcelRoutes(ctx); err != nil {
-		return err
-	}
-	ids, err := repo.ListMissingExcelAuthorizations(ctx, 50)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		// A concurrent login/config edit is handled by task uniqueness and the CAS.
-		if _, err := s.CreateTaskForProfile(ctx, id, "excel"); err != nil {
-			slog.Warn("openai_excel_authorization_queue_failed", "account_id", id, "reason", infraerrors.Reason(err))
-			continue
-		}
-	}
-	return nil
 }
 
 var excelOAuthRefreshLocks sync.Map

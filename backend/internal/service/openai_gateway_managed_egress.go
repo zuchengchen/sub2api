@@ -14,6 +14,9 @@ func (s *OpenAIGatewayService) doOpenAIManagedConnectionUpstream(
 	inference bool,
 	canonicalModel string,
 ) (*http.Response, error) {
+	if account.usesManagedBPS() {
+		return nil, errors.New("Excel BPS authorization requires its own Responses transport")
+	}
 	if err := checkNativeReasoningRequestCredential(request); err != nil {
 		return nil, err
 	}

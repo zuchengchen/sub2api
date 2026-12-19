@@ -28,6 +28,9 @@ func (c *OpenAIAuthConnection) Supports(capability string) bool {
 	if capability == "" {
 		capability = "responses"
 	}
+	if c.Kind == "bps" && capability != "responses" {
+		return false
+	}
 	for _, v := range c.Capabilities {
 		if v == capability {
 			return true
@@ -51,7 +54,7 @@ func (a *Account) managedConnectionSupports(capability string) bool {
 		}
 	}
 	for _, c := range connections {
-		if c != nil && c.Supports(capability) {
+		if c != nil && c.Kind != "bps" && c.Supports(capability) {
 			return true
 		}
 	}
@@ -130,7 +133,7 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 		}
 	}
 	for _, candidate := range connections {
-		if candidate.Legacy {
+		if candidate.Legacy || (candidate.Kind == "bps" && pinned == "") {
 			continue
 		}
 		if pinned != "" && candidate.ID != pinned {
@@ -142,9 +145,6 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 	}
 	if chosen == nil {
 		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_NOT_CAPABLE", "No authorized connection supports this endpoint; select or authorize an appropriate connection")
-	}
-	if chosen.Kind == "bps" {
-		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_NOT_CAPABLE", "Excel/BPS inference is unavailable")
 	}
 	if _, err = s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, chosen.ID); err != nil {
 		return nil, err
@@ -212,6 +212,10 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 		c.Set(codexAccountIdentitySourceContextKey, &out)
 	}
 	return &out, nil
+}
+
+func (a *Account) usesManagedBPS() bool {
+	return a != nil && a.AuthConnectionID != "" && a.GetExtraString("openai_connection_kind") == "bps"
 }
 
 // Connection-only credential failures never mutate account-wide security. An

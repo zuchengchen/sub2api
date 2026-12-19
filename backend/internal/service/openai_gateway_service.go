@@ -1362,6 +1362,9 @@ func (s *OpenAIGatewayService) getAccessToken(ctx context.Context, account *Acco
 		return attempt.grant.AccessToken, "siwc", nil
 	}
 	if account != nil && account.AuthConnectionID != "" {
+		if account.usesManagedBPS() {
+			return "", "", errors.New("Excel BPS authorization requires its own Responses transport")
+		}
 		if s.excelOAuthReauth == nil {
 			return "", "", errors.New("authorization connection service unavailable")
 		}

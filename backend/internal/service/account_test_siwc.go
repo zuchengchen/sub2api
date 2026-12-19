@@ -12,11 +12,14 @@ import (
 	"github.com/google/uuid"
 )
 
-func (s *AccountTestService) testSIWCAccountConnection(c *gin.Context, account *Account, model, prompt string) error {
+func (s *AccountTestService) testOpenAIResponsesGatewayAccountConnection(c *gin.Context, account *Account, model, prompt string) error {
 	if s.openaiGatewayService == nil {
-		return s.sendErrorAndEnd(c, "SIWC gateway is unavailable")
+		return s.sendErrorAndEnd(c, "Responses gateway is unavailable")
 	}
-	model = account.GetMappedModel(strings.TrimSpace(model))
+	model = strings.TrimSpace(model)
+	if account.IsSIWCEnabled() {
+		model = account.GetMappedModel(model)
+	}
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		prompt = "hi"
@@ -29,7 +32,7 @@ func (s *AccountTestService) testSIWCAccountConnection(c *gin.Context, account *
 		"reasoning": map[string]any{"effort": "medium"},
 	})
 	if err != nil {
-		return s.sendErrorAndEnd(c, "Failed to create SIWC test payload")
+		return s.sendErrorAndEnd(c, "Failed to create Responses test payload")
 	}
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")

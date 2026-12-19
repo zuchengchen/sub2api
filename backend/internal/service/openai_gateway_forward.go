@@ -257,6 +257,15 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		})
 		return nil, errors.New("codex_cli_only restriction: only codex official clients are allowed")
 	}
+	if account.usesManagedBPS() {
+		if err := validateOpenAIConnectionKind(account); err != nil {
+			return nil, err
+		}
+		if openAIInferenceAccountDisabled(account) {
+			return nil, withOpenAICredentialFailureAccount(errOpenAIInferenceAccountDisabled, account)
+		}
+		return s.forwardExcelBPS(ctx, c, account, body, startTime)
+	}
 	if account.IsSIWCEnabled() {
 		return s.forwardOpenAISIWCGatewayRequest(ctx, c, account, body, startTime)
 	}
