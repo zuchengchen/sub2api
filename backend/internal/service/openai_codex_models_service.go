@@ -1831,6 +1831,14 @@ func (c *openAIModelsCache) store(key string, manifest *OpenAIModelsResponse, no
 // global model retirement and the Pro 500 service tier defaults. Custom API key
 // manifests also receive compatibility adjustments for Codex clients.
 func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+	return s.fetchNativeCodexModelsManifest(ctx, account, clientVersion, ifNoneMatch)
+}
+
+func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Context, account *Account, clientVersion, ifNoneMatch string) (*OpenAIModelsResponse, error) {
+	fresh := isFreshOpenAICredentialProbe(ctx)
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
 	if account == nil {
 		return nil, infraerrors.New(http.StatusInternalServerError, "OPENAI_CODEX_MODELS_ACCOUNT_REQUIRED", "account is required")
 	}
@@ -1847,7 +1855,7 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	switch {
 	case account.IsOpenAIOAuth():
 		authToken = strings.TrimSpace(account.GetOpenAIAccessToken())
-		if !account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() && s.openAITokenProvider != nil {
+		if !fresh && !account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() && s.openAITokenProvider != nil {
 			var tokenErr error
 			authToken, tokenErr = s.openAITokenProvider.GetAccessToken(ctx, account)
 			if tokenErr != nil {
@@ -1928,7 +1936,12 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	headers.Set("Version", headerVersion)
 
 	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
+	if fresh && account.OpenAIRequestProxyEnabled() {
+		proxyURL, err = resolveOpenAIMaintenanceProxy(ctx, account, s.proxyRepo)
+		if err != nil {
+			return nil, err
+		}
+	} else if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
 
@@ -1941,6 +1954,9 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 		accountConcurrency: account.Concurrency,
 		useAPIKeyUpstream:  useAPIKeyUpstream,
 		sourceBuild:        sourceBuild,
+	}
+	if fresh {
+		return s.fetchCodexModelsManifestUpstream(ctx, request, "")
 	}
 	if useAPIKeyUpstream {
 		return s.fetchCachedOpenAIModels(ctx, request, s.fetchCodexModelsManifestUpstreamForRequest(request), ifNoneMatch)

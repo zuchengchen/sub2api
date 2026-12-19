@@ -34,6 +34,7 @@ type Account struct {
 	Credentials             map[string]any
 	Extra                   map[string]any
 	ProxyID                 *int64
+	InitialProxyIDs         []int64
 	ProxyFallbackOriginID   *int64
 	ProxyFallbackOriginName *string // 仅展示用
 	Concurrency             int
@@ -228,6 +229,9 @@ func (a *Account) EffectiveLoadFactor() int {
 }
 
 func (a *Account) IsSchedulable() bool {
+	if a.ValidateInitialProxy() != nil {
+		return false
+	}
 	if !a.IsActive() || !a.Schedulable || a.IsOpenAIFreePlan() {
 		return false
 	}

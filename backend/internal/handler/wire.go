@@ -53,6 +53,9 @@ func ProvideAdminHandlers(
 	settingService *service.SettingService,
 	claudeResetCredits *service.ClaudeResetCreditService,
 	siwcHandler *siwc.Handler,
+	openAIOAuthReauthHandler *admin.OpenAIOAuthReauthHandler,
+	openAIReloginHandler *admin.OpenAIReloginHandler,
+	accountTokenGuardV2Handler *admin.AccountTokenGuardV2Handler,
 ) *AdminHandlers {
 	accountHandler.SetUpstreamBillingProbeService(upstreamBillingProbe)
 	accountHandler.SetOllamaCloudUsageService(ollamaCloudUsage)
@@ -61,6 +64,9 @@ func ProvideAdminHandlers(
 	accountHandler.SetClaudeResetCreditService(claudeResetCredits)
 	return &AdminHandlers{
 		SIWC:                   siwcHandler,
+		OpenAIOAuthReauth:      openAIOAuthReauthHandler,
+		OpenAIRelogin:          openAIReloginHandler,
+		AccountTokenGuardV2:    accountTokenGuardV2Handler,
 		Dashboard:              dashboardHandler,
 		User:                   userHandler,
 		Group:                  groupHandler,
@@ -272,6 +278,9 @@ var ProviderSet = wire.NewSet(
 	admin.NewBackupHandler,
 	admin.NewOAuthHandler,
 	admin.NewOpenAIOAuthHandler,
+	admin.NewOpenAIOAuthReauthHandler,
+	admin.NewOpenAIReloginHandler,
+	admin.NewAccountTokenGuardV2Handler,
 	admin.NewGrokOAuthHandler,
 	admin.NewCNProviderHandler,
 	admin.NewProxyHandler,
