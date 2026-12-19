@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -19,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/redissession"
 	"github.com/alicebob/miniredis/v2"
@@ -36,8 +36,15 @@ func TestSIWCHeadersUseIsolatedSessionAndLocalClientIdentity(t *testing.T) {
 	for k, v := range map[string]string{"Session-Id": "client-session", "X-Client-Request-Id": "private-request", "User-Agent": "private-agent", "Cookie": "private-cookie", "Authorization": "private-token", "ChatGPT-Account-ID": "private-account", "X-Codex-Turn-State": "private-state"} {
 		c.Request.Header.Set(k, v)
 	}
-	svc := &OpenAIGatewayService{}
-	req, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{"stream":false}`), "siwc-access")
+	const token = "siwc-access"
+	ctx := context.WithValue(context.Background(), openaiSIWCRequestKey{}, &openaiSIWCRequest{
+		accountID: account.ID,
+		grant:     OpenAISIWCGatewayGrant{AccessToken: token},
+	})
+	build := func(body string) (*http.Request, error) {
+		return buildOpenAISIWCGatewayRequest(ctx, c, account, []byte(body), token)
+	}
+	req, err := build(`{"stream":false}`)
 	require.NoError(t, err)
 	require.Equal(t, "Sub2API ("+runtime.GOOS+"; "+runtime.GOARCH+")", req.Header.Get("User-Agent"))
 	require.Equal(t, "text/event-stream", req.Header.Get("Accept"))
@@ -46,12 +53,12 @@ func TestSIWCHeadersUseIsolatedSessionAndLocalClientIdentity(t *testing.T) {
 	for _, v := range []string{"private-request", "private-agent", "private-cookie", "private-token", "private-account", "private-state", "client-session"} {
 		require.NotContains(t, fmt.Sprint(req.Header), v)
 	}
-	next, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{}`), "siwc-access")
+	next, err := build(`{}`)
 	require.NoError(t, err)
 	require.NotEqual(t, req.Header.Get("X-Client-Request-Id"), next.Header.Get("X-Client-Request-Id"))
 	require.Equal(t, req.Header.Get("session_id"), next.Header.Get("session_id"))
 	c.Set("api_key", &APIKey{ID: 99})
-	userReq, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{}`), "siwc-access")
+	userReq, err := build(`{}`)
 	require.NoError(t, err)
 	require.NotEqual(t, req.Header.Get("session_id"), userReq.Header.Get("session_id"))
 	c.Set("api_key", &APIKey{ID: 0})
@@ -69,18 +76,18 @@ func TestSIWCHeadersUseIsolatedSessionAndLocalClientIdentity(t *testing.T) {
 	require.Empty(t, capture.lastReq.Header.Get("Cookie"))
 	require.Empty(t, capture.lastReq.Header.Get("ChatGPT-Account-ID"))
 	account.Credentials["chatgpt_account_id"] = "account-b"
-	other, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{}`), "siwc-access")
+	other, err := build(`{}`)
 	require.NoError(t, err)
 	require.NotEqual(t, req.Header.Get("session_id"), other.Header.Get("session_id"))
 	c.Request.Header.Set("Session-Id", "client-session")
 	c.Request.Header.Set("session_id", "conflicting-session")
-	ambiguous, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{}`), "siwc-access")
+	ambiguous, err := build(`{}`)
 	require.NoError(t, err)
 	require.Empty(t, ambiguous.Header.Get("session_id"))
 	c.Request.Header.Del("session_id")
 	for _, bad := range []string{strings.Repeat("a", 257), "bad\r\nheader", "bad session"} {
 		c.Request.Header.Set("Session-Id", bad)
-		invalid, err := svc.buildSIWCRequest(context.Background(), c, []byte(`{}`), "siwc-access")
+		invalid, err := build(`{}`)
 		require.NoError(t, err)
 		require.Empty(t, invalid.Header.Get("session_id"))
 	}
@@ -98,19 +105,16 @@ func TestSIWCEligibilityRejectionHasNeutralSafeDiagnostic(t *testing.T) {
 		{"semantic", 403, `{"error":{"message":"User is not eligible for subscription sharing."}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
-			a := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{OpenAISIWCEnabledKey: true}, Status: StatusActive, Schedulable: true}
-			svc := &OpenAIGatewayService{cfg: &config.Config{}}
-			svc.cfg.Gateway.LogUpstreamErrorBody = true
-			err := svc.handleErrorResponsePassthrough(context.Background(), &http.Response{StatusCode: tc.status, Header: make(http.Header)}, c, a, []byte(`{"input":"private prompt"}`), []byte(tc.body))
+			recorder, c, a, err := forwardSIWCEligibilityTest(t, tc.status, tc.body)
 			require.ErrorContains(t, err, "subscription_sharing_user_not_eligible")
 			require.Equal(t, 502, recorder.Code)
 			require.Equal(t, "subscription_sharing_user_not_eligible", gjsonString(recorder.Body.Bytes(), "error", "code"))
 			raw, _ := c.Get(OpsUpstreamErrorsKey)
 			encoded, err := json.Marshal(raw)
 			require.NoError(t, err)
+			require.Contains(t, string(encoded), "siwc_eligibility")
+			require.Contains(t, string(encoded), "fixture-siwc-request")
+			require.Empty(t, c.GetString(OpsUpstreamErrorDetailKey))
 			for _, text := range []string{recorder.Body.String(), string(encoded)} {
 				require.NotContains(t, text, "private")
 				require.NotContains(t, text, "风控")
@@ -118,10 +122,31 @@ func TestSIWCEligibilityRejectionHasNeutralSafeDiagnostic(t *testing.T) {
 			}
 			require.Equal(t, StatusActive, a.Status)
 			require.True(t, a.Schedulable)
-			require.False(t, shouldFailoverOpenAIPassthroughResponse(a, tc.status, []byte(tc.body)))
 		})
 	}
 }
+
+func forwardSIWCEligibilityTest(t *testing.T, status int, response string) (*httptest.ResponseRecorder, *gin.Context, *Account, error) {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(t.Context())
+	account := &Account{ID: 42, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{OpenAISIWCEnabledKey: true}, Status: StatusActive, Schedulable: true}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"X-Request-Id": {"fixture-siwc-request"}},
+		Body:       io.NopCloser(strings.NewReader(response)),
+	}}
+	gateway := openAIClientToolsTestService(upstream)
+	gateway.cfg.Gateway.LogUpstreamErrorBody = true
+	gateway.SetOpenAISIWCGatewayCredentials(siwcTestCredentialProvider(func(context.Context, *Account) (OpenAISIWCGatewayGrant, error) {
+		return OpenAISIWCGatewayGrant{AccessToken: "fixture-grant"}, nil
+	}))
+	_, err := gateway.Forward(t.Context(), c, account, []byte(`{"model":"gpt-5.4","input":"private prompt","stream":true}`))
+	require.Len(t, upstream.requests, 1)
+	return recorder, c, account, err
+}
+
 func gjsonString(raw []byte, keys ...string) string {
 	var v map[string]any
 	_ = json.Unmarshal(raw, &v)
@@ -271,13 +296,10 @@ func TestSIWCEligibilityDoesNotInferFromStatusOrArbitraryText(t *testing.T) {
 		{401, `{"error":{"code":"subscription_sharing_user_not_eligible"}}`},
 	} {
 		t.Run(tc.body, func(t *testing.T) {
-			recorder := httptest.NewRecorder()
-			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
-			a := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{OpenAISIWCEnabledKey: true}}
-			err := (&OpenAIGatewayService{}).handleErrorResponsePassthrough(context.Background(), &http.Response{StatusCode: tc.status, Header: make(http.Header)}, c, a, nil, []byte(tc.body))
+			recorder, _, a, err := forwardSIWCEligibilityTest(t, tc.status, tc.body)
 			require.Error(t, err)
-			require.Empty(t, gjsonString(recorder.Body.Bytes(), "error", "code"))
+			require.False(t, isSIWCEligibilityRejection(a, tc.status, []byte(tc.body)))
+			require.NotEqual(t, siwcNotEligibleCode, gjsonString(recorder.Body.Bytes(), "error", "code"))
 		})
 	}
 }
