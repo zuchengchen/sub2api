@@ -16,8 +16,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const OpenAISIWCEnabledKey = "openai_siwc"
-
 type OpenAISIWCOAuthRepository interface {
 	SIWCRegistration(context.Context, int64, string) (string, string, error)
 	GetSIWCCredentials(context.Context, int64) (string, error)
@@ -46,10 +44,6 @@ type OpenAISIWCStatus struct {
 	Enabled   bool                   `json:"enabled"`
 	Task      *OpenAIOAuthReauthTask `json:"task,omitempty"`
 	ExpiresAt int64                  `json:"expires_at,omitempty"`
-}
-
-func (a *Account) IsSIWCEnabled() bool {
-	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeOAuth && !a.IsShadow() && !a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() && a.Extra[OpenAISIWCEnabledKey] == true
 }
 
 func (s *OpenAIOAuthReauthService) siwcRepository() (OpenAISIWCOAuthRepository, error) {
