@@ -47,6 +47,9 @@ func RegisterAdminRoutes(
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
+		if h.Admin.SIWC != nil {
+			h.Admin.SIWC.Register(admin)
+		}
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)

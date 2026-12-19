@@ -68,6 +68,7 @@ const DefaultUpstreamResponseReadMaxBytes int64 = 128 * 1024 * 1024
 const DefaultModelsListReadMaxBytes int64 = 8 * 1024 * 1024
 
 type Config struct {
+	SIWC                     SIWCConfig                     `mapstructure:"siwc"`
 	Server                   ServerConfig                   `mapstructure:"server"`
 	Log                      LogConfig                      `mapstructure:"log"`
 	CORS                     CORSConfig                     `mapstructure:"cors"`
@@ -2482,6 +2483,7 @@ func setDefaults() {
 
 	// TOTP
 	viper.SetDefault("totp.encryption_key", "")
+	viper.SetDefault("siwc.owner_user_id", int64(0))
 
 	// Default
 	// Admin credentials are created via the setup flow (web wizard / CLI / AUTO_SETUP).
@@ -2935,6 +2937,9 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if err := c.validateSIWC(); err != nil {
+		return err
+	}
 	switch strings.TrimSpace(os.Getenv("SUB2API_CODEX_NATIVE_TLS_PROFILE")) {
 	case "", "openssl36", "openssl35-gnu":
 	default:

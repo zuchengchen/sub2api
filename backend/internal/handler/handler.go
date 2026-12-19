@@ -1,9 +1,13 @@
 package handler
 
-import "github.com/Wei-Shaw/sub2api/internal/handler/admin"
+import (
+	"github.com/Wei-Shaw/sub2api/internal/handler/admin"
+	"github.com/Wei-Shaw/sub2api/internal/siwc"
+)
 
 // AdminHandlers contains all admin-related HTTP handlers
 type AdminHandlers struct {
+	SIWC                   *siwc.Handler
 	Dashboard              *admin.DashboardHandler
 	User                   *admin.UserHandler
 	Group                  *admin.GroupHandler

@@ -50,6 +50,7 @@ func TestPgDumperHoldsMigrationLockThroughReaderClose(t *testing.T) {
 	dumper, createdMock := newTestPgDumper(t, func(ctx context.Context, name string, args ...string) *exec.Cmd {
 		commandCreated = true
 		require.Equal(t, "pg_dump", name)
+		require.Contains(t, args, "--exclude-table-data=public.openai_siwc_grants")
 		require.Contains(t, args, "--clean")
 		require.NoError(t, mock.ExpectationsWereMet(), "migration lock must be acquired before pg_dump is created")
 		return exec.CommandContext(ctx, "sh", "-c", "printf backup-data")
