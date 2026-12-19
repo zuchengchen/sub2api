@@ -1348,6 +1348,7 @@ export interface GrokModelDiagnostics {
 
 export interface Account {
   id: number
+  parent_account_id?: number | null
   name: string
   notes?: string | null
   platform: AccountPlatform
