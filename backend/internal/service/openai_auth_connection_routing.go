@@ -9,6 +9,7 @@ import (
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/gin-gonic/gin"
 )
 
@@ -285,6 +286,9 @@ func (s *OpenAIOAuthReauthService) ValidateAuthConnectionSend(ctx context.Contex
 		return err
 	}
 	if c.Revision != a.AuthConnectionRevision || c.Status != "active" || (c.RefreshState != "" && c.RefreshState != "idle") || len(c.Capabilities) == 0 || c.CooldownUntil != nil && time.Now().Before(*c.CooldownUntil) {
+		return connectionChanged()
+	}
+	if a.usesManagedBPS() && (c.Kind != "bps" || c.ClientID != openai.ExcelClientID || !c.IdentityVerified || c.Workspace == "" || c.Workspace != a.GetChatGPTAccountID()) {
 		return connectionChanged()
 	}
 	return nil

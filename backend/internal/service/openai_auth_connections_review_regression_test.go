@@ -57,6 +57,9 @@ func TestBPSAuthorizationMustBeSelectedForInference(t *testing.T) {
 	require.Equal(t, "selected-bps-access", selected.GetOpenAIAccessToken())
 	require.Equal(t, record.Workspace, selected.GetChatGPTAccountID())
 	require.Empty(t, selected.GetCredential("api_key"))
+	require.NoError(t, auth.ValidateAuthConnectionSend(ctx, selected))
+	selected.Credentials["chatgpt_account_id"] = "wrong-workspace"
+	require.Error(t, auth.ValidateAuthConnectionSend(ctx, selected))
 	_, _, err = gateway.GetAccessToken(ctx, selected)
 	require.ErrorContains(t, err, "own Responses transport")
 }
