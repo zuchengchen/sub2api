@@ -46,6 +46,14 @@ to return to the previous account route. Revocation affects the chosen
 connection. If remote revocation cannot be confirmed, disconnect the
 corresponding app in ChatGPT Settings.
 
+To use Excel BPS, create a **BPS** connection in the same panel, complete
+browser authorization with the intended workspace, then select that connection.
+Use **Single proxy** for the account when authorizing and refreshing the
+connection. Only explicitly selected managed BPS connections serve inference.
+Call `POST /v1/responses` with an ordinary API Key in a group that can schedule
+the account. Chat Completions, Messages, the compact endpoint, and dedicated
+image endpoints require a connection that supports those endpoints.
+
 ## Release and rollback
 
 Install the embedded server and its matching reauthorization Worker from the

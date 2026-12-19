@@ -1425,7 +1425,7 @@ func isCodexOAuthAccount(a *Account) bool {
 // cli-chat-proxy 报 "version (none)" 426)。Codex 保真仅适用 openai(或
 // platform 缺省视为 openai 的 legacy 账号);其余 OAuth 平台一律排除。
 func (a *Account) UsesOpenAICodexProtocol() bool {
-	if a == nil || a.IsSIWCEnabled() {
+	if a == nil || a.IsSIWCEnabled() || a.usesManagedBPS() {
 		return false
 	}
 	switch a.Platform {
