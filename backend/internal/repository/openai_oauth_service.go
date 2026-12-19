@@ -170,13 +170,13 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 func (s *openaiOAuthService) requestExcelOAuthToken(ctx context.Context, proxyURL string, form url.Values) (*openai.TokenResponse, error) {
 	client, err := getSharedReqClient(reqClientOptions{ProxyURL: proxyURL, Timeout: 120 * time.Second})
 	if err != nil {
-		return nil, infraerrors.BadGateway("OPENAI_OAUTH_CLIENT_INIT_FAILED", "Excel OAuth transport is unavailable")
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "Excel OAuth transport is unavailable")
 	}
 	var token openai.TokenResponse
 	resp, err := client.R().SetContext(ctx).SetFormDataFromValues(form).SetSuccessResult(&token).
 		Post(s.tokenURLForClient(openai.ExcelClientID))
 	if err != nil || resp == nil {
-		return nil, infraerrors.BadGateway("OPENAI_OAUTH_REQUEST_FAILED", "Excel OAuth request failed")
+		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_REQUEST_FAILED", "Excel OAuth request failed")
 	}
 	if !resp.IsSuccessState() {
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED", "Excel OAuth exchange failed: status %d", resp.StatusCode)

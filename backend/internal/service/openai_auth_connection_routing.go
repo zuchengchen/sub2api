@@ -143,6 +143,9 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 	if chosen == nil {
 		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_NOT_CAPABLE", "No authorized connection supports this endpoint; select or authorize an appropriate connection")
 	}
+	if chosen.Kind == "bps" {
+		return nil, infraerrors.BadRequest("OPENAI_CONNECTION_NOT_CAPABLE", "Excel/BPS inference is unavailable")
+	}
 	if _, err = s.excelOAuthReauth.ConnectionAccessToken(ctx, account.ID, chosen.ID); err != nil {
 		return nil, err
 	}

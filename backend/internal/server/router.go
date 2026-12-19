@@ -133,7 +133,10 @@ func registerRoutes(
 	routes.RegisterUserRoutes(v1, h, jwtAuth, auditLog, settingService, panelRateLimiter)
 	routes.RegisterModelPlazaRoutes(v1, h, optionalJWTAuth, settingService, panelRateLimiter)
 	routes.RegisterAdminRoutes(v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter)
-	privateSIWC := h.Admin.SIWC.GatewayMiddlewares(gin.HandlerFunc(adminAuth), middleware2.AdminComplianceGuard(settingService))
+	var privateSIWC []gin.HandlerFunc
+	if h.Admin.OpenAIOAuthReauth == nil {
+		privateSIWC = h.Admin.SIWC.GatewayMiddlewares(gin.HandlerFunc(adminAuth), middleware2.AdminComplianceGuard(settingService))
+	}
 	routes.RegisterGatewayRoutes(r, h, apiKeyAuth, apiKeyService, subscriptionService, opsService, settingService, compositeResolver, cfg, privateSIWC...)
 	routes.RegisterPaymentRoutes(v1, h.Payment, h.PaymentWebhook, h.Admin.Payment, jwtAuth, adminAuth, auditLog, settingService, panelRateLimiter, redisClient)
 

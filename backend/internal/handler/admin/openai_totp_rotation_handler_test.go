@@ -18,7 +18,7 @@ func TestTOTPRotationAdminEndpointsRejectScopedAdminKeysAndDisableCaching(t *tes
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodPost, "/accounts/42", strings.NewReader("{}"))
-		c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{KeyID: 1}))
+		c.Request = c.Request.WithContext(adminaccess.WithPrincipal(c.Request.Context(), &adminaccess.Principal{KeyID: "scoped-test"}))
 		endpoint(c)
 		require.Equal(t, 403, recorder.Code)
 		require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
