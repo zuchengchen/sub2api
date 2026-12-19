@@ -1181,7 +1181,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// A read-only intelligent test can run with a prepared identity. Only the
 	// ordinary connection test may attest to this account's stored credential.
 	var refreshAPI *OAuthRefreshAPI
-	if intelligentContext(ctx) == nil && s.openaiGatewayService != nil && s.openaiGatewayService.openAITokenProvider != nil {
+	if account.AuthConnectionID == "" && intelligentContext(ctx) == nil && s.openaiGatewayService != nil && s.openaiGatewayService.openAITokenProvider != nil {
 		refreshAPI = s.openaiGatewayService.openAITokenProvider.refreshAPI
 	}
 	rejection := refreshAPI.openAIRejectionForAccount(account)
@@ -1213,7 +1213,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		if resp.StatusCode == http.StatusTooManyRequests {
 			s.reconcileOpenAI429State(ctx, account, req, resp, body)
 		}
-		if isOpenAIUnauthorizedError(resp.StatusCode, body) {
+		if account.AuthConnectionID == "" && isOpenAIUnauthorizedError(resp.StatusCode, body) {
 			refreshAPI.rejectVerifiedOpenAIAccess(account, sentAuthorization)
 			if s.accountRepo != nil {
 				errMsg := fmt.Sprintf("Authentication failed (401): %s", string(body))

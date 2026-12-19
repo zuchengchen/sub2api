@@ -475,6 +475,17 @@ func (s *AccountTestService) doOpenAIAccountTestUpstream(
 	account *Account,
 	useTLSFallback bool,
 ) (*http.Response, error) {
+	if err := account.ValidateInitialProxy(); err != nil {
+		return nil, err
+	}
+	if account.RequireInitialProxy() {
+		proxyURL = account.Proxy.URL()
+	}
+	if gateway := s.openaiGatewayService; gateway != nil && gateway.excelOAuthReauth != nil {
+		if err := gateway.excelOAuthReauth.validateAuthConnectionPolicy(request.Context(), account); err != nil {
+			return nil, err
+		}
+	}
 	if account != nil && account.AuthConnectionID != "" {
 		if s.openaiGatewayService == nil {
 			return nil, fmt.Errorf("authorization connection service unavailable")
