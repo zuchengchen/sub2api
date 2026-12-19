@@ -198,6 +198,7 @@ type OpenAIOAuthReauthService struct {
 	credentialUpdater       OpenAIOAuthReauthCredentialUpdater
 	oauth                   *OpenAIOAuthService
 	siwcSessionStore        *redissession.Store
+	siwcTokenCache          OpenAITokenCache
 	encryptor               SecretEncryptor
 	encryptionKeyConfigured bool
 	tokenCacheInvalidator   TokenCacheInvalidator

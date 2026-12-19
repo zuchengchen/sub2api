@@ -1937,7 +1937,11 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 
 	proxyURL := ""
 	if fresh && account.OpenAIRequestProxyEnabled() {
-		proxyURL, err = resolveOpenAIMaintenanceProxy(ctx, account, s.proxyRepo)
+		var proxies ProxyRepository
+		if s.excelOAuthReauth != nil && s.excelOAuthReauth.oauth != nil {
+			proxies = s.excelOAuthReauth.oauth.proxyRepo
+		}
+		proxyURL, err = resolveOpenAIMaintenanceProxy(ctx, account, proxies)
 		if err != nil {
 			return nil, err
 		}

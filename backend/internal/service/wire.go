@@ -188,6 +188,7 @@ func ProvideOpenAIOAuthReauthService(
 	buildInfo BuildInfo,
 	settings SettingRepository,
 	redisClient *redis.Client,
+	tokenCache OpenAITokenCache,
 ) *OpenAIOAuthReauthService {
 	credentialUpdater, _ := accountRepo.(OpenAIOAuthReauthCredentialUpdater)
 	svc := NewOpenAIOAuthReauthService(repo, adminService, credentialUpdater, openaiOAuthService, secretEncryptor, cfg != nil && cfg.Totp.EncryptionKeyConfigured, tokenCacheInvalidator, runtimeBlocker)
@@ -196,6 +197,7 @@ func ProvideOpenAIOAuthReauthService(
 	}
 	svc.SetSessionExportRepository(sessionExportRepo)
 	svc.settings = settings
+	svc.siwcTokenCache = tokenCache
 	if admin, ok := adminService.(*adminServiceImpl); ok {
 		admin.excelOAuthReauth = svc
 	}

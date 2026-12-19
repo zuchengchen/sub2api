@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net/http"
 	"strings"
 	"time"
 
@@ -178,7 +177,7 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 	}
 	out.Extra = shallowCopyMap(account.Extra)
 	for key := range out.Extra {
-		if IsOpenAICodexTicketPrivateExtraKey(key) || strings.HasPrefix(key, "codex_harvest") || key == OpenAICodexSkipHarvestExtraKey {
+		if IsOpenAICodexTicketPrivateExtraKey(key) || strings.HasPrefix(key, "codex_harvest") || key == "codex_skip_harvest" {
 			delete(out.Extra, key)
 		}
 	}
@@ -204,13 +203,6 @@ func (s *OpenAIGatewayService) prepareAuthConnection(ctx context.Context, c *gin
 		out.Credentials["base_url"] = "https://api.openai.com"
 	} else {
 		out.Type = AccountTypeOAuth
-	}
-	if s.openAICodexTicketBlocksAccount(&out, model) {
-		return nil, denyOpenAITicket()
-	}
-	route, _ := ctx.Value(mediaRouteKey{}).(*mediaRoute)
-	if !route.allows(&out, model) {
-		return nil, &UpstreamFailoverError{StatusCode: http.StatusBadRequest, ClientStatusCode: http.StatusBadRequest, ClientMessage: "This authorization connection does not support the requested media", Stage: GatewayFailureStageRequestCompatibility, Scope: GatewayFailureScopeRequest, Reason: OpenAIResponsesToolsUnsupportedReason, NextAccountAction: NextAccountRetry}
 	}
 	if c != nil {
 		c.Set("openai_auth_connection_id", chosen.ID)
@@ -312,11 +304,4 @@ func (s *OpenAIOAuthReauthService) validateAuthConnectionPolicy(ctx context.Cont
 		return infraerrors.Conflict("OPENAI_CONNECTION_SELECTION_CHANGED", "Managed routing was disabled; start a new request")
 	}
 	return nil
-}
-
-func (s *OpenAIGatewayService) attributeRegionalConnectionResult(ctx context.Context, c *gin.Context, account *Account, result *OpenAIForwardResult) {
-	if result == nil || !result.RegionalMetered || result.AuthConnectionID == "" || s.excelOAuthReauth == nil || account == nil {
-		return
-	}
-	s.excelOAuthReauth.recordConnectionUsage(ctx, account.ID, getAPIKeyIDFromContext(c), result.AuthConnectionID, resolveUsageBillingRequestID(ctx, result.RequestID))
 }

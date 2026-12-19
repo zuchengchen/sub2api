@@ -502,7 +502,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
-	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, responsesBody)
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, c, account, responsesBody)
 	if siwcErr != nil {
 		return nil, siwcErr
 	}

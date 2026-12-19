@@ -61,7 +61,7 @@ func openaiSIWCFromContext(ctx context.Context) *openaiSIWCRequest {
 	return request
 }
 
-func (s *OpenAIGatewayService) beginOpenAISIWCGatewayRequest(ctx context.Context, account *Account, body []byte) (context.Context, func(), error) {
+func (s *OpenAIGatewayService) beginOpenAISIWCGatewayRequest(ctx context.Context, c *gin.Context, account *Account, body []byte) (context.Context, func(), error) {
 	noop := func() {}
 	if !account.IsSIWCEnabled() {
 		return ctx, noop, nil
@@ -79,13 +79,20 @@ func (s *OpenAIGatewayService) beginOpenAISIWCGatewayRequest(ctx context.Context
 	if s.siwcGatewayCredentials == nil {
 		return ctx, noop, errOpenAISIWCGrantUnavailable
 	}
-	grant, err := s.siwcGatewayCredentials.AcquireOpenAISIWCGatewayGrant(ctx, account)
+	ctx, releaseProxy, err := s.beginOpenAIRequestProxy(ctx, c, account)
 	if err != nil {
 		return ctx, noop, err
 	}
-	release := grant.Release
-	if release == nil {
-		release = noop
+	grant, err := s.siwcGatewayCredentials.AcquireOpenAISIWCGatewayGrant(ctx, account)
+	if err != nil {
+		releaseProxy()
+		return ctx, noop, err
+	}
+	release := func() {
+		defer releaseProxy()
+		if grant.Release != nil {
+			grant.Release()
+		}
 	}
 	if grant.AccessToken == "" {
 		release()
@@ -171,8 +178,22 @@ func (s *OpenAIGatewayService) sendOpenAISIWCGatewayRequest(req *http.Request, a
 	if err := s.fenceAuthConnectionEgress(req.Context(), req, account); err != nil {
 		return nil, err
 	}
+	route, hasRoute := openAIRequestProxyFromContext(req.Context(), account.ID)
+	if hasRoute {
+		if _, err := ValidateOpenAIRequestProxyEgress(req.Context(), account.ID, attempt.grant.ProxyURL); err != nil {
+			return nil, err
+		}
+		bound, err := route.bind(req)
+		if err != nil {
+			return nil, err
+		}
+		req = bound
+	}
 	sent := req.Clone(req.Context())
 	resp, err := s.httpUpstream.Do(req, attempt.grant.ProxyURL, account.ID, account.Concurrency)
+	if hasRoute {
+		route.complete(sent.Context(), resp, err, nil)
+	}
 	if err == nil && resp != nil && attempt.grant.Rejected != nil &&
 		sameOpenAIResponsesAuthAttempt(sent, resp.Request, sent.Header.Get("Authorization")) &&
 		isOpenAIHTTPAuthRejectionForRequest(sent, resp) {

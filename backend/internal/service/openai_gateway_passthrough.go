@@ -379,7 +379,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	}
 
 	// Get access token
-	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, body)
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, c, account, body)
 	if siwcErr != nil {
 		return nil, siwcErr
 	}

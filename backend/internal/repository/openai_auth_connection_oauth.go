@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -14,7 +15,7 @@ import (
 // All OAuth registrations retain their actual client. Signing keys are fetched
 // before spending a one-time code or rotating refresh token.
 func (s *openaiOAuthService) ConnectionToken(ctx context.Context, form url.Values, proxy, nonce, kind string) (*openai.TokenResponse, *openai.SIWCIdentity, error) {
-	client, err := createOpenAIReqClient(proxy)
+	client, err := getSharedReqClient(reqClientOptions{ProxyURL: proxy, Timeout: 120 * time.Second})
 	if err != nil {
 		return nil, nil, &service.OpenAIConnectionTokenError{Outcome: "not_sent"}
 	}
@@ -93,7 +94,7 @@ func (s *openaiOAuthService) RevokeConnectionToken(ctx context.Context, token, c
 	if token == "" || clientID == "" {
 		return errors.New("renewable session is unavailable")
 	}
-	client, err := createOpenAIReqClient(proxy)
+	client, err := getSharedReqClient(reqClientOptions{ProxyURL: proxy, Timeout: 120 * time.Second})
 	if err != nil {
 		return errors.New("revocation proxy unavailable")
 	}

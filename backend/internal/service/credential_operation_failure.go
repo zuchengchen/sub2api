@@ -13,6 +13,13 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
+// Re-login preserves the current account admission and degradation state when
+// applying worker credentials from an earlier account snapshot.
+const (
+	OpenAITwoFAAdmissionExtraKey   = "openai_two_fa_admission"
+	OAuthDegradationActionExtraKey = "oauth_degradation_action"
+)
+
 // CredentialOperationFailure is a projection of one persisted operation, never
 // of the account's current status. Every string is an allowlisted enum.
 type CredentialOperationFailure struct {

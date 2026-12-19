@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -136,6 +137,42 @@ func TestCollectionResumesAcrossTasksAndRestart(t *testing.T) {
 	node, _, err := c.Next(context.Background(), 0)
 	require.NoError(t, err)
 	require.Equal(t, "node-0000", node, "wrap only after traversing the pool")
+}
+
+type collectionTestListener struct {
+	net.Listener
+	port   int
+	closed bool
+}
+
+func (l *collectionTestListener) Addr() net.Addr { return &net.TCPAddr{Port: l.port} }
+func (l *collectionTestListener) Close() error {
+	l.closed = true
+	return nil
+}
+
+func TestReserveCollectionListenerSkipsFixedPortRanges(t *testing.T) {
+	fixed := &collectionTestListener{port: collectPort}
+	first := &collectionTestListener{port: bpsPortBase}
+	last := &collectionTestListener{port: bpsPortBase + bpsMaxNodes - 1}
+	available := &collectionTestListener{port: bpsPortBase + bpsMaxNodes}
+	static := &collectionTestListener{port: staticNodePortStart}
+	candidates := []net.Listener{fixed, first, last, static, available}
+	listen := func(context.Context, string, string) (net.Listener, error) {
+		require.NotEmpty(t, candidates)
+		listener := candidates[0]
+		candidates = candidates[1:]
+		return listener, nil
+	}
+	listener, port, err := reserveCollectionListener(context.Background(), listen)
+	require.NoError(t, err)
+	require.Same(t, available, listener)
+	require.Equal(t, available.port, port)
+	require.True(t, fixed.closed)
+	require.True(t, first.closed)
+	require.True(t, last.closed)
+	require.True(t, static.closed)
+	require.False(t, available.closed)
 }
 
 func TestCollectionProvisionsRequestedLanesAndRestoresConfig(t *testing.T) {

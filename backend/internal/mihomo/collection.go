@@ -124,17 +124,14 @@ func (c *Collection) extend(ctx context.Context, snapshot saved) error {
 			_ = listener.Close()
 		}
 	}()
+	var listen net.ListenConfig
 	for lane := defaultCollectLanes; lane < len(c.ports); lane++ {
-		listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+		listener, port, err := reserveCollectionListener(ctx, listen.Listen)
 		if err != nil {
-			return errors.New("cannot allocate parallel collection ports")
+			return err
 		}
 		reservations = append(reservations, listener)
-		address, ok := listener.Addr().(*net.TCPAddr)
-		if !ok {
-			return errors.New("invalid parallel collection listener address")
-		}
-		c.ports[lane] = address.Port
+		c.ports[lane] = port
 	}
 	config, err := c.m.collectionConfig(snapshot, c.ports)
 	if err != nil {
@@ -149,6 +146,31 @@ func (c *Collection) extend(ctx context.Context, snapshot saved) error {
 		return errors.New("cannot provision parallel collection listeners")
 	}
 	return nil
+}
+
+// A kernel config reserves fixed listener ranges even when those ports are
+// not bound. Keep ephemeral lanes out of those ranges before rendering it.
+func reserveCollectionListener(ctx context.Context, listen func(context.Context, string, string) (net.Listener, error)) (net.Listener, int, error) {
+	for range 32 {
+		listener, err := listen(ctx, "tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, 0, errors.New("cannot allocate parallel collection ports")
+		}
+		address, ok := listener.Addr().(*net.TCPAddr)
+		if !ok {
+			_ = listener.Close()
+			return nil, 0, errors.New("invalid parallel collection listener address")
+		}
+		port := address.Port
+		fixedCollection := port >= collectPort && port < collectPort+defaultCollectLanes
+		bps := port >= bpsPortBase && port < bpsPortBase+bpsMaxNodes
+		static := port >= staticNodePortStart && port < staticNodePortEnd
+		if !fixedCollection && !bps && !static {
+			return listener, port, nil
+		}
+		_ = listener.Close()
+	}
+	return nil, 0, errors.New("cannot allocate parallel collection ports")
 }
 
 // Next persists use-once reservations before exposing an exit to a worker.

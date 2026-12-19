@@ -136,10 +136,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if err := s.CheckOpenAIAstraModelPolicy(ctx, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel)); err != nil {
 		return nil, err
 	}
-	account, err := s.prepareAuthConnection(ctx, c, account, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
-	if err != nil {
-		return nil, err
+	projected, selectionErr := s.prepareAuthConnection(ctx, c, account, account, resolveOpenAIForwardModel(account, requestedModel, defaultMappedModel))
+	if selectionErr != nil {
+		return nil, selectionErr
 	}
+	account = projected
 	defer func() {
 		if forwardResult != nil {
 			forwardResult.AuthConnectionID = account.AuthConnectionID
@@ -652,7 +653,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = ollamaCloudClampResponsesMaxOutputTokensBody(account, upstreamModel, responsesBody)
 
 	// 5. Get access token
-	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, account, responsesBody)
+	siwcCtx, releaseSIWC, siwcErr := s.beginOpenAISIWCGatewayRequest(ctx, c, account, responsesBody)
 	if siwcErr != nil {
 		return nil, siwcErr
 	}

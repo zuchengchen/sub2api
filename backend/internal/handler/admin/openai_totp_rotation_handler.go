@@ -4,15 +4,15 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
 func rotationPrivate(c *gin.Context) bool {
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
-	if _, observer := service.ObserverGroupIDs(c.Request.Context()); observer {
+	if adminaccess.FromContext(c.Request.Context()) != nil {
 		response.Forbidden(c, "Administrator access required")
 		return false
 	}
