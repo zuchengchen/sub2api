@@ -120,3 +120,64 @@ func TestSIWCFinalSendFencePreventsUnvalidatedEgress(t *testing.T) {
 	require.Empty(t, upstream.requests)
 	require.False(t, released)
 }
+
+type siwcHTTPResponseTransport struct {
+	HTTPUpstream
+	send func(*http.Request) *http.Response
+}
+
+func (u siwcHTTPResponseTransport) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	return u.send(req), nil
+}
+
+func TestSIWCFinalSendRejectsOnlyAConfirmedGrant401(t *testing.T) {
+	tests := []struct {
+		name, body   string
+		finalRequest func(*http.Request) *http.Request
+		wantRejected bool
+	}{
+		{"confirmed grant", `{"error":{"code":"invalid_token"}}`, func(req *http.Request) *http.Request { return req }, true},
+		{"model permission", `{"error":{"code":"model_not_found","message":"model not found"}}`, func(req *http.Request) *http.Request { return req }, false},
+		{"unverified final request", `{"error":{"code":"invalid_token"}}`, func(*http.Request) *http.Request { return nil }, false},
+		{"different target", `{"error":{"code":"invalid_token"}}`, func(req *http.Request) *http.Request {
+			final := req.Clone(req.Context())
+			final.URL.Path = "/v1/models"
+			return final
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			account := &Account{ID: 22, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Extra: map[string]any{OpenAISIWCEnabledKey: true}}
+			gateway := openAIClientToolsTestService(nil)
+			gateway.httpUpstream = siwcHTTPResponseTransport{send: func(req *http.Request) *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Body:       io.NopCloser(strings.NewReader(tt.body)),
+					Request:    tt.finalRequest(req),
+				}
+			}}
+			rejected := false
+			gateway.SetOpenAISIWCGatewayCredentials(siwcTestCredentialProvider(func(context.Context, *Account) (OpenAISIWCGatewayGrant, error) {
+				return OpenAISIWCGatewayGrant{
+					AccessToken: "fixture-grant",
+					Rejected:    func(context.Context) { rejected = true },
+				}, nil
+			}))
+			body := []byte(`{"model":"gpt-5.4","stream":true,"input":"hello"}`)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			ctx, release, err := gateway.beginOpenAISIWCGatewayRequest(t.Context(), account, body)
+			require.NoError(t, err)
+			defer release()
+			req, err := buildOpenAISIWCGatewayRequest(ctx, c, account, body, "fixture-grant")
+			require.NoError(t, err)
+			resp, err := gateway.sendOpenAISIWCGatewayRequest(req, account, true, "gpt-5.4")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			original, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, tt.body, string(original))
+			require.Equal(t, tt.wantRejected, rejected)
+		})
+	}
+}

@@ -42,7 +42,7 @@ func (s *OpenAIGatewayService) SetOpenAISIWCGatewayCredentials(provider OpenAISI
 
 func (a *Account) IsSIWCEnabled() bool {
 	return a != nil && a.Platform == PlatformOpenAI && a.Type == AccountTypeOAuth &&
-		!a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() &&
+		!a.IsShadow() && !a.IsOpenAIPersonalAccessToken() && !a.IsOpenAIAgentIdentity() &&
 		a.Extra[OpenAISIWCEnabledKey] == true
 }
 
