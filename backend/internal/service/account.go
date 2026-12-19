@@ -23,6 +23,9 @@ import (
 )
 
 type Account struct {
+	AuthConnectionID        string
+	AuthConnectionRevision  int64
+	ParentAccountID         *int64
 	ID                      int64
 	Name                    string
 	Notes                   *string
@@ -85,6 +88,10 @@ type Account struct {
 	headerOverrideCacheRawLen         int
 	headerOverrideCacheRawSig         uint64
 }
+
+func (a *Account) IsShadow() bool { return a != nil && a.ParentAccountID != nil }
+
+func (a *Account) IsCredentialShadow() bool { return a.IsShadow() }
 
 type OpenAIEndpointCapability string
 
@@ -1924,6 +1931,12 @@ func (a *Account) GetOpenAISessionID() string {
 }
 
 func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapability) bool {
+	if a.HasManagedOpenAIConnections() && a.AuthConnectionID == "" {
+		return a.managedConnectionSupports(string(capability))
+	}
+	if validateOpenAIConnectionKind(a) != nil {
+		return false
+	}
 	if a == nil {
 		return false
 	}
