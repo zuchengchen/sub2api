@@ -1772,10 +1772,16 @@ func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, d
 		q.Set("client_version", codextransport.Version)
 		req.URL.RawQuery = q.Encode()
 	}
-	resp, err := decision.OpenHTTP(req.Context(), codextransport.Request{
+	// Preserve late metering after a downstream disconnect, but keep the
+	// same total drain budget as the Go transport, including the header
+	// wait. Only this attempt owns the child context. Fallback and Live
+	// still use the original request after this attempt releases it.
+	attempt, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), s.upstreamDrainTimeout())
+	resp, err := decision.OpenHTTP(attempt, codextransport.Request{
 		URL: req.URL.String(), Method: req.Method, Headers: headers, Proxy: proxy, TimeoutMS: timeout.Milliseconds(),
 	}, body, fresh)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	// Live stores this exact header snapshot for the later sideband handshake.
@@ -1787,6 +1793,7 @@ func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, d
 	}
 	resp.Request = codextransport.MarkResponse(sent)
 	decompressResponseBody(resp)
+	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
 	return resp, nil
 }
 
