@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 )
@@ -287,7 +288,7 @@ var errCodexRefreshAlreadyClaimed = errors.New("refresh already pending or uncon
 
 // Never evict unconfirmed grants to make room for new ones. Unconfirmed
 // credentials must be reconciled with their owner before they can be reused.
-const maxCodexRefreshGrants = 65536
+const maxCodexRefreshGrants = codextransport.MaxRefreshClaims
 
 func (s *OpenAIOAuthService) claimCodexRefresh(key [sha256.Size]byte) bool {
 	s.codexRefreshMu.Lock()
@@ -302,6 +303,12 @@ func (s *OpenAIOAuthService) claimCodexRefresh(key [sha256.Size]byte) bool {
 	return true
 }
 
+func (s *OpenAIOAuthService) releaseCodexRefresh(key [sha256.Size]byte) {
+	s.codexRefreshMu.Lock()
+	delete(s.codexRefreshGrants, key)
+	s.codexRefreshMu.Unlock()
+}
+
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
 	// Account locks serialize stored-account refreshes, but another waiter
@@ -312,17 +319,27 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 	guarded := (client == "" || client == openai.ClientID) && refreshToken != "" &&
 		(CodexAuxiliaryAccountFromContext(ctx) > 0 || CodexRefreshImportFromContext(ctx))
 	var key [sha256.Size]byte
+	var claim codextransport.RefreshClaim
 	if guarded {
 		key = sha256.Sum256([]byte(refreshToken))
 		if !s.claimCodexRefresh(key) {
 			return nil, errors.Join(ErrCodexOAuthDeliveryUnknown, errCodexRefreshAlreadyClaimed)
 		}
+		var acquired bool
+		claim, acquired = codextransport.ClaimRefresh(ctx, key)
+		if !acquired {
+			s.releaseCodexRefresh(key)
+			return nil, errors.Join(ErrCodexOAuthDeliveryUnknown, errCodexRefreshAlreadyClaimed)
+		}
 	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if guarded && !errors.Is(err, ErrCodexOAuthDeliveryUnknown) {
-		s.codexRefreshMu.Lock()
-		delete(s.codexRefreshGrants, key)
-		s.codexRefreshMu.Unlock()
+		if claim.Resolve() {
+			s.releaseCodexRefresh(key)
+		} else {
+			// A successful rotation still needs to be persisted by the caller.
+			slog.Warn("codex_refresh_claim_cleanup_unconfirmed")
+		}
 	}
 	if err != nil {
 		return nil, err

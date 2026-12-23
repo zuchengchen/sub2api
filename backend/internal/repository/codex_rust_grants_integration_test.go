@@ -17,6 +17,8 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,6 +76,18 @@ func testRustGrantConsumption(t *testing.T, owner, failure string) {
 	svc := service.NewOpenAIOAuthService(nil, &openaiOAuthService{tokenURL: srv.URL + auxGrant})
 	defer svc.Stop()
 	login := owner == "login"
+	// Recreate both the client and OAuth owner in the import cases. The
+	// other cases independently check the original process-local guard.
+	reconnect := func(t *testing.T) {}
+	if owner == "import" {
+		store := miniredis.RunT(t)
+		reconnect = func(t *testing.T) {
+			client := redis.NewClient(&redis.Options{Addr: store.Addr(), MaxRetries: -1})
+			t.Cleanup(func() { _ = client.Close() })
+			codextransport.UseSessionStore(client)
+			require.True(t, codextransport.SessionStoreEnabled())
+		}
+	}
 	grant := failure + "-synthetic"
 	const replacement = "replacement-synthetic"
 	loginInput := func(code string) *service.OpenAIExchangeCodeInput {
@@ -138,6 +152,7 @@ func testRustGrantConsumption(t *testing.T, owner, failure string) {
 	}
 	if !t.Run("unknown", func(t *testing.T) {
 		startAuxRustWorker(t, ca)
+		reconnect(t)
 		before := codextransport.Snapshot(t.Context())
 		require.True(t, before.Healthy)
 		ctx, cancel := context.WithTimeout(t.Context(), auxRustDeadline)
@@ -195,10 +210,14 @@ func testRustGrantConsumption(t *testing.T, owner, failure string) {
 		return
 	}
 
-	// The first worker has exited. Keep the same Go OAuth service and restart
-	// only the isolated transport. Never infer persistence across Go restarts.
+	// The first worker has exited. No test may reuse its socket or server.
 	t.Run("replacement", func(t *testing.T) {
 		startAuxRustWorker(t, ca)
+		reconnect(t)
+		if owner == "import" {
+			svc = service.NewOpenAIOAuthService(nil, &openaiOAuthService{tokenURL: srv.URL + auxGrant})
+			defer svc.Stop()
+		}
 		before := codextransport.Snapshot(t.Context())
 		ctx, cancel := context.WithTimeout(t.Context(), auxRustDeadline)
 		defer cancel()
