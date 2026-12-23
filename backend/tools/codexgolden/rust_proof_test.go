@@ -12,6 +12,33 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 )
 
+func TestRustProofRejectsErrorAfterCompletion(t *testing.T) {
+	var frames bytes.Buffer
+	add := func(tag byte, body string) {
+		t.Helper()
+		if err := rustSendFrame(&frames, tag, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add('H', `{"v":1,"status":101,"version":"0.177.3","protocol":"HTTP/1.1","build":"codex-transport/0.1.0"}`)
+	add('W', "")
+	add('T', `{"type":"response.completed","note":"E"}`)
+	ok := bytes.Clone(frames.Bytes())
+	var good rustIPCExchange
+	var dst bytes.Buffer
+	if err := good.forwardResults(bytes.NewReader(ok), &dst); err != nil || !bytes.Equal(dst.Bytes(), ok) {
+		t.Fatal("clean IPC shutdown did not preserve the exchange", err)
+	}
+	add('E', `{"code":"sensitive-test-value","unsent":false}`)
+	var bad rustIPCExchange
+	dst.Reset()
+	err := bad.forwardResults(&frames, &dst)
+	if err == nil || !strings.Contains(err.Error(), "error frame after 3") ||
+		strings.Contains(err.Error(), "sensitive-test-value") || !bytes.Equal(dst.Bytes(), ok) {
+		t.Fatal("late error was accepted, leaked or forwarded")
+	}
+}
+
 func TestRustProofControlAndTruncation(t *testing.T) {
 	good := []byte(`{
  "v":1,"status":200,"headers":[["x-note","0 errors\n--- FAIL: test"]],"version":"0.177.3",

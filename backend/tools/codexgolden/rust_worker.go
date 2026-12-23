@@ -234,16 +234,20 @@ func captureRustProbe(bin, expected, out, mode string) ([]map[string]any, rustPr
 	return hellos, proof, nil
 }
 
-func (p *rustProcess) complete(out, name, mode string, rows []record) error {
+func (p *rustProcess) drainIPC() ([]rustIPCExchange, error) {
 	if p.relay == nil {
-		return errors.New("missing private IPC observer")
+		return nil, errors.New("missing private IPC observer")
 	}
 	exchanges, err := p.relay.close()
 	p.relay = nil
-	if err != nil {
-		return err
+	return exchanges, err
+}
+
+func (p *rustProcess) complete(out, name, mode string, rows []record, exchanges []rustIPCExchange) error {
+	if p.relay != nil || len(exchanges) == 0 {
+		return errors.New("missing drained IPC evidence")
 	}
-	if err = os.Setenv(rustSocketEnv, p.path); err != nil {
+	if err := os.Setenv(rustSocketEnv, p.path); err != nil {
 		return err
 	}
 	ids := map[int]bool{}

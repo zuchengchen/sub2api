@@ -330,7 +330,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
 	svc.StopOpenAICodexTicketHarvester()
 	defer svc.CloseOpenAIWSPool()
+	var handlers sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = r
 		c.Set("api_key", &service.APIKey{ID: 1, UserID: 1, User: &service.User{ID: 1}})
@@ -489,8 +492,32 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := os.CopyFS(filepath.Join(out, "driver", sc.Name), os.DirFS(sb.root)); err != nil {
 		return nil, nil, nil, fmt.Errorf("save synthetic driver evidence: %w", err)
 	}
+	var drainErr error
+	if worker != nil {
+		// CLI exit can precede the product's final usage drain. Stop accepting
+		// requests before Wait. Server.Close alone does not join handlers
+		// that already hijacked the downstream socket for WebSocket.
+		done := make(chan struct{})
+		go func() {
+			server.Close()
+			handlers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			drainErr = fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
+		}
+	}
 	svc.CloseOpenAIWSPool()
 	localTransport.CloseIdleConnections()
+	var exchanges []rustIPCExchange
+	if worker != nil && drainErr == nil {
+		// Keep CONNECT and the upstream alive until the worker has observed
+		// the gateway's IPC EOF. A proxy-induced EOF would create a real E
+		// on an otherwise successful WS. Never suppress worker errors.
+		exchanges, drainErr = worker.drainIPC()
+	}
 	proxy.close()
 	recs := up.close()
 	closed = true
@@ -503,7 +530,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-h2-connection-ends.json"), up.h2ConnectionEnds())
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-ws-connections.json"), up.wsConnections())
 	if worker != nil {
-		if err = worker.complete(out, sc.Name, ingressMode, recs); err != nil {
+		if drainErr != nil {
+			return nil, nil, nil, drainErr
+		}
+		if err = worker.complete(out, sc.Name, ingressMode, recs, exchanges); err != nil {
 			return nil, nil, nil, err
 		}
 	}

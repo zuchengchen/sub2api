@@ -256,8 +256,7 @@ func (e *rustIPCExchange) forwardQueries(from, to *net.UnixConn, proxy string) e
 	return errors.New("too many IPC request frames")
 }
 
-func (e *rustIPCExchange) forwardResults(from, to *net.UnixConn) error {
-	defer to.CloseWrite()
+func (e *rustIPCExchange) forwardResults(from io.Reader, to io.Writer) error {
 	var stream bytes.Buffer
 	var received int
 	for n := 0; n < rustFrameLimit; n++ {
@@ -295,6 +294,10 @@ func (e *rustIPCExchange) forwardResults(from, to *net.UnixConn) error {
 			}
 			e.Incoming = append(e.Incoming, msg)
 		case n > 0 && e.Status == 101 && (tag == 'C' || tag == 'A' || tag == 'P') && len(data) <= 125:
+		case tag == 'E':
+			// Never echo the worker's payload into a recording or treat an
+			// error after response.completed as an ordinary WS shutdown.
+			return fmt.Errorf("Rust IPC error frame after %d response frames (status %d)", n, e.Status)
 		default:
 			return fmt.Errorf("unexpected Rust IPC response frame %d", tag)
 		}
@@ -388,7 +391,11 @@ func (r *rustIPCRelay) observe(gateway *net.UnixConn, index int) {
 	e := rustIPCExchange{Index: index, Worker: r.peer.pid, Gateway: os.Getpid()}
 	complete := make(chan error, 2)
 	go func() { complete <- e.forwardQueries(gateway, upstream, r.proxy) }()
-	go func() { complete <- e.forwardResults(upstream, gateway) }()
+	go func() {
+		err := e.forwardResults(upstream, gateway)
+		_ = gateway.CloseWrite()
+		complete <- err
+	}()
 	if err := <-complete; err != nil {
 		r.fail(err)
 		_ = upstream.Close()
