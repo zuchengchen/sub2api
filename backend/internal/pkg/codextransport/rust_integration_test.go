@@ -36,20 +36,28 @@ const rustTestDeadline = 8 * time.Second
 
 // The integration target deliberately fails without an explicit release binary.
 // It never contacts a system service or inherits a proxy, credential or CA path.
-func startRustIntegration(t *testing.T, ca []byte) {
+func startRustIntegration(t *testing.T, ca []byte) func() {
 	t.Helper()
-	bin := os.Getenv("SUB2API_CODEX_RUST_TEST_BIN")
-	if !filepath.IsAbs(bin) {
-		t.Fatal("set SUB2API_CODEX_RUST_TEST_BIN to the absolute path of the built Rust executable")
-	}
 	dir, err := os.MkdirTemp("/tmp", "cdx-ipc-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	socket := filepath.Join(dir, "s")
-	t.Setenv("SUB2API_CODEX_RUST_SOCKET", socket)
 	t.Setenv(RolloutEnv, "")
+	return launchRustIntegration(t, dir, ca)
+}
+
+// Only the child created here can be signaled. A restart uses the same private
+// socket path so that the real Rust stale-socket cleanup is exercised.
+func launchRustIntegration(t *testing.T, dir string, ca []byte) func() {
+	t.Helper()
+	bin := os.Getenv("SUB2API_CODEX_RUST_TEST_BIN")
+	if !filepath.IsAbs(bin) {
+		t.Fatal("set SUB2API_CODEX_RUST_TEST_BIN to the absolute path of the built Rust executable")
+	}
+	socket := filepath.Join(dir, "s")
+	_, statErr := os.Lstat(socket)
+	t.Setenv("SUB2API_CODEX_RUST_SOCKET", socket)
 	cmd := exec.Command(bin)
 	cmd.Dir = dir
 	cmd.Env = []string{"SUB2API_CODEX_RUST_SOCKET=" + socket, "SUB2API_CODEX_RUST_LOOPBACK_ONLY=1"}
@@ -65,7 +73,27 @@ func startRustIntegration(t *testing.T, ca []byte) {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait(); close(exited) }()
+	reaped := false
+	kill := func() {
+		t.Helper()
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-exited:
+			reaped = true
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatalf("expected SIGKILL for the test worker: %v", err)
+			}
+		case <-time.After(rustTestDeadline):
+			t.Fatal("worker was not reaped after SIGKILL")
+		}
+	}
 	t.Cleanup(func() {
+		if reaped {
+			return
+		}
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case err := <-exited:
@@ -88,12 +116,16 @@ func startRustIntegration(t *testing.T, ca []byte) {
 		case <-time.After(10 * time.Millisecond):
 			if info, err := os.Stat(socket); err == nil && info.Mode()&os.ModeSocket != 0 && info.Mode().Perm() == 0o600 {
 				ctx, cancel := context.WithTimeout(t.Context(), rustTestDeadline)
-				defer cancel()
 				_, h, err := send(ctx, Request{Op: "health", TimeoutMS: 2000}, nil)
+				cancel()
+				if err == errUnavailable && statErr == nil {
+					// A killed worker leaves a socket until the replacement binds.
+					continue
+				}
 				if err != nil || h.V != ipcVersion || h.Status != 200 || h.Protocol != "ipc/1" || h.Version != "0.177.3" || h.Build == "" {
 					t.Fatalf("health handshake mismatch: %v", err)
 				}
-				return
+				return kill
 			}
 		}
 	}
