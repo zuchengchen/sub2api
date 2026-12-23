@@ -797,7 +797,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return s.writeOpenAIProtocolValidationWS(ctx, c, clientConn, hooks, preflightErr)
 	}
 	firstClientMessage = preparedFirst
-	preserveSourceToolUUIDs := preserveCodexSourceToolUUIDs(c, account)
+	preserveSourceToolUUIDs := s.preserveCodexToolUUIDs(c, account, firstClientMessage)
 	firstMessageResponsesLite := openAIResponsesLiteForNormalization(account, capturedSessionModel, "", firstClientMessage)
 	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite, preserveSourceToolUUIDs); normalizeErr != nil {
 		return fmt.Errorf("normalize first websocket response.create: %w", normalizeErr)

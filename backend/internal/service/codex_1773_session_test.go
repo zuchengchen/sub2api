@@ -6,12 +6,42 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCodex1773ToolIDsFollowThePinnedProfile(t *testing.T) {
+	codexSourceTestState(t)
+	s, _, _ := sourceTestHandshake(t)
+	account := newCodexSynthTestAccount(1764, AccountTypeOAuth)
+	path := filepath.Join(t.TempDir(), "rollout")
+	t.Setenv(codextransport.RolloutEnv, path)
+	body := []byte(`{"model":"gpt-5.5",` + sourceDeclarationInput + `}`)
+	for _, enabled := range []bool{false, true} {
+		mode := "off"
+		want := strings.ReplaceAll(sourceDeclarationID, "-", "")
+		if enabled {
+			mode, want = "all", sourceDeclarationID
+		}
+		require.NoError(t, os.WriteFile(path+".tmp", []byte(`{"mode":"`+mode+`"}`), 0600))
+		require.NoError(t, os.Rename(path+".tmp", path))
+		require.Eventually(t, func() bool { return codextransport.Enabled(account.ID) == enabled }, 4*time.Second, 25*time.Millisecond)
+		c := codexSourceTestContext("codex_cli_rs/0.177.3 (Linux; x86_64)", "codex_cli_rs", "0.177.3")
+		c.Request.Header.Set("Session-Id", "tool-profile-"+mode)
+		c.Request.Header.Set("Thread-Id", "tool-profile-"+mode)
+		s.codexWireProfileForRequest(c, account, body)
+		preserve := s.preserveCodexToolUUIDs(c, account, body)
+		require.Equal(t, enabled, preserve)
+		require.False(t, s.preserveCodexToolUUIDs(c, newCodexSynthTestAccount(1765, AccountTypeAPIKey), body))
+		wire, _, err := normalizeCodexAdditionalToolsIDsBody(body, preserve)
+		require.NoError(t, err)
+		requireSourceDeclaration(t, wire, want)
+	}
+}
 
 func TestCodex1773SessionPinAcrossRolloutAndRollback(t *testing.T) {
 	codexSourceTestState(t)

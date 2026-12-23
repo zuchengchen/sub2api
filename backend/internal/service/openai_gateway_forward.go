@@ -928,7 +928,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				IsCompact:                           isCompactRequest,
 				SkipDefaultInstructions:             synthesized || cookieWS || nativeInput,
 				PreserveNativeInput:                 nativeInput,
-				PreserveSourceToolUUIDs:             preserveCodexSourceToolUUIDs(c, account),
+				PreserveSourceToolUUIDs:             s.preserveCodexToolUUIDs(c, account, body),
 				PreserveToolCallIDs:                 preserveCallIDs,
 				ExecNotificationIDs:                 execNotificationIDs,
 				OmitPromotedSystemMessagesFromInput: omitPromotedSystemMessages,

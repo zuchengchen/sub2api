@@ -238,7 +238,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 	if account != nil && account.IsOpenAI() {
 		responsesLite := openAIResponsesLiteForNormalization(account, gjson.GetBytes(body, "model").String(), c.GetHeader(responsesLiteHeader), body)
 		normalizedBody, normalized, normalizeErr := normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{
-			PreserveSourceToolUUIDs: preserveCodexSourceToolUUIDs(c, account),
+			PreserveSourceToolUUIDs: s.preserveCodexToolUUIDs(c, account, body),
 			Config:                  s.cfg,
 			ResponsesLite:           responsesLite,
 			Compact:                 isOpenAIResponsesCompactPath(c),

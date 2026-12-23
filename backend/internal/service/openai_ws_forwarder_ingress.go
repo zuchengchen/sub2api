@@ -310,7 +310,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// Retain only the last accepted client window. Never feed a synthesized
 	// or account-scoped upstream ID back through identity normalization.
 	var acceptedWindowID string
-	preserveSourceToolUUIDs := preserveCodexSourceToolUUIDs(c, account)
+	preserveSourceToolUUIDs := s.preserveCodexToolUUIDs(c, account, firstClientMessage)
 	parseClientPayload := func(turn int, raw []byte) (openAIWSClientPayload, error) {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
