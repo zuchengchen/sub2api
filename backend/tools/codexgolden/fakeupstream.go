@@ -686,8 +686,8 @@ func (f *fakeUpstream) writeSSE(c net.Conn, requestSeq, connID int, events []map
 		}
 		sent = append(sent, append(json.RawMessage(nil), data...))
 	}
-	f.nativeEvidence(requestSeq, connID, 200, sent, true, nil)
-	_ = writeFixtureBytes(c, []byte("0\r\n\r\n"))
+	err = writeFixtureBytes(c, []byte("0\r\n\r\n"))
+	f.nativeEvidence(requestSeq, connID, 200, sent, err == nil, err)
 }
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

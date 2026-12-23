@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
@@ -215,7 +216,18 @@ func (e *rustIPCExchange) forwardQueries(from, to *net.UnixConn, proxy string) e
 			return nil
 		}
 		if err != nil {
-			return errors.New("incomplete gateway IPC request")
+			cause := "read error"
+			switch {
+			case errors.Is(err, syscall.ECONNRESET):
+				cause = "peer reset"
+			case errors.Is(err, io.ErrUnexpectedEOF):
+				cause = "truncated frame"
+			case errors.Is(err, io.EOF):
+				cause = "early EOF"
+			case errors.Is(err, os.ErrDeadlineExceeded):
+				cause = "deadline"
+			}
+			return fmt.Errorf("incomplete gateway IPC request #%d (%s, %d complete frames): %s", e.Index, e.Op, n, cause)
 		}
 		sent += len(data)
 		if sent > rustBodyLimit {

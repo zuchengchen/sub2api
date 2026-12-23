@@ -327,6 +327,9 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		configHash = fixtureSHA(mustJSON([]string{configHash, "rust_worker_v1", workerSHA, worker.before.Build, worker.before.Version, worker.before.Mode}))
 	}
 	upstream := gatewayObservedHTTPUpstream{HTTPUpstream: repository.NewHTTPUpstream(cfg)}
+	if worker != nil {
+		upstream.report = recordError
+	}
 	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
 	svc.StopOpenAICodexTicketHarvester()
 	defer svc.CloseOpenAIWSPool()
