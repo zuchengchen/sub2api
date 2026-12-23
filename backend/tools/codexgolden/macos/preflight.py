@@ -31,6 +31,9 @@ def require_ci():
             os.environ.get("GITHUB_ACTIONS") == "true" and
             os.environ.get("FIXTURE_HOSTING") == "github-hosted" and
             os.environ.get("GITHUB_EVENT_NAME") == "push" and
+            os.environ.get("GITHUB_REF") == "refs/heads/feature/codex-01773-macos-reference" and
+            os.environ.get("RUNNER_OS") == "macOS" and
+            os.environ.get("RUNNER_ARCH") == {"arm64": "ARM64", "x86_64": "X64"}.get(platform.machine()) and
             os.getuid() != 0 and sys.platform == "darwin"):
         raise RuntimeError("Requires the non-root user of a temporary macOS Actions VM")
     os.umask(0o077)

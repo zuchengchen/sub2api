@@ -5,14 +5,29 @@ on:
 permissions:
   contents: read
 jobs:
-  prerequisites:
+  reference:
     if: github.repository == 'zuchengchen/sub2api' && github.event_name == 'push'
     runs-on: macos-15
-    timeout-minutes: 5
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: python3 -I backend/tools/codexgolden/macos/preflight.py
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache: false
+      - name: Verify the official package and build the direct recorder
+        run: python3 -I backend/tools/codexgolden/macos/capture.py acquire
         env:
           FIXTURE_HOSTING: ${{ runner.environment }}
+      - name: Record the six scenarios per trust environment with loopback isolation
+        run: python3 -I backend/tools/codexgolden/macos/capture.py capture
+        env:
+          FIXTURE_HOSTING: ${{ runner.environment }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codex-macos-reference-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/codex-reference/macos-reference.json
+          if-no-files-found: error
+          retention-days: 7
