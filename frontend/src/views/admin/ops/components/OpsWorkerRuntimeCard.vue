@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { OpsWorkerRuntimeStatus } from '@/api/admin/ops'
+import OpsCodexTransport from './OpsCodexTransport.vue'
 import OpsWSPoolMetrics from './OpsWSPoolMetrics.vue'
 
 const props = defineProps<{
@@ -45,6 +46,7 @@ const wsCounters = ['dial', 'reused', 'forbidden', 'backoff', 'probe', 'bridge_a
         </dl>
       </details>
       <OpsWSPoolMetrics :pool="status.openai_ws_transport?.pool" />
+      <OpsCodexTransport v-if="status.codex_transport" :status="status.codex_transport" />
     </div>
   </div>
 </template>

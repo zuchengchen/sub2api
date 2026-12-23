@@ -5683,6 +5683,20 @@
                 />
               </div>
 
+              <div v-if="activeTab === 'gateway'" class="space-y-2">
+                <OpsCodexTransport
+                  v-if="codexTransport"
+                  :status="codexTransport"
+                  summary-only
+                />
+                <p v-else class="text-xs text-gray-500 dark:text-gray-400">
+                  {{ t(codexTransportLoading ? "common.loading" : "admin.settings.gatewayForwarding.codexStatusUnavailable") }}
+                </p>
+                <p class="text-sm text-gray-700 dark:text-gray-300">
+                  {{ t("admin.settings.gatewayForwarding.codexVersionScope") }}
+                </p>
+              </div>
+
               <!-- OpenAI Codex UA -->
               <div>
                 <label
@@ -8911,6 +8925,8 @@ import { ref, reactive, computed, onMounted, watch } from "vue";
 import { listPlatformIds } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
 import { adminAPI } from "@/api";
+import type { OpsCodexTransportStatus } from "@/api/admin/ops";
+import OpsCodexTransport from "./ops/components/OpsCodexTransport.vue";
 import {
   appendAuthSourceDefaultsToUpdateRequest,
   buildAuthSourceDefaultsState,
@@ -9037,6 +9053,30 @@ type SettingsTab =
   | "guide"
   | "backup";
 const activeTab = ref<SettingsTab>("general");
+const codexTransport = ref<OpsCodexTransportStatus>();
+const codexTransportLoading = ref(false);
+
+// Read the monitoring snapshot only while this tab is visible. It is never saved with the form.
+watch(
+  () => activeTab.value === "gateway" && adminSettingsStore.opsMonitoringEnabled,
+  async (enabled, _, onCleanup) => {
+    codexTransport.value = undefined;
+    codexTransportLoading.value = false;
+    if (!enabled) return;
+    let active = true;
+    onCleanup(() => { active = false; });
+    codexTransportLoading.value = true;
+    try {
+      const status = await adminAPI.ops.getWorkerRuntimeStatus();
+      if (active) codexTransport.value = status.codex_transport;
+    } catch {
+      // Older servers or disabled monitoring may not expose this data.
+    } finally {
+      if (active) codexTransportLoading.value = false;
+    }
+  },
+);
+
 const settingsTabs = [
   { key: "general" as SettingsTab, icon: "home" as const },
   { key: "agreement" as SettingsTab, icon: "document" as const },
