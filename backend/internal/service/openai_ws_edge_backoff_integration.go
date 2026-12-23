@@ -528,12 +528,14 @@ func hashOpenAIWSEdgeDialParts(parts ...string) string {
 
 // A checkout timeout is ordinarily eligible for fallback. An unresolved
 // HTTP confirmation cannot grant that permission.
-func resumeOpenAIWSCheckout(ctx context.Context, wait *openAIWSEdgeWait) error {
+func (q *openAIWSAcquireQueueWait) resumeOpenAIWSCheckout(ctx context.Context, wait *openAIWSEdgeWait) error {
 	err := wait.resume(ctx)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if wait.http && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		// The wait timer can observe the deadline before ctx.Err is set.
+		q.maskedCause = err
 		return wait.exhausted()
 	}
 	return err

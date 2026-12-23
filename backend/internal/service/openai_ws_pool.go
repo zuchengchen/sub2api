@@ -1334,6 +1334,9 @@ type openAIWSAcquireQueueWait struct {
 	// Carries a pending admission across a soft-hint rescan, including
 	// health-check retries that reenter acquire with the same checkout.
 	pendingHTTP *openAIWSEdgeWait
+	// Observations only. HTTP protection replaces this cause with a stop
+	// error that must never grant the caller permission to fall back.
+	maskedCause error
 	miss        string
 	queued      bool
 	rewoken     bool
@@ -1363,8 +1366,8 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 			// The HTTP confirmation path can mask cancellation with a safe
 			// stop error. Keep that error for the caller, classify locally.
 			outcome := err
-			if err != nil && ctx != nil && ctx.Err() != nil {
-				outcome = ctx.Err()
+			if err != nil && queueWait.maskedCause != nil {
+				outcome = queueWait.maskedCause
 			}
 			processOpenAIWSPool.checkout(lease, outcome, queueWait.total+queueWait.extraWait)
 		}()
@@ -1376,6 +1379,7 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	// A canceled, closed or otherwise interrupted rescan cannot turn an
 	// unresolved HTTP confirmation into a fallback-eligible pool error.
 	if wait := queueWait.pendingHTTP; wait != nil && err != nil {
+		queueWait.maskedCause = err
 		if ctx.Err() != nil {
 			return nil, wait.exhausted()
 		}
@@ -1387,6 +1391,7 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lease.Release()
 			if wait := queueWait.pendingHTTP; wait != nil {
+				queueWait.maskedCause = ctxErr
 				return nil, wait.exhausted()
 			}
 			return nil, ctxErr
@@ -1697,7 +1702,7 @@ retryAcquire:
 			return nil, localDeferral
 		}
 		queueWait.pendingHTTP = nil
-		if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+		if err := queueWait.resumeOpenAIWSCheckout(ctx, wait); err != nil {
 			return nil, err
 		}
 		localDeferral = nil
@@ -1879,7 +1884,7 @@ retryAcquire:
 					return nil, dialErr
 				}
 				queueWait.pendingHTTP = nil
-				if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+				if err := queueWait.resumeOpenAIWSCheckout(ctx, wait); err != nil {
 					return nil, err
 				}
 				goto retryAcquire
