@@ -16,7 +16,6 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
-	"sort"
 	"strings"
 	"syscall"
 	"testing"
@@ -43,6 +42,50 @@ var directCases = []scenario{
 func directHash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
 func directDigest(v any) string     { return directHash(mustJSON(v)) }
 
+// Account for every recorded row, including driver traffic that does not
+// enter the gateway. Only closed-set names may leave the disposable runner.
+// Preserve the original order. Core bodies, headers, TLS and replies retain
+// their independent, stricter checks in directProjection and compare_case.
+func directRoute(r record) (string, error) {
+	if r.Kind == "ws_message" {
+		return "ws_frame", nil
+	}
+	path, _, _ := strings.Cut(r.Target, "?")
+	if r.Kind == "ws_handshake" && r.Method == "GET" && path == "/backend-api/codex/responses" {
+		return "ws_upgrade", nil
+	}
+	if r.Kind != "http_request" {
+		return "", errors.New("unclassified direct operation")
+	}
+	switch r.Method + " " + path {
+	case "GET /backend-api/codex/models":
+		return "models", nil
+	case "POST /backend-api/codex/responses":
+		return "responses", nil
+	case "POST /oauth/token":
+		return "refresh", nil
+	case "GET /backend-api/wham/accounts/check":
+		return "account_check", nil
+	case "GET /backend-api/wham/settings/user":
+		return "user_settings", nil
+	case "GET /backend-api/ps/plugins/installed":
+		return "plugins_installed", nil
+	case "GET /backend-api/ps/plugins/suggested/codex":
+		return "plugins_suggested", nil
+	case "GET /backend-api/plugins/featured":
+		return "plugins_featured", nil
+	case "POST /backend-api/codex/analytics-events/events":
+		return "analytics", nil
+	case "POST /backend-api/ps/mcp":
+		if v, err := nativeJSON(r.BodyJSON); err == nil {
+			if body, ok := v.(map[string]any); ok && body["method"] == "initialize" && body["jsonrpc"] == "2.0" {
+				return "mcp_initialize", nil
+			}
+		}
+	}
+	return "", errors.New("unclassified direct operation")
+}
+
 // Only the synthetic protocol's shape and digests leave the runner. In
 // particular, never serialize request values, tokens, device IDs or file paths.
 // Hash the entire normalized body and each item so any platform differences
@@ -66,6 +109,7 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 		return nil, errors.New("missing WS lifecycle")
 	}
 	all := map[recordKey]record{}
+	trace := make([]string, 0, len(rows))
 	keys := map[string]bool{}
 	for i, r := range rows {
 		if r.Seq != i+1 {
@@ -74,6 +118,11 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 		if err := validateRecord(r); err != nil {
 			return nil, err
 		}
+		route, err := directRoute(r)
+		if err != nil {
+			return nil, fmt.Errorf("unclassified request at sequence %d", i+1)
+		}
+		trace = append(trace, route)
 		if !gatewayCoreTarget(r.Target) && r.Kind != "ws_message" {
 			continue
 		}
@@ -249,7 +298,7 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 	if modelReads != 2 || prompt == 0 || terminal != 1 || !directStatesOK(sc.Name, states) {
 		return nil, fmt.Errorf("unexpected %s lifecycle, models=%d prompt=%d terminal=%d states=%v", sc.Name, modelReads, prompt, terminal, states)
 	}
-	return map[string]any{"scenario": sc.Name, "records_sha256": directDigest(rows), "ws_evidence_sha256": directHash(raw), "ws_lifecycle_sha256": directDigest(events), "states": states, "requests": requests, "tls": transport, "model_reads": modelReads}, nil
+	return map[string]any{"scenario": sc.Name, "record_count": len(rows), "record_order": trace, "records_sha256": directDigest(rows), "ws_evidence_sha256": directHash(raw), "ws_lifecycle_sha256": directDigest(events), "states": states, "requests": requests, "tls": transport, "model_reads": modelReads}, nil
 }
 
 func directStatesOK(name string, states []string) bool {
@@ -424,20 +473,27 @@ func projectDirectCase(dir string, sc scenario) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, line := range bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n")) {
+	// Match writeJSONL. Do not sort a damaged transcript back into order.
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return nil, errors.New("missing JSONL terminator")
+	}
+	var rows []record
+	for i, line := range bytes.Split(data[:len(data)-1], []byte("\n")) {
+		if len(line) == 0 || len(line) >= 16<<20 {
+			return nil, errors.New("invalid record size")
+		}
 		if _, err := nativeJSON(line); err != nil {
 			return nil, err
 		}
-	}
-	records, err := readRecordMap(path)
-	if err != nil {
-		return nil, err
-	}
-	var rows []record
-	for _, r := range records {
+		var r record
+		if err := json.Unmarshal(line, &r); err != nil {
+			return nil, err
+		}
+		if r.Seq != i+1 {
+			return nil, fmt.Errorf("invalid record sequence at line %d", i+1)
+		}
 		rows = append(rows, r)
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].Seq < rows[j].Seq })
 	return directProjection(sc, rows, filepath.Join(dir, "raw", sc.Name+"-ws-connections.json"))
 }
 
