@@ -126,3 +126,34 @@ func TestRustTransportReadOnlyLegacyCheck(t *testing.T) {
 	_, err = HasStoredSession(2, "opaque")
 	require.Error(t, err)
 }
+
+func TestRustTransportRedisReuseClaim(t *testing.T) {
+	s, restart, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	h := http.Header{"Session-Id": {"pool-route"}}
+	rust, err := LookupTarget(1, h)
+	require.NoError(t, err)
+	require.True(t, rust)
+	require.Empty(t, s.Keys(), "pool selection cannot consume the first attempt")
+
+	// The dialer wins before the queued socket becomes free.
+	first := Plan(1, h, false)
+	require.True(t, first.Fallback(t.Context(), errUnavailable, true))
+	restart()
+	require.True(t, IsTransportError(ConfirmRustReuse(1, h)))
+	rust, err = LookupTarget(1, h)
+	require.NoError(t, err)
+	require.False(t, rust)
+	require.True(t, ReleaseProfile(1, "pool-route"), "Go fallback preserves the wire profile")
+
+	// Reuse wins before the dialer can move a different session.
+	first = Plan(2, h, false)
+	restart()
+	require.NoError(t, ConfirmRustReuse(2, h))
+	require.False(t, first.Fallback(t.Context(), errUnavailable, true))
+	require.True(t, Target(2, h))
+	s.Close()
+	_, err = LookupTarget(2, h)
+	require.True(t, IsTransportError(err))
+	require.True(t, IsTransportError(ConfirmRustReuse(2, h)))
+}

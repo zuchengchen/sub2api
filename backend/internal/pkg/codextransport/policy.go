@@ -137,6 +137,28 @@ type Decision struct {
 func Target(account int64, h http.Header) bool {
 	return decide(account, h, false, lookup).Rust
 }
+
+// LookupTarget rejects an unavailable route before selecting a pooled socket.
+// Target alone cannot distinguish an invalid decision from a Rust pin.
+func LookupTarget(account int64, h http.Header) (bool, error) {
+	d := decide(account, h, false, lookup)
+	return d.Rust, d.Check()
+}
+
+// ConfirmRustReuse runs after the socket is acquired and health-checked.
+// A concurrent unsent fallback must either win before this claim (no handoff)
+// or lose its right to move the session. There is no new dial to claim it.
+func ConfirmRustReuse(account int64, h http.Header) error {
+	d := Plan(account, h, false)
+	if err := d.Check(); err != nil {
+		return err
+	}
+	if !d.Rust {
+		return &transportError{code: "session route changed before websocket reuse"}
+	}
+	return nil
+}
+
 func Plan(account int64, h http.Header, independent bool) Decision {
 	return decide(account, h, independent, sendAttempt)
 }

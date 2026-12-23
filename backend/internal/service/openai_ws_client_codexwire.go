@@ -162,6 +162,9 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		decision = codextransport.Plan(req.Account.ID, headers, false)
 	}
 	useRust := decision.Rust
+	if req.backgroundFill && req.fillTarget != "" && req.rustTarget != useRust {
+		return nil, 0, nil, errOpenAIWSFillTargetChanged
+	}
 	if (!useRust && (plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled)) || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
 		row := startOpenAIWSDial(ctx, req)
 		started := time.Now()
@@ -169,9 +172,6 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			codextransport.RecordGo(true)
 		}
 		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
-		if ws, ok := conn.(*coderOpenAIWSClientConn); ok && ws != nil {
-			ws.codexEligible = eligible
-		}
 		elapsed := time.Since(started)
 		// A successful upgrade after an OAuth endpoint or identity change
 		// cannot prove recovery of the requested route. Do not publish the
@@ -183,6 +183,9 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, false, elapsed)
 			row.finish(0, nil, err)
 			return nil, 0, nil, err
+		}
+		if ws, ok := conn.(*coderOpenAIWSClientConn); ok && ws != nil && ws.conn != nil && err == nil && (status == 0 || status == http.StatusSwitchingProtocols) {
+			ws.codexEligible = eligible
 		}
 		processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, conn != nil && err == nil && status < 400, elapsed)
 		if conn == nil && err == nil {
