@@ -49,9 +49,14 @@ pub async fn relay(
         .uri
         .into_client_request()
         .map_err(|_| Failure::INVALID)?;
+    // Tungstenite extracts the five mandatory handshake fields using
+    // HeaderMap::remove, which swaps in the last field. Keep the generated
+    // fields together at the end so this preserves the application order.
+    let generated = std::mem::take(request.headers_mut());
     for (name, value) in req.headers {
         request.headers_mut().append(name, value);
     }
+    request.headers_mut().extend(generated);
     let handshake = tokio::select! {
         biased;
         _ = reader.read_u8() => return Err(Failure::IPC),

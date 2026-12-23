@@ -305,6 +305,38 @@ async fn h2_negotiates_and_streams() {
 }
 
 #[tokio::test]
+async fn websocket_preserves_application_header_order_at_the_peer() {
+    for count in [1, 4, 5, 6, 15] {
+        let fixture = Test::new("127.0.0.1", false).await;
+        let mut q = fixture.request(true);
+        let names: Vec<_> = (0..count).map(|i| format!("x-test-{i}")).collect();
+        q["headers"] = json!(
+            names
+                .iter()
+                .map(|name| [name.as_str(), "v"])
+                .collect::<Vec<_>>()
+        );
+        let _ipc = fixture.start(q, &[]).await;
+        let mut peer = fixture.tls().await;
+        let head = timeout(LIMIT, read_head(&mut peer)).await.unwrap();
+        let wire: Vec<_> = head
+            .lines()
+            .filter_map(|line| line.split_once(':').map(|(key, _)| key.to_lowercase()))
+            .collect();
+        let mut expected = vec![
+            "host",
+            "connection",
+            "upgrade",
+            "sec-websocket-version",
+            "sec-websocket-key",
+        ];
+        expected.extend(names.iter().map(String::as_str));
+        expected.push("sec-websocket-extensions");
+        assert_eq!(wire, expected);
+    }
+}
+
+#[tokio::test]
 async fn websocket_deflate_control_and_message_ack() {
     let fixture = Test::new("127.0.0.1", false).await;
     let mut stream = fixture.start(fixture.request(true), &[]).await;
