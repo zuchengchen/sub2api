@@ -334,11 +334,15 @@ func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refre
 	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if guarded && !errors.Is(err, ErrCodexOAuthDeliveryUnknown) {
-		if claim.Resolve() {
-			s.releaseCodexRefresh(key)
-		} else {
-			// A successful rotation still needs to be persisted by the caller.
-			slog.Warn("codex_refresh_claim_cleanup_unconfirmed")
+		resolve := func() {
+			if claim.Resolve() {
+				s.releaseCodexRefresh(key)
+			} else {
+				slog.Warn("codex_refresh_claim_cleanup_unconfirmed")
+			}
+		}
+		if err != nil || tokenResp == nil || !holdCodexRefreshRotation(ctx, key, tokenResp.RefreshToken, resolve) {
+			resolve()
 		}
 	}
 	if err != nil {
