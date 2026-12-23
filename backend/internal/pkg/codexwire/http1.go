@@ -236,6 +236,9 @@ func writeHTTP1Request(ctx context.Context, conn net.Conn, method, path, host st
 	if headerTimeout > 0 {
 		_ = conn.SetDeadline(time.Now().Add(headerTimeout))
 	}
+	if err := beginOAuthWrite(ctx); err != nil {
+		return fail(err)
+	}
 	if _, err := conn.Write(wire); err != nil {
 		return fail(err)
 	}

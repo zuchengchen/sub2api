@@ -176,7 +176,8 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 	if !t.authCode {
 		ordered = appendCodexResponseEncoding(r, ordered)
 	}
-	if resp, err := t.tryRustAuxiliary(r, headers, ordered, body); resp != nil || err != nil {
+	resp, goAttempt, err := t.tryRustAuxiliary(r, headers, ordered, body)
+	if resp != nil || err != nil {
 		return resp, err
 	}
 	profile := t.profile
@@ -207,8 +208,9 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 		}
 	}
 	ctx, cancel := context.WithCancel(r.Context())
-	var resp *http.Response
-	var err error
+	if goAttempt != nil {
+		ctx = codexwire.WithOAuthAttempt(ctx, goAttempt)
+	}
 	if pool != nil {
 		if len(body) > 0 || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 			ordered = append(ordered, codexwire.HeaderKV{Name: "content-length", Value: strconv.Itoa(len(body))})

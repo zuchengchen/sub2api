@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 
@@ -76,29 +77,30 @@ func rustAuxiliaryHeaders(r *http.Request, ordered []codexwire.HeaderKV) [][2]st
 }
 
 // A nil response and nil error explicitly authorize exactly one original Go
-// attempt. No other error, partial stream or HTTP status may trigger a replay.
-func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http.Header, ordered []codexwire.HeaderKV, body []byte) (*http.Response, error) {
+// attempt. When non-nil, the second result must be claimed at the first
+// application write. A failed dial or a refused stream consumes no grant.
+func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http.Header, ordered []codexwire.HeaderKV, body []byte) (*http.Response, *atomic.Bool, error) {
 	ctx := r.Context()
 	oauthAttempt, _ := ctx.Value(codexOAuthAttemptKey{}).(*atomic.Bool)
 	if oauthAttempt != nil && oauthAttempt.Load() {
-		return nil, service.ErrCodexOAuthDeliveryUnknown
+		return nil, nil, service.ErrCodexOAuthDeliveryUnknown
 	}
 	id, eligible := t.rustAuxiliaryOwner(r, body)
 	if !eligible {
-		return nil, nil
+		return nil, nil, nil
 	}
 	decision := codextransport.Plan(id, headers, true)
 	if decision.Rust {
 		if err := decision.Check(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		var key string
 		if t.refresh || t.authCode {
 			if oauthAttempt != nil && !oauthAttempt.CompareAndSwap(false, true) {
-				return nil, service.ErrCodexOAuthDeliveryUnknown
+				return nil, nil, service.ErrCodexOAuthDeliveryUnknown
 			}
 			key = codexAuthPoolKey(ctx, r.URL.String(), headers, body)
 		} else {
@@ -116,12 +118,20 @@ func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http
 		if err == nil {
 			response.Request = r
 			decompressResponseBody(response)
-			return response, nil
+			return response, nil, nil
 		}
 		if !decision.Fallback(ctx, err, true) {
-			return nil, err
+			return nil, nil, err
+		}
+		// Only positive proof of non-delivery can reach this handoff.
+		// Release the Rust reservation before Go dials or negotiates TLS.
+		if oauthAttempt != nil {
+			oauthAttempt.Store(false)
 		}
 	}
 	codextransport.RecordGo(false)
-	return nil, nil
+	if (t.refresh || t.authCode) && os.Getenv(codextransport.RolloutEnv) != "" {
+		return nil, oauthAttempt, nil
+	}
+	return nil, nil, nil
 }

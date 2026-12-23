@@ -186,6 +186,10 @@ func (p *H2Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 		// Retry once on a fresh connection for transport-level failures that
 		// hit before any stream output.
 		if errors.Is(err, errH2GoAway) || errors.Is(err, errH2StreamsFull) {
+			// GOAWAY may also arrive after HEADERS or DATA were sent.
+			if flag := oauthAttempt(ctx); flag != nil && flag.Load() {
+				return nil, err
+			}
 			continue
 		}
 		var netErr net.Error
