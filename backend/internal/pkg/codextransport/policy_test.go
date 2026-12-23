@@ -123,6 +123,19 @@ func TestTransportFallbackRequiresPositiveUnsentProof(t *testing.T) {
 			t.Fatalf("replayed %v", err)
 		}
 	}
+	for _, code := range []string{"http", "http_body", "websocket", "ws_rejection_incomplete", "protocol", "ipc", "unsupported_ipc", "unknown-sensitive"} {
+		raw := fmt.Appendf(nil, `{"code":"%s","unsent":true}`, code)
+		want := "Codex transport: " + code
+		if code == "unknown-sensitive" {
+			want = errInterrupted.Error()
+		}
+		for _, initial := range []bool{true, false} {
+			err := remoteError(raw, initial)
+			if !IsTransportError(err) || err.Error() != want || d.Fallback(t.Context(), err, true) {
+				t.Fatalf("invalid diagnostic or fallback for %s, initial=%t", code, initial)
+			}
+		}
+	}
 	for _, code := range []string{"connect", "timeout_before_send"} {
 		raw := fmt.Appendf(nil, `{"code":"%s","unsent":true}`, code)
 		if !d.Fallback(t.Context(), remoteError(raw, true), true) || d.Fallback(t.Context(), remoteError(raw, false), true) {

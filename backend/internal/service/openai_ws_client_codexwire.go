@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -242,8 +243,19 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			// A rejection is an upstream response. Preserve the existing status-based
 			// recovery logic and never reinterpret it as a worker outage.
 			if upgrade.Status != 0 || !decision.Fallback(ctx, err, fresh) {
-				failure := &openAIWSHandshakeError{Body: upgrade.Body, Err: err, modelBodyIncomplete: upgrade.Incomplete}
 				processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, false, time.Since(started))
+				if upgrade.Incomplete {
+					// Keep the observed status for diagnostics and Live termination.
+					// A prefix cannot authorize refresh, failover, or edge recovery.
+					failure := &openAIWSHandshakeError{
+						Err:                 fmt.Errorf("incomplete Codex WebSocket rejection (HTTP %d): %w", upgrade.Status, err),
+						modelBodyIncomplete: true,
+						incompleteStatus:    upgrade.Status,
+					}
+					row.finish(upgrade.Status, nil, failure)
+					return nil, 0, nil, failure
+				}
+				failure := &openAIWSHandshakeError{Body: upgrade.Body, Err: err}
 				row.finish(upgrade.Status, upgrade.Headers, failure)
 				return nil, upgrade.Status, upgrade.Headers, failure
 			}

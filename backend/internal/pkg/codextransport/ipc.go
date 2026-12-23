@@ -157,7 +157,8 @@ func remoteError(payload []byte, initial bool) error {
 	switch result.Code {
 	case "connect", "timeout_before_send":
 		return &transportError{code: result.Code, verifiedUnsent: initial && result.Unsent}
-	case "overloaded", "tls", "timeout", "policy", "upstream", "invalid_request", "proxy":
+	case "overloaded", "tls", "timeout", "policy", "upstream", "invalid_request", "proxy",
+		"http", "http_body", "websocket", "ws_rejection_incomplete", "protocol", "ipc", "unsupported_ipc":
 		return &transportError{code: result.Code}
 	default:
 		return errInterrupted

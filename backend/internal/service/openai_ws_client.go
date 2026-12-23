@@ -95,6 +95,15 @@ type openAIWSHandshakeError struct {
 	Err                 error
 	authAttemptChanged  bool
 	modelBodyIncomplete bool
+	incompleteStatus    int // Rust rejection with an unreadable or oversized body, diagnostics only
+}
+
+func incompleteOpenAIWSRejectionStatus(err error) int {
+	var handshake *openAIWSHandshakeError
+	if errors.As(err, &handshake) && handshake != nil {
+		return handshake.incompleteStatus
+	}
+	return 0
 }
 
 // coder/websocket keeps a bounded diagnostic prefix and discards read errors.

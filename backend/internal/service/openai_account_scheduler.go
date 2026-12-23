@@ -2887,6 +2887,9 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	// Some streaming adapters report the wrapped failure after writing to
 	// the client. Apply the same attribution rule as the failover loop.
 	if !success && len(observedErr) > 0 {
+		if incompleteOpenAIWSRejectionStatus(observedErr[0]) != 0 {
+			return false
+		}
 		var failure *UpstreamFailoverError
 		if errors.As(observedErr[0], &failure) && !failure.ShouldReportAccountScheduleFailure() {
 			return false
