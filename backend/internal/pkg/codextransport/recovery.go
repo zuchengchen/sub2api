@@ -124,7 +124,7 @@ func (d Decision) OpenWS(ctx context.Context, req Request, fresh bool) (*WS, Upg
 	err := d.attempt(ctx, fresh, func() error {
 		var err error
 		conn, upgrade, err = OpenWS(ctx, req)
-		if upgrade.Status != 0 {
+		if upgrade.Status != 0 && !upgrade.Incomplete {
 			// A complete upgrade rejection proves that the worker responded.
 			// Preserve the caller's HTTP rejection separately.
 			upgradeErr = err

@@ -1,0 +1,121 @@
+package codextransport
+
+import (
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+)
+
+func redisPins(t *testing.T) (*miniredis.Miniredis, func(), func(string)) {
+	t.Helper()
+	previous := sharedStore.Load()
+	t.Cleanup(func() { sharedStore.Store(previous) })
+	publish := rolloutFile(t, `{"mode":"off"}`)
+	server := miniredis.RunT(t)
+	restart := func() {
+		client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+		t.Cleanup(func() { client.Close() })
+		UseSessionStore(client)
+	}
+	restart()
+	return server, restart, publish
+}
+
+func TestRustTransportRedisRestart(t *testing.T) {
+	server, restart, publish := redisPins(t)
+	ctx := t.Context()
+	h := http.Header{"Session-Id": {"opaque-session-do-not-persist"}}
+	require.False(t, Plan(11, h, false).Rust)
+	publish(`{"mode":"all"}`)
+	restart()
+	require.False(t, ReleaseProfile(11, h.Get("Session-Id")))
+	require.False(t, Plan(11, h, false).Rust)
+	require.True(t, ReleaseProfile(12, h.Get("Session-Id")))
+	d := Plan(12, h, false)
+	require.NoError(t, d.Check())
+	require.True(t, d.Rust)
+	require.True(t, d.Fallback(ctx, errUnavailable, true))
+	require.False(t, d.Fallback(ctx, errUnavailable, true))
+	restart()
+	require.True(t, ReleaseProfile(12, h.Get("Session-Id")))
+	require.False(t, Plan(12, h, false).Rust)
+	require.True(t, Plan(13, h, false).Rust)
+	require.NoError(t, RetainLegacy(13, h.Get("Session-Id")))
+	require.NoError(t, RetainLegacy(14, h.Get("Session-Id")))
+	require.False(t, Target(14, h))
+	publish(`{"mode":"off"}`)
+	restart()
+	later := Plan(13, h, false)
+	require.True(t, later.Rust)
+	require.False(t, later.Fallback(ctx, errUnavailable, true))
+	require.Len(t, server.Keys(), 4)
+	for _, k := range server.Keys() {
+		val, err := server.Get(k)
+		require.NoError(t, err)
+		require.NotContains(t, k+val, h.Get("Session-Id"))
+		require.True(t, strings.HasPrefix(k, "codex:route:v1:"))
+		require.Equal(t, 24*time.Hour, server.TTL(k))
+	}
+	server.FastForward(25 * time.Hour)
+	require.False(t, Target(13, h))
+}
+
+func TestRustTransportRedisClaimRaceAndFailure(t *testing.T) {
+	server, restart, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	h := http.Header{"Thread-Id": {"other-session"}}
+	first := Plan(17, h, false)
+	require.True(t, first.first)
+	restart()
+	var n atomic.Int64
+	var group sync.WaitGroup
+	for range 12 {
+		group.Go(func() {
+			d := Plan(17, h, false)
+			if d.Check() == nil && d.Rust && !d.first && !d.Fallback(t.Context(), errUnavailable, true) {
+				n.Add(1)
+			}
+		})
+	}
+	group.Wait()
+	require.EqualValues(t, 12, n.Load())
+	require.False(t, first.Fallback(t.Context(), errUnavailable, true))
+	k := server.Keys()[0]
+	require.NoError(t, server.Set(k, "unexpected"))
+	d := Plan(17, h, false)
+	require.Error(t, d.Check())
+	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
+	server.Close()
+	d = Plan(17, h, false)
+	require.Error(t, d.Check())
+	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
+}
+
+func TestRustTransportReadOnlyLegacyCheck(t *testing.T) {
+	s, _, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	require.True(t, SessionStoreEnabled())
+	bound, err := HasStoredSession(1, "opaque")
+	require.NoError(t, err)
+	require.False(t, bound)
+	require.Empty(t, s.Keys())
+	require.NoError(t, RetainLegacy(1, "opaque"))
+	s.FastForward(time.Hour)
+	bound, err = HasStoredSession(1, "opaque")
+	require.NoError(t, err)
+	require.True(t, bound)
+	require.Equal(t, 23*time.Hour, s.TTL(s.Keys()[0]))
+	bound, err = HasStoredSession(2, "opaque")
+	require.NoError(t, err)
+	require.False(t, bound)
+	s.Close()
+	_, err = HasStoredSession(2, "opaque")
+	require.Error(t, err)
+}

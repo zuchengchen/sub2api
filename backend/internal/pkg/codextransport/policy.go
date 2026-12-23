@@ -126,6 +126,8 @@ type Decision struct {
 	Rust        bool
 	key         routeKey
 	pin         *sessionPin
+	store       *sessionStore
+	claim       string
 	first       bool
 	independent bool
 	invalid     bool
@@ -145,6 +147,7 @@ const (
 	lookup routeOperation = iota
 	reserve
 	sendAttempt
+	legacy
 )
 
 // ReleaseProfile freezes the selected protocol while building the initial
@@ -157,6 +160,19 @@ func ReleaseProfile(account int64, session string) bool {
 	return d.Rust
 }
 
+func sessionKey(path string, account int64, session string) routeKey {
+	return sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", path, account, session)))
+}
+
+// RetainLegacy supplies positive ownership evidence from the previous gateway.
+// It never replaces an existing route (including a safely downgraded one).
+func RetainLegacy(account int64, scoped string) error {
+	if account <= 0 || strings.TrimSpace(scoped) == "" || current() == disabled {
+		return nil
+	}
+	return decide(account, http.Header{"Session-Id": {scoped}}, false, legacy).Check()
+}
+
 func decide(account int64, h http.Header, independent bool, op routeOperation) Decision {
 	p := current()
 	if p == disabled {
@@ -165,7 +181,7 @@ func decide(account int64, h http.Header, independent bool, op routeOperation) D
 	if p == invalid {
 		return Decision{Rust: true, invalid: true}
 	}
-	selected := p.Mode == "all" || p.selected[account]
+	selected := op != legacy && (p.Mode == "all" || p.selected[account])
 	s := strings.TrimSpace(h.Get("session-id"))
 	if s == "" {
 		s = strings.TrimSpace(h.Get("session_id"))
@@ -177,7 +193,11 @@ func decide(account int64, h http.Header, independent bool, op routeOperation) D
 		return Decision{Rust: selected, independent: independent}
 	}
 	now := time.Now()
-	key := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", os.Getenv(RolloutEnv), account, s)))
+	path := os.Getenv(RolloutEnv)
+	key := sessionKey(path, account, s)
+	if shared := sharedStore.Load(); shared != nil && shared.path == path {
+		return shared.decide(key, selected, op)
+	}
 	routes.Lock()
 	defer routes.Unlock()
 	pin := routes.pinned[key]
@@ -229,7 +249,9 @@ func (d Decision) Fallback(ctx context.Context, err error, provedFresh bool) boo
 	allowed := !d.invalid && ctx.Err() == nil && safeToFallback(err)
 	if !d.independent {
 		allowed = allowed && provedFresh && d.first && d.pin != nil
-		if allowed {
+		if allowed && d.store != nil {
+			allowed = d.moveStored(ctx)
+		} else if allowed {
 			routes.Lock()
 			allowed = routes.pinned[d.key] == d.pin && !d.pin.claimed
 			if allowed {

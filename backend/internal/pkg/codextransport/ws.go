@@ -39,7 +39,8 @@ type WS struct {
 	ack      chan struct{}
 	incoming chan frame
 	pings    atomic.Int64
-	readErr  error // published by closing incoming
+	readDone chan struct{}
+	readErr  error // published by closing readDone and incoming
 }
 
 func OpenWS(ctx context.Context, req Request) (*WS, Upgrade, error) {
@@ -62,9 +63,15 @@ func OpenWS(ctx context.Context, req Request) (*WS, Upgrade, error) {
 		if len(r.Body) > capBytes {
 			r.Body = r.Body[:capBytes]
 		}
+		if r.Incomplete {
+			if err == nil {
+				err = errProtocol
+			}
+			return nil, r, NoReplay(err)
+		}
 		return nil, r, errors.New("Codex WebSocket upgrade rejected")
 	}
-	ws := &WS{c: c, live: !req.Compress, closed: make(chan struct{}), write: make(chan struct{}, 1), ack: make(chan struct{}, 1), incoming: make(chan frame, 1)}
+	ws := &WS{c: c, live: !req.Compress, closed: make(chan struct{}), write: make(chan struct{}, 1), ack: make(chan struct{}, 1), incoming: make(chan frame, 1), readDone: make(chan struct{})}
 	stats.inflight.Add(1)
 	go ws.receive()
 	return ws, r, nil
@@ -75,6 +82,9 @@ func OpenWS(ctx context.Context, req Request) (*WS, Upgrade, error) {
 func (w *WS) receive() {
 	defer close(w.incoming)
 	defer w.CloseNow()
+	// Publish a peer close before waking a pending write. Local cancellation
+	// may close w.closed earlier, while this reader is still running.
+	defer close(w.readDone)
 	for {
 		tag, data, err := readFrame(w.c, maxMessage)
 		if err != nil {
@@ -149,6 +159,23 @@ func (w *WS) ReadMessage(ctx context.Context) ([]byte, error) {
 	_, data, err := w.ReadFrame(ctx)
 	return data, err
 }
+
+// A peer may close instead of acknowledging a business frame. Preserve the
+// typed close or cancellation without ever treating it as proof of non-delivery.
+func (w *WS) interrupted(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return NoReplay(err)
+	}
+	select {
+	case <-w.readDone:
+		if w.readErr != nil {
+			return NoReplay(w.readErr)
+		}
+	default:
+	}
+	return errInterrupted
+}
+
 func (w *WS) send(ctx context.Context, kind byte, data []byte) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -180,7 +207,7 @@ func (w *WS) send(ctx context.Context, kind byte, data []byte) error {
 	}
 	if err := writeFrame(w.c, kind, data); err != nil {
 		_ = w.CloseNow()
-		return err
+		return w.interrupted(ctx)
 	}
 	if !receipt {
 		return nil
@@ -190,14 +217,15 @@ func (w *WS) send(ctx context.Context, kind byte, data []byte) error {
 		return nil
 	case <-ctx.Done():
 		_ = w.CloseNow()
-		return errInterrupted
 	case <-w.closed:
-		select {
-		case <-w.ack:
-			return nil
-		default:
-			return errInterrupted
-		}
+	}
+	// Receipt delivery and closure can become ready together. A queued W
+	// proves a flushed upstream write even if cancellation won the select.
+	select {
+	case <-w.ack:
+		return nil
+	default:
+		return w.interrupted(ctx)
 	}
 }
 func (w *WS) WriteFrame(ctx context.Context, typ websocket.MessageType, b []byte) error {
