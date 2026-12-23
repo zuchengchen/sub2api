@@ -1,0 +1,21 @@
+name: Codex 0.177.3 macOS reference
+on:
+  push:
+    branches: ['feature/codex-01773-macos-reference']
+    paths:
+      - '.github/workflows/codex-macos-01773.yml'
+      - 'backend/tools/codexgolden/**'
+permissions:
+  contents: read
+jobs:
+  prerequisites:
+    if: github.repository == 'zuchengchen/sub2api' && github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 -I backend/tools/codexgolden/macos/preflight.py
+        env:
+          FIXTURE_HOSTING: ${{ runner.environment }}

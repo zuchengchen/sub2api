@@ -1,0 +1,155 @@
+"""Check only the current disposable macOS CI user's trust and loopback support."""
+import contextlib
+import os
+import pathlib
+import platform
+import secrets
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+
+SEC = "/usr/bin/security"
+SB = "/usr/bin/sandbox-exec"
+OPENSSL = "/usr/bin/openssl"
+
+
+def run(label, *args, allow_failure=False, **kw):
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                timeout=20, check=False, **kw)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{label} timed out") from None
+    if not allow_failure and result.returncode:
+        raise RuntimeError(f"{label} returned {result.returncode}")
+    return result
+
+
+def require_ci():
+    if not (os.environ.get("GITHUB_REPOSITORY") == "zuchengchen/sub2api" and
+            os.environ.get("GITHUB_ACTIONS") == "true" and
+            os.environ.get("FIXTURE_HOSTING") == "github-hosted" and
+            os.environ.get("GITHUB_EVENT_NAME") == "push" and
+            os.getuid() != 0 and sys.platform == "darwin"):
+        raise RuntimeError("Requires the non-root user of a temporary macOS Actions VM")
+    os.umask(0o077)
+
+
+def certificates(p):
+    (p / "req.conf").write_text(f"""[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = CI-{secrets.token_hex(10)}
+[root]
+basicConstraints = critical,CA:true,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[server]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost,IP:127.0.0.1
+""")
+    cmd = [OPENSSL, "req", "-nodes", "-new", "-newkey", "rsa:2048",
+           "-sha256", "-config", "req.conf"]
+    run("test CA", *cmd, "-x509", "-days", "1", "-extensions", "root",
+        "-out", "ca.pem", "-keyout", "ca.key", cwd=p)
+    run("leaf request", *cmd, "-subj", "/CN=localhost", "-out", "leaf.req",
+        "-keyout", "leaf.key", cwd=p)
+    run("leaf signing", OPENSSL, "x509", "-req", "-in", "leaf.req", "-CA", "ca.pem",
+        "-CAkey", "ca.key", "-CAcreateserial", "-sha256", "-days", "1",
+        "-extfile", "req.conf", "-extensions", "server", "-out", "leaf.pem", cwd=p)
+    (p / "ca.key").unlink()
+    run("chain validation", OPENSSL, "verify", "-CAfile", "ca.pem", "leaf.pem", cwd=p)
+
+
+@contextlib.contextmanager
+def user_trust(p):
+    """Use only the user domain and a private keychain. Never use the admin domain."""
+    require_ci()
+    keychain = str(p / "fixture.keychain-db")
+    ca = str(p / "ca.pem")
+    verify = [SEC, "verify-cert", "-L", "-n", "localhost", "-p", "ssl", "-c", str(p / "leaf.pem")]
+    run("explicit anchor check", *verify, "-r", ca)
+    if run("negative control", *verify, allow_failure=True).returncode == 0:
+        raise RuntimeError("fresh leaf was already trusted")
+    previous = shlex.split(run("user keychains", SEC, "list-keychains", "-d", "user").stdout.decode())
+    if not previous:
+        raise RuntimeError("cannot snapshot user search list")
+    secret = secrets.token_hex(24)
+    run("temporary user keychain", SEC, "create-keychain", "-p", secret, keychain)
+    try:
+        run("unlock temporary keychain", SEC, "unlock-keychain", "-p", secret, keychain)
+        run("select keychain", SEC, "list-keychains", "-d", "user", "-s", keychain, *previous)
+        run("user SSL trust", SEC, "add-trusted-cert", "-p", "ssl", "-r", "trustRoot",
+            "-k", keychain, ca)
+        try:
+            run("positive control", *verify)
+            yield
+        finally:
+            run("remove user trust", SEC, "remove-trusted-cert", ca)
+    finally:
+        run("restore keychains", SEC, "list-keychains", "-d", "user", "-s", *previous)
+        run("delete temporary keychain", SEC, "delete-keychain", keychain)
+    if run("cleanup negative control", *verify, allow_failure=True).returncode == 0:
+        raise RuntimeError("temporary CA remains trusted")
+
+
+def loopback_profile(ports):
+    return """(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote unix-socket))
+""" + "".join(f'(allow network-outbound (remote ip "localhost:{port}"))\n' for port in ports)
+
+
+def check_network():
+    with socket.socket() as allowed, socket.socket() as denied:
+        for sock in [allowed, denied]:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            sock.settimeout(2)
+        profile = loopback_profile([allowed.getsockname()[1]])
+        run("network control", SB, "-p", profile, sys.executable, "-I", "-c", """
+import socket, sys, errno
+for port, expected in zip(sys.argv[1:], [0, errno.EPERM]):
+    with socket.socket() as s:
+        s.settimeout(1)
+        rc = s.connect_ex(("127.0.0.1",int(port)))
+        if rc != expected and not (expected and rc == errno.EACCES):
+            raise SystemExit(10 + int(bool(expected)))
+""", str(allowed.getsockname()[1]), str(denied.getsockname()[1]))
+        allowed.accept()[0].close()
+        nested = run("nested tool support", SB, "-p", profile, SB, "-p",
+                     "(version 1)(allow default)(deny network*)", "/usr/bin/true",
+                     allow_failure=True)
+        print(f"loopback=pass second_port=denied nested_tool_sandbox_exit={nested.returncode}", flush=True)
+        if nested.returncode:
+            raise RuntimeError("macOS disallowed the nested tool sandbox")
+
+
+def main():
+    require_ci()
+    print(f"macOS={platform.mac_ver()[0]} arch={platform.machine()}", flush=True)
+    failures = []
+    try:
+        check_network()
+    except (RuntimeError, OSError) as exc:
+        failures.append(str(exc))
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td)
+            certificates(p)
+            with user_trust(p):
+                print("user SSL trust positive and negative controls passed", flush=True)
+            print("user SSL trust removed", flush=True)
+    except (RuntimeError, OSError) as exc:
+        failures.append(str(exc))
+    if failures:
+        sys.exit(", ".join(failures))
+
+
+if __name__ == "__main__":
+    main()
