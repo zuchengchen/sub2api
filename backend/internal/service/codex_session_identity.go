@@ -51,7 +51,7 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 	// ChatGPT identity. The deployment selects those rows independently.
 	// Scope only this per-attempt lookup. Shared device/session identities
 	// and the upstream namespace must never contain a local row ID.
-	eligible := RustCodexEligible(account)
+	eligible := RustCodexEligible(account) && (s == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	if account != nil {
 		contextKey += fmt.Sprintf(":route:%d:%t", account.ID, eligible)
 	}

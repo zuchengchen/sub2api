@@ -768,6 +768,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, sessionHashBody)
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
@@ -1110,7 +1111,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
-		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, sessionHashBody); err != nil {
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, sessionHashBody); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -1741,6 +1742,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
 	}
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, body)
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -1957,7 +1959,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
-		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, body); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}
@@ -3726,6 +3728,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		c, firstMessage, textModel,
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, firstMessage)
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -4012,7 +4015,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, contentModerationWSCloseStatus(wsDecision), contentModerationWSCloseReason(wsDecision))
 			return
 		}
-		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, firstMessage); err != nil {
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, firstMessage); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}

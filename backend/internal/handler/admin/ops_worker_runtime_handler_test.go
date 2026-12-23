@@ -91,6 +91,12 @@ func TestOpsHandlerWorkerRuntimeStatusCodexTransport(t *testing.T) {
 			require.Equal(t, false, s["healthy"])
 			require.NotContains(t, s, "protocol_version")
 			require.NotContains(t, s, "build")
+			confirmed, ok := s["confirmed"].(map[string]any)
+			require.True(t, ok)
+			require.Len(t, confirmed, 5)
+			for _, key := range []string{"http_unary", "http_sse", "http_via_ws", "ws_ctx_pool", "ws_passthrough"} {
+				require.IsType(t, float64(0), confirmed[key])
+			}
 			for _, key := range []string{"http", "ws", "in_flight", "fallbacks", "blocked_replays", "recoveries", "degraded_ms", "degraded"} {
 				require.Contains(t, s, key)
 			}

@@ -301,6 +301,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	sawBareError := false
 	sawResponseFailed := false
 	terminalEventType := ""
+	var confirmation codexSSEConfirmation
 	responsesSemanticOutputSeen := false
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
@@ -534,6 +535,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return resultWithUsage(), fmt.Errorf("upstream response failed: %s", failedMessage)
 		}
 		logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
+		confirmation.finish(c, clientOutputStarted && !clientDisconnected && !failureDelivered && !sawBareError && ctx.Err() == nil)
 		return resultWithUsage(), nil
 	}
 	handleScanErr := func(scanErr error) (*openaiStreamingResult, error, bool) {
@@ -695,6 +697,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			appendOpenAIStreamedBillingDelta(eventType, dataBytes, &streamedBilling)
 			// 初始上游 data 的 type 只解析一次：原始值保持终止事件的精确匹配，规范化值供后续分支复用。
 			if openAIStreamEventIsTerminalWithType(data, eventType) {
+				confirmation.observe(resp, dataBytes, eventType, responseID, suppressCurrentEvent || sawFailedEvent || failureDelivered)
 				sawTerminalEvent = true
 				terminalEventType = eventType
 				if strings.TrimSpace(data) == "[DONE]" {
@@ -1002,6 +1005,9 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			return
 		}
 
+		if confirmation.valid && line == "" && eventInProgress && !suppressCurrentEvent && !failureDelivered {
+			confirmation.dispatched = true
+		}
 		// A blank line dispatches a guarded event from the attempt-local stage.
 		if stageFirstOutput && line == "" {
 			pendingSSEEventType = ""
@@ -2261,7 +2267,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, prepareOpenAIImageOutput(c, body))
+		rendered := prepareOpenAIImageOutput(c, body)
+		c.Data(resp.StatusCode, contentType, rendered)
+		markConfirmedCodexUnary(c, resp, rendered)
 	}
 
 	return &openaiNonStreamingResult{
@@ -2411,7 +2419,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		// 上游的 Content-Type（text/event-stream）已复制到响应头，而 c.Data
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
 		c.Writer.Header().Set("Content-Type", contentType)
-		c.Data(resp.StatusCode, contentType, prepareOpenAIImageOutput(c, body))
+		rendered := prepareOpenAIImageOutput(c, body)
+		c.Data(resp.StatusCode, contentType, rendered)
+		markConfirmedCodexUnary(c, resp, rendered)
 	}
 
 	return &openaiNonStreamingResult{

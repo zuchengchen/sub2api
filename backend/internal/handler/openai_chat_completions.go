@@ -201,6 +201,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	defer inflightRelease()
 
 	sessionHash := h.gatewayService.GenerateChatCompletionsSessionHash(c, body, forwardModel)
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, body)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
 	maxAccountSwitches := h.maxAccountSwitches
@@ -427,7 +428,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
-		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, body); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}

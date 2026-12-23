@@ -14,11 +14,17 @@ import (
 // ReserveCodexSession runs after final admission, before credential or wire
 // profile selection. Only the original scheduler decision can attest to a
 // pre-existing binding. A fresh lookup would see our own admission write.
-func (d OpenAIAccountScheduleDecision) ReserveCodexSession(c *gin.Context, account *Account, hash string, body []byte) error {
-	if !codextransport.SessionStoreEnabled() {
+func (s *OpenAIGatewayService) ReserveCodexSession(c *gin.Context, d OpenAIAccountScheduleDecision, account *Account, hash string, body []byte) error {
+	if !codextransport.SessionStoreEnabled() || s == nil || s.pluginManager.ShouldRouteOpenAIOAuth(account) {
 		return nil
 	}
-	return d.reserveCodexSession(c, account, hash, body, reserveCodexProfile(c, true), reserveCodexProfile(c, false))
+	return d.reserveCodexSession(c, account, hash, body, func(id int64, scoped string) error {
+		legacy, err := confirmedCodexBinding(c, hash, id)
+		if err != nil {
+			return err
+		}
+		return reserveCodexProfile(c, legacy)(id, scoped)
+	}, reserveCodexProfile(c, false))
 }
 
 func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, account *Account, hash string, body []byte, retain, reserve func(int64, string) error) error {
@@ -42,6 +48,24 @@ func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, accou
 	legacy := original && d.SelectedAccountID == account.ID && d.StickySessionHit &&
 		d.Layer != openAIAccountScheduleLayerGuardianParent && hash != ""
 
+	session, seed := codexIngressSession(c, key, body)
+	if session == "" {
+		return nil
+	}
+	legacy = legacy && seed != "" && hash == DeriveSessionHashFromSeed(seed)
+	scoped := codexTransportSession(c, account, session)
+	if scoped == "" {
+		return nil
+	}
+	if legacy {
+		// Also reserves the route atomically. Never replace an existing pin.
+		return retain(account.ID, scoped)
+	}
+	return reserve(account.ID, scoped)
+}
+
+// Both observations must use the same explicit conversation evidence.
+func codexIngressSession(c *gin.Context, key *APIKey, body []byte) (string, string) {
 	// Match codexSessionIdentity. Never reserve a route using a prompt,
 	// response ID, generated anonymous session or WS fallback seed.
 	h := c.Request.Header
@@ -58,11 +82,11 @@ func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, accou
 		// an unambiguous identity and match the exact session it would stage.
 		session = validatedResponsesClaudeSession(c, body)
 		if session == "" || session != extractClaudeCodeSessionID(c, body) {
-			return nil
+			return "", ""
 		}
 	}
 	if session == "" || session == c.GetString("codex_anonymous_http_session") {
-		return nil
+		return "", ""
 	}
 	if claude {
 		// Mirror resolveOpenAIMessagesMetadataSession only for a verified
@@ -71,30 +95,25 @@ func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, accou
 		if seed == "" {
 			seed = payload.Get("model").Str + "-" + strings.TrimSpace(payload.Get("metadata.user_id").Str)
 		}
-		legacy = legacy && explicitOpenAIRequestSessionID(c, body) == "" && hash == DeriveSessionHashFromSeed(seed)
+		if explicitOpenAIRequestSessionID(c, body) == "" {
+			return session, seed
+		}
 	} else if header := extractClientSessionID(h); header != "" {
 		if header != session {
-			return nil
+			return "", ""
 		}
-		legacy = legacy && hash == DeriveSessionHashFromSeed(header)
-	} else if legacy {
+		return session, header
+	} else {
 		// A thread can identify a new route, but an old binding must also
 		// match the authenticated scheduler seed rather than body affinity.
 		if thread == "" {
 			thread = session
 		}
-		legacy = explicitOpenAIHeaderSessionID(c) == "" && payload.Get("prompt_cache_key").String() == "" &&
-			hash == DeriveSessionHashFromSeed(gptAccountThreadSeed(key, session, thread))
+		if explicitOpenAIHeaderSessionID(c) == "" && payload.Get("prompt_cache_key").String() == "" {
+			return session, gptAccountThreadSeed(key, session, thread)
+		}
 	}
-	scoped := codexTransportSession(c, account, session)
-	if scoped == "" {
-		return nil
-	}
-	if legacy {
-		// Also reserves the route atomically. Never replace an existing pin.
-		return retain(account.ID, scoped)
-	}
-	return reserve(account.ID, scoped)
+	return session, ""
 }
 
 // A speculative socket precedes normal scheduling. A positive sticky hit

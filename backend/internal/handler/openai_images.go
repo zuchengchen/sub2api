@@ -158,6 +158,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	defer inflightDone()
 
 	sessionHash := h.gatewayService.GenerateExplicitSessionHash(c, body)
+	h.gatewayService.CaptureCodexSessionBinding(c, openAICompatibleRequestPlatform(c.Request.Context(), apiKey), sessionHash, body)
 	requestCtx := service.WithOpenAIImageSizeRouting(service.WithOpenAIImagesEndpoint(service.WithOpenAIImageGenerationIntent(c.Request.Context())), parsed.Size)
 	requestCtx = service.WithOpenAIForwardModel(requestCtx, channelMapping.MappedModel, false)
 	c.Request = c.Request.WithContext(requestCtx)
@@ -283,7 +284,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
-		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, body); err != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
 			}

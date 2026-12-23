@@ -2072,6 +2072,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				status := eventResponse.Get("status").String()
 				delivered := !clientDisconnected && !turnInterrupt.requested
 				webSearchHistory.complete(eventResponse.Get("id").String(), delivered && successfulOpenAIResponseAuthOwnerTerminal(terminalEvent) && (status == "" || status == "completed"))
+				if delivered && wroteDownstream && businessWrite && observedFirstOutput && terminalEventCount == 1 &&
+					terminalEvent == "response.completed" && status == "completed" && !turnBilling.overloaded &&
+					turnInterrupt.ready() && turnInterrupt.reusable() && ctx.Err() == nil && lease.rustConfirmedTransport() &&
+					confirmedCodexText(upstreamMessage, true, responseID) {
+					confirmedCodex.pool.Add(1)
+				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
 				if clientDisconnected && !turnInterrupt.requested {
 					lease.MarkBroken()

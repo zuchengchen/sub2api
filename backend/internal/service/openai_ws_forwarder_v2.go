@@ -895,6 +895,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
+	var terminalWritten bool
 	bufferedEventCount := 0
 	flushedBufferedEventCount := 0
 	firstEventType := ""
@@ -1038,7 +1039,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
-		_, wErr := c.Writer.Write(frame)
+		n, wErr := c.Writer.Write(frame)
+		if forceFlush && wErr == nil && n == len(frame) && lease.rustConfirmedTransport() {
+			terminalWritten = confirmedCodexText(message, true, responseID)
+		}
 		if wErr == nil {
 			s.noteOpenAICodexTurnStateEvent(c, account, message)
 			wroteDownstream = true
@@ -1926,7 +1930,9 @@ readLoop:
 		} else {
 			finalResponse = stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse)
 		}
-		c.Data(http.StatusOK, "application/json", prepareOpenAIImageOutput(c, finalResponse))
+		rendered := prepareOpenAIImageOutput(c, finalResponse)
+		c.Data(http.StatusOK, "application/json", rendered)
+		terminalWritten = lease.rustConfirmedTransport() && c.Writer.Size() == len(rendered) && confirmedCodexText(rendered, false, responseID)
 	} else {
 		flushStreamWriter(true)
 	}
@@ -1988,6 +1994,10 @@ readLoop:
 
 	if billing.overloaded && len(pendingOverload) > 0 {
 		return partialResultWithUsage(), errors.New("upstream websocket overloaded")
+	}
+	if upstreamTerminalEvent == "response.completed" && terminalWritten && terminalEventCount == 1 && cleanExit && observedFirstOutput &&
+		!interruptState.requested && !clientDisconnected && ctx.Err() == nil && confirmedCodexClient(c) {
+		confirmedCodex.viaWS.Add(1)
 	}
 	return resultWithUsage(), nil
 }

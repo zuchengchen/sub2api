@@ -1328,6 +1328,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		upstreamFrames = missingContext
 	}
 	turnBilling := newOpenAIOverloadBilling(account)
+	var confirmation codexPassthroughConfirmation
 	var interruptedTurnErr error
 	bareOverloadWritten := false
 	observedTurn := false
@@ -1498,6 +1499,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 				}
 				if openAIWSPassthroughIsTerminalOutput(payload) {
+					if rustCodexWS(upstreamConn) {
+						confirmation.terminal(ctx, relayUpstreamFrameConn.businessWrites.Load(), uint64(completedTurns.Load()),
+							writeErr == nil && missingContext.canceled == nil, payload, completedResponseID)
+					}
 					missingContext.pending = openAINativeWSMissingContext{}
 					missingContext.responseID = ""
 					missingContext.started = false

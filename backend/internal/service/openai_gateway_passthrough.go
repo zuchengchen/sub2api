@@ -2560,6 +2560,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	sawBareError := false
 	sawResponseFailed := false
 	terminalEventType := ""
+	var confirmation codexSSEConfirmation
 	semanticOutputSeen := false
 	capacityFailoverSuppressedLogged := false
 	failedMessage := ""
@@ -2955,6 +2956,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				terminalEventType = "[DONE]"
 			}
 			if openAIStreamEventIsTerminalWithType(trimmedData, eventType) {
+				confirmation.observe(resp, dataBytes, eventType, responseID, suppressCurrentEvent || sawFailedEvent || failureDelivered)
 				sawTerminalEvent = true
 				if trimmedData != "[DONE]" {
 					terminalEventType = eventType
@@ -3042,6 +3044,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				semanticOutputPendingFlush = semanticOutputPendingFlush || lineHasSemanticOutput
 				if line == "" {
 					flushPendingOutput()
+					confirmation.dispatched = confirmation.valid
 				}
 			}
 		}
@@ -3127,6 +3130,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		s.clearOpenAIProxyStreamDisconnect(account)
 	}
 	logOpenAISuccessMissingUsage(ctx, c, account, resp, usage, terminalEventType, clientDisconnected)
+	confirmation.finish(c, clientOutputStarted && !clientDisconnected && !failureDelivered && !sawBareError && ctx.Err() == nil)
 
 	return resultWithUsage(), nil
 }
@@ -3227,6 +3231,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	}
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
+		markConfirmedCodexUnary(c, resp, body)
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
@@ -3339,6 +3344,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSON(resp *http.Response, c
 		// 不会覆盖已存在的 Content-Type，这里需显式设置为聚合后的类型。
 		c.Writer.Header().Set("Content-Type", contentType)
 		c.Data(resp.StatusCode, contentType, body)
+		markConfirmedCodexUnary(c, resp, body)
 	}
 
 	return &openaiNonStreamingResultPassthrough{

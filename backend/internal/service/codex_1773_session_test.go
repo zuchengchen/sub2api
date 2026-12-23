@@ -107,3 +107,17 @@ func TestCodex1773ImagePreservesAdmittedRouteWithoutSendingSession(t *testing.T)
 		require.Equal(t, original, d.Rust)
 	}
 }
+
+func TestCodex1773PluginSelectionKeepsExistingWireProfile(t *testing.T) {
+	codexSourceTestState(t)
+	path := filepath.Join(t.TempDir(), "policy")
+	require.NoError(t, os.WriteFile(path, []byte(`{"mode":"all"}`), 0600))
+	t.Setenv(codextransport.RolloutEnv, path)
+	s, c, a := sourceTestHandshake(t)
+	s.pluginManager = &PluginManager{}
+	s.pluginManager.route.Store(&pluginRoute{rolloutPercent: 100})
+	require.True(t, s.pluginManager.ShouldRouteOpenAIOAuth(a))
+	require.NotEqual(t, codexWireRelease1773, s.codexSessionIdentity(c, a, nil).profile)
+	s.pluginManager.route.Store(nil)
+	require.Equal(t, codexWireRelease1773, s.codexSessionIdentity(c, a, nil).profile)
+}

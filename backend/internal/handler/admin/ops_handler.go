@@ -37,17 +37,25 @@ func (h *OpsHandler) GetWorkerRuntimeStatus(c *gin.Context) {
 		return
 	}
 	response.Success(c, workerRuntimeStatusResponse{
-		Scope:             "process",
-		Workers:           projectWorkerRuntimeSnapshots(h.workerRuntime.Snapshot()),
-		CodexTransport:    codextransport.Snapshot(c.Request.Context()),
+		Scope:   "process",
+		Workers: projectWorkerRuntimeSnapshots(h.workerRuntime.Snapshot()),
+		CodexTransport: codexTransportRuntime{
+			Status:    codextransport.Snapshot(c.Request.Context()),
+			Confirmed: service.SnapshotCodexConfirmed(),
+		},
 		OpenAIWS:          service.SnapshotOpenAIWSRecovery(),
 		OpenAIWSTransport: h.opsService.SnapshotOpenAIWSTransport(),
 		GatewayRecovery:   service.SnapshotGatewayRecovery(),
 	})
 }
 
+type codexTransportRuntime struct {
+	codextransport.Status
+	Confirmed service.CodexConfirmed `json:"confirmed"`
+}
+
 type workerRuntimeStatusResponse struct {
-	CodexTransport    codextransport.Status             `json:"codex_transport"`
+	CodexTransport    codexTransportRuntime             `json:"codex_transport"`
 	OpenAIWSTransport service.OpenAIWSTransportSnapshot `json:"openai_ws_transport"`
 	GatewayRecovery   map[string]uint64                 `json:"gateway_recovery"`
 	OpenAIWS          map[string]uint64                 `json:"openai_ws"`
