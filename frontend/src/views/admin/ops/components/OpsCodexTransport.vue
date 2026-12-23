@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { OpsCodexTransportMetrics, OpsCodexTransportStatus } from '@/api/admin/ops'
+import type { OpsCodexConfirmed, OpsCodexTransportMetrics, OpsCodexTransportStatus } from '@/api/admin/ops'
 
 const props = defineProps<{
   status: OpsCodexTransportStatus
@@ -45,6 +45,9 @@ function averageMs(metrics?: OpsCodexTransportMetrics) {
 }
 
 const metrics = ['rust_attempts', 'go_attempts', 'rust_responses', 'transport_errors'] as const
+const confirmedRoutes = [
+  'http_unary', 'http_sse', 'http_via_ws', 'ws_ctx_pool', 'ws_passthrough',
+] as const satisfies readonly (keyof OpsCodexConfirmed)[]
 const counters = [
   'in_flight', 'active_http', 'active_ws', 'queued', 'resident_bytes', 'fd_count',
   'stream_errors', 'socket_unavailable', 'recovery_holds', 'connect_failures', 'blocked_replays',
@@ -100,6 +103,18 @@ const counters = [
           <dd>{{ count(status[key]) }}</dd>
         </div>
       </dl>
+    </details>
+    <details v-if="!summaryOnly && status.confirmed" class="border-t border-gray-200 pt-2 dark:border-white/10">
+      <summary class="cursor-pointer font-medium">{{ label('confirmedTitle') }}</summary>
+      <p class="my-2 text-gray-600 dark:text-gray-300">{{ label('confirmedScope') }}</p>
+      <dl class="grid grid-cols-1 gap-x-4 gap-y-1 tabular-nums sm:grid-cols-2">
+        <div v-for="key in confirmedRoutes" :key="key" class="flex items-baseline justify-between gap-2">
+          <dt class="text-gray-600 dark:text-gray-300">{{ label(key) }}</dt>
+          <dd class="text-right font-medium">{{ count(status.confirmed?.[key]) }}</dd>
+        </div>
+      </dl>
+      <p class="mt-2 text-gray-600 dark:text-gray-300">{{ label('confirmedExclusions') }}</p>
+      <p class="mt-1 text-gray-600 dark:text-gray-300">{{ label('confirmedLimits') }}</p>
     </details>
   </section>
 </template>

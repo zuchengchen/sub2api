@@ -4,6 +4,7 @@ import { createI18n } from 'vue-i18n'
 import type { OpsCodexTransportStatus } from '@/api/admin/ops'
 import en from '@/i18n/locales/en/admin/ops'
 import zh from '@/i18n/locales/zh/admin/ops'
+import OpsCodexTransport from './OpsCodexTransport.vue'
 import OpsWorkerRuntimeCard from './OpsWorkerRuntimeCard.vue'
 
 function snapshot(): OpsCodexTransportStatus {
@@ -49,6 +50,50 @@ describe('Codex outbound status', () => {
     expect(section.get('details dl').findAll('dd').map(node => node.text())).toEqual([
       '76', '84', '5', '5', '31', '0', '65,536', '51', '7', '0', '11', '6', '3', '17', '2', '325',
     ])
+  })
+
+  it.each([['en', en], ['zh', zh]] as const)('shows a separate lower bound for confirmed Rust completions in %s', (locale, messages) => {
+    const status = snapshot()
+    status.confirmed = {
+      http_unary: 12345, http_sse: 0, http_via_ws: 41, ws_ctx_pool: 28, ws_passthrough: 64,
+    }
+    const details = render(status, locale).get('section').findAll('details')
+    const copy = messages.ops.codexTransport
+    expect(details).toHaveLength(2)
+    expect(details[0].text()).not.toContain(copy.confirmedTitle)
+    const counts = details[1]
+    expect(counts.get('summary').text()).toBe(copy.confirmedTitle)
+    expect(counts.text()).toContain(copy.confirmedScope)
+    expect(counts.text()).toContain(copy.confirmedExclusions)
+    expect(counts.text()).toContain(copy.confirmedLimits)
+    expect(counts.text()).not.toContain('admin.ops.')
+    expect(counts.text()).not.toContain('%')
+    expect(counts.findAll('dt').map(node => node.text())).toEqual([
+      copy.http_unary, copy.http_sse, copy.http_via_ws, copy.ws_ctx_pool, copy.ws_passthrough,
+    ])
+    expect(counts.findAll('dd').map(node => node.text())).toEqual(['12,345', '0', '41', '28', '64'])
+  })
+
+  it('omits absent confirmation data and separates missing, invalid and zero values during refresh', async () => {
+    const wrapper = render(snapshot())
+    expect(wrapper.get('section').findAll('details')).toHaveLength(1)
+    const confirmed = { http_sse: 0, ws_ctx_pool: -1, ws_passthrough: Number.MAX_SAFE_INTEGER + 1 }
+    await wrapper.setProps({ status: runtime({ ...snapshot(), confirmed }) })
+    const counts = wrapper.get('section').findAll('details')[1]
+    const missing = en.ops.noData
+    expect(counts.findAll('dd').map(node => node.text())).toEqual([missing, '0', missing, missing, missing])
+    await wrapper.setProps({ status: runtime(snapshot()) })
+    expect(wrapper.text()).not.toContain(en.ops.codexTransport.confirmedTitle)
+  })
+
+  it('keeps confirmation counts off the settings summary', () => {
+    const i18n = createI18n({ legacy: false, locale: 'en', messages: { en: { admin: en } } })
+    const wrapper = mount(OpsCodexTransport, {
+      global: { plugins: [i18n] },
+      props: { summaryOnly: true, status: { ...snapshot(), confirmed: { http_unary: 5 } } },
+    })
+    expect(wrapper.find('details').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(en.ops.codexTransport.confirmedTitle)
   })
 
   it('hides the section for older responses and differentiates absent measurements from zeros', () => {

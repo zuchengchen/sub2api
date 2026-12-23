@@ -1352,7 +1352,18 @@ export interface OpsCodexTransportMetrics {
   header_time_us: number
 }
 
+// Confirmed completions form a lower bound. Older gateways omit these
+// process counters, so a missing value must remain distinct from zero.
+export interface OpsCodexConfirmed {
+  http_unary?: number
+  http_sse?: number
+  http_via_ws?: number
+  ws_ctx_pool?: number
+  ws_passthrough?: number
+}
+
 export interface OpsCodexTransportStatus {
+  confirmed?: OpsCodexConfirmed
   mode: string
   selected_accounts: number
   target_version: string
