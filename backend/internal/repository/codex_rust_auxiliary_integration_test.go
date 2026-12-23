@@ -47,7 +47,7 @@ const auxRustDeadline = 8 * time.Second
 
 // The integration target deliberately fails without an explicit release binary.
 // It never contacts a system service or inherits a proxy, credential or CA path.
-func startAuxRustWorker(t *testing.T, ca []byte) {
+func startAuxRustWorker(t *testing.T, ca []byte) func() {
 	t.Helper()
 	bin := os.Getenv("SUB2API_CODEX_RUST_TEST_BIN")
 	if !filepath.IsAbs(bin) {
@@ -76,7 +76,24 @@ func startAuxRustWorker(t *testing.T, ca []byte) {
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait(); close(exited) }()
+	reaped := false
+	kill := func() {
+		t.Helper()
+		require.NoError(t, cmd.Process.Kill())
+		select {
+		case err := <-exited:
+			reaped = true
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			require.Equal(t, syscall.SIGKILL, exit.ProcessState.Sys().(syscall.WaitStatus).Signal())
+		case <-time.After(auxRustDeadline):
+			t.Fatal("worker did not exit on SIGKILL")
+		}
+	}
 	t.Cleanup(func() {
+		if reaped {
+			return
+		}
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		select {
 		case err := <-exited:
@@ -105,7 +122,7 @@ func startAuxRustWorker(t *testing.T, ca []byte) {
 				require.NotEmpty(t, s.Build)
 				require.Equal(t, "0.177.3", s.Version)
 				require.Equal(t, "0.177.3", s.Protocol)
-				return
+				return kill
 			}
 		}
 	}
