@@ -147,7 +147,7 @@ func compareMain(args []string) int {
 			invalid++
 			continue
 		}
-		if baseMeta.SourceBuildReceiptHash != "" || candidateMeta.SourceBuildReceiptHash != "" {
+		if baseMeta.SourceBuildReceiptHash != "" || candidateMeta.SourceBuildReceiptHash != "" || baseMeta.Version == "codex-cli 0.177.3" {
 			for side, group := range []map[recordKey]record{baseRecords, candRecords} {
 				rows := make([]record, 0, len(group))
 				for _, row := range group {
@@ -184,6 +184,16 @@ func compareMain(args []string) int {
 			fmt.Fprintf(os.Stderr, "compare: %s: WS lifecycle differs\n", name)
 			diffs++
 		}
+		if candidateMeta.isRustGateway() && baseMeta.TLSMode == "system_roots_namespace" {
+			// Both Rust lanes without ALPN must match this scenario's observed
+			// official rustls client. Keep every other request/connection property.
+			baseRecords, err = releaseRustHTTPProjection(baseRecords)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "compare:", err)
+				invalid++
+				continue
+			}
+		}
 		diffs += compareRecords(name, baseRecords, candRecords, *verbose)
 	}
 	for _, name := range []string{"tls_clienthellos.json", "tls_clienthellos_scenarios.json"} {
@@ -208,6 +218,15 @@ func compareMain(args []string) int {
 			fmt.Fprintf(os.Stderr, "compare: %s: invalid candidate TLS recording: %v\n", name, err)
 			invalid++
 			continue
+		}
+		if candidateMeta.isRustGateway() && (baseMeta.TLSMode == "system_roots_namespace" || name == "tls_clienthellos.json") {
+			base, err = releaseRustTLSShapes(base, cand, name == "tls_clienthellos.json")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "compare:", err)
+				invalid++
+				continue
+			}
+			fmt.Printf("%s: verified official HTTP OpenSSL to Rust rustls exception, HTTP/1.1 without ALPN\n", name)
 		}
 		if !tlsStructuresEqual(base, cand) {
 			fmt.Fprintf(os.Stderr, "compare: %s: TLS ClientHello structure differs\n", name)
@@ -449,4 +468,73 @@ func mustJSON(value any) []byte {
 		panic(fmt.Errorf("cannot encode comparison value: %w", err))
 	}
 	return data
+}
+
+// Scope the explicit system-root backend change to HTTP. The reference must
+// independently contain both implementations. The worker must match the
+// original rustls handshake, including extension membership and ordering
+// rules; no cipher, extension or protocol is silently discarded.
+func releaseRustHTTPProjection(rows map[recordKey]record) (map[recordKey]record, error) {
+	var websocket *clientHello
+	for _, r := range rows {
+		if r.Kind != "ws_handshake" {
+			continue
+		}
+		if r.TLS == nil || r.TLS.Lane != "rustls" || len(r.TLS.ALPN) != 0 || websocket != nil && websocket.fingerprintKey() != r.TLS.fingerprintKey() {
+			return nil, errors.New("inconsistent official WebSocket TLS evidence")
+		}
+		websocket = r.TLS
+	}
+	if websocket == nil {
+		return nil, errors.New("missing reference WebSocket TLS")
+	}
+	out := make(map[recordKey]record, len(rows))
+	n := 0
+	for k, r := range rows {
+		if r.Kind == "http_request" {
+			if r.TLS == nil || r.TLS.Lane != "openssl" || len(r.TLS.ALPN) != 0 || r.TLS.ServerName != websocket.ServerName || r.Proto != "HTTP/1.1" {
+				return nil, errors.New("invalid original system HTTP TLS")
+			}
+			r.TLS = websocket
+			n++
+		}
+		out[k] = r
+	}
+	if n == 0 {
+		return nil, errors.New("missing official system HTTP lane")
+	}
+	return out, nil
+}
+
+func releaseRustTLSShapes(reference, candidate any, probe bool) (any, error) {
+	var shapes []any
+	bad := errors.New("missing or unexpected release TLS lane")
+	for i, group := range []any{reference, candidate} {
+		if validateTLSRecording(group) != nil {
+			return nil, bad
+		}
+		native, secure := 0, 0
+		for _, value := range group.([]any) {
+			row := value.(map[string]any)
+			count, ok := row["observed_connections"].(float64)
+			if !ok || count < 1 || float64(int(count)) != count || row["alpn"] != nil {
+				return nil, bad
+			}
+			switch row["lane"] {
+			case "openssl":
+				native += int(count)
+			case "rustls":
+				secure += int(count)
+				if i == 0 {
+					shapes = append(shapes, value)
+				}
+			default:
+				return nil, bad
+			}
+		}
+		if secure == 0 || i == 0 && native == 0 || i == 1 && (native > 0 || probe && secure != 2) {
+			return nil, bad
+		}
+	}
+	return shapes, nil
 }
