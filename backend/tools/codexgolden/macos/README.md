@@ -4,9 +4,10 @@
 
 ## 测试分支与产物
 
-向专用测试分支 `feature/codex-01773-macos-reference` 提供以下五个文件，保留该分支已有的 `backend/go.mod`、`backend/go.sum` 和 `build.sh` 显式列出的录制器源码。其余文件可留在本机。
+专用测试分支 `feature/codex-01773-macos-reference` 以 `47df5bcb86691022a143cdfffa45ecbec289ac59` 为基线。以下六个文件是相对基线的完整差异。其中 `fakeupstream.go` 还检查 HTTP/1.1 的最后一个空分块是否完整写出，避免把截断的 SSE 计为成功。其余录制器源码、`backend/go.mod` 和 `backend/go.sum` 保持基线版本。
 
 - `.github/workflows/codex-macos-01773.yml`
+- `backend/tools/codexgolden/fakeupstream.go`
 - `backend/tools/codexgolden/mac_record_test.go`
 - `backend/tools/codexgolden/macos/build.sh`
 - `backend/tools/codexgolden/macos/capture.py`
@@ -25,10 +26,11 @@
 在独立目录还原推送给 GitHub 的录制器，并仅复制离线校对代码。录制器与网关源码分别固定，防止候选实现影响官方参考。使用固定 Go 1.27.5、已经准备好的依赖和 Python 3。指定私有临时目录，路径使用绝对路径。以下 `CALIBRATION` 是包括 `ws_initial.jsonl` 及 `raw/ws_initial-ws-connections.json` 的本次 Linux 系统根合成样本目录，`PACKAGE_REPORT` 是本次独立核验的两个 macOS 包清单。
 
 ```bash
+set -euo pipefail
 umask 077
 export GOPROXY=off GOTOOLCHAIN=local GOTELEMETRY=off
 tools=backend/tools/codexgolden/macos
-REVISION=f9a5314835b3473c7cba2107dc57c7769d58e18e
+REVISION=30f2097355f20ada4839e29d3227684a14132a61
 git fetch origin refs/heads/feature/codex-01773-macos-reference
 test "$(git rev-parse FETCH_HEAD)" = "$REVISION"
 mkdir "$PRIVATE_TMP/direct"

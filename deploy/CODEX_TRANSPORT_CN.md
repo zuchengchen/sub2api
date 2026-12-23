@@ -18,7 +18,7 @@
 
 ## 发布前隔离验证
 
-在本次隔离工作树执行，使用独立配置、测试数据库和 Redis。禁止使用真实凭据，禁止用生产服务执行故障注入。仅在已核验仓库、标签、锁文件和工具链后构建。以下示例从项目根目录的 Bash 会话开始，`TAG` 由本次正式发布记录提供。
+在本次隔离工作树执行，使用独立配置、测试数据库和 Redis。禁止使用真实凭据，禁止用生产服务执行故障注入。仅在已核验仓库、标签、锁文件和工具链后构建。以下示例从项目根目录的 Bash 会话开始，`TAG` 由本次正式发布记录提供。准备 Go 1.27.5、Rust 1.97.1（含 rustfmt 和 clippy）、C 编译器、Node.js 24 和 pnpm 9.15.9。需要在离线构建前按锁文件备齐依赖。
 
 ```bash
 set -euo pipefail
@@ -31,8 +31,12 @@ commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
 test "$commit" = "$(git rev-parse HEAD)"
 dirty=$(git status --porcelain)
 test -z "$dirty"
+test "$(backend/scripts/resolve-version.sh)" = 0.2.29.9
+test "$(backend/scripts/resolve-release-url.sh)" = "https://github.com/zuchengchen/sub2api/releases/tag/$TAG"
+pnpm --dir frontend install --frozen-lockfile
 export SUB2API_CODEX_RUST_BUILD="$TAG@$commit"
-export CARGO_TARGET_DIR="$(mktemp -d)"
+CARGO_TARGET_DIR=$(mktemp -d)
+export CARGO_TARGET_DIR
 (
   cd backend/rust/codex-transport
   rustc -Vv
@@ -45,8 +49,10 @@ export SUB2API_CODEX_RUST_TEST_BIN="$CARGO_TARGET_DIR/release/codex-transport"
 test "$("$SUB2API_CODEX_RUST_TEST_BIN" --version)" = "$SUB2API_CODEX_RUST_BUILD codex=0.177.3 ipc=1"
 (
   cd backend
+  go mod verify
   go test -count=1 -tags rustintegration -v ./internal/pkg/codextransport
 )
+test -z "$(git status --porcelain)"
 pnpm --dir frontend run build
 (
   cd backend
@@ -157,6 +163,8 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 运维响应的 `codex_transport.confirmed` 分为 `http_unary`、`http_sse`、`http_via_ws`、`ws_ctx_pool` 和 `ws_passthrough`。它是本进程中已核对 Rust 路径、有效文本、终态和下游写出的成功次数下界。工具调用、预热、纯推理、辅助接口、超过 16 KiB 的终态、缺少有效用量或写入凭证的响应都不能依此确认。不得用这些计数计算完整成功率、证明某一指定账号的成功、确认客户端已阅读内容或替代账务记录。
 
 ## 本机故障与恢复
+
+计划停止或升级前先执行 `publish_codex_policy off`。检查存量 Rust 路由和活跃连接，确认任务已排空，再执行 `sudo systemctl stop sub2api-codex.service`。检查服务已停止且 Socket 已清理。使用新标签的构件及配套单元升级后，重新运行单元验证和 `sudo systemctl daemon-reload`，执行 `sudo systemctl start sub2api-codex.service`。重新检查进程摘要、版本、Socket、IPC 健康和两项服务状态，保持关闭新分流直到分批验证开始。
 
 只有明确未交付本机服务或上游连接前明确未发送的请求才能进入降级判断。新会话须有首轮证明并独占首次尝试，独立请求也须通过原有授权和重放检查。已经选定的协议在本次会话内保持一致。生产网关从 Redis 恢复路由，重启会断开进程内连接并重置本地计数。只有未接入 Redis 的独立录制等环境使用进程内路由表，容量为 65,536，空闲 24 小时到期。该表在进程退出后失效。
 
