@@ -1110,6 +1110,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
+		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, sessionHashBody); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
+		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		sameAccountRetry = nil
@@ -1949,6 +1956,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			return
 		} else if reselect {
 			continue
+		}
+		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
 		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
@@ -3996,6 +4010,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			writeContentModerationGateWSError(ctx, wsConn, wsDecision)
 			closeOpenAIClientWS(wsConn, contentModerationWSCloseStatus(wsDecision), contentModerationWSCloseReason(wsDecision))
+			return
+		}
+		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, firstMessage); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "session routing unavailable, please retry")
 			return
 		}
 		// Account selection starts a fresh upstream attempt. Clear any model

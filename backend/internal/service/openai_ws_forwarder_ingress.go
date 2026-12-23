@@ -1536,6 +1536,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if err := lease.writeRequest(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout(), businessWrite, "ctx_pool"); err != nil {
+			if businessWrite {
+				err = lease.businessTransportError(err)
+			}
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
@@ -1757,6 +1760,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if !bareOverloadWritten {
 					turnBilling.classifyReadFailure(c, readErr, clientDisconnected || ctx.Err() != nil)
 					auditOpenAIReadFailure(c, account, OpenAIAttemptEvents(c), "", turnBilling.wsDiagnostic(responseID, &usage))
+				}
+				if businessWrite {
+					readErr = lease.businessTransportError(readErr)
 				}
 				return partialResultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", fmt.Errorf("read upstream websocket event: %w", readErr), !canReplayTurn())
 			}

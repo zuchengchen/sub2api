@@ -955,6 +955,11 @@ func (s *TokenRefreshService) refreshWithRetryWithRateGate(
 			}
 			return ctxErr
 		}
+		// A consumed token cannot be safely replayed after an interrupted IPC
+		// exchange. Avoid both a second attempt and an account-level penalty.
+		if errors.Is(err, ErrCodexOAuthDeliveryUnknown) {
+			return err
+		}
 		if errors.Is(err, errRefreshSkipped) {
 			return errRefreshSkipped
 		}

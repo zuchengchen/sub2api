@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -26,6 +27,8 @@ type OpenAIOAuthService struct {
 	storedRefreshExecutor  OAuthRefreshExecutor
 	refreshFailureRecorder CredentialOperationRefreshRecorder
 	refreshRecorderMu      sync.RWMutex
+	codexRefreshMu         sync.Mutex
+	codexRefreshGrants     map[[sha256.Size]byte]struct{} // SHA-256 of a pending or unconfirmed refresh token, never raw credentials
 }
 
 func (s *OpenAIOAuthService) SetRefreshFailureRecorder(recorder CredentialOperationRefreshRecorder) {
@@ -213,9 +216,24 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		clientID = openai.ClientID
 	}
 
-	// Exchange code for token
+	// Claim a Codex login only after checking its state and proxy. Two
+	// callbacks can both pass Get while the first exchange is in flight.
+	claim := clientID == openai.ClientID
+	if claim {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if taken, ok := s.sessionStore.Take(input.SessionID); !ok || taken != session {
+			return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
+		}
+	}
 	tokenResp, err := s.oauthClient.ExchangeCode(ctx, input.Code, session.CodeVerifier, redirectURI, proxyURL, clientID)
 	if err != nil {
+		// Preserve corrected-input retries, but require a fresh login after
+		// an ambiguous delivery. A consumed code cannot be submitted again.
+		if claim && !errors.Is(err, ErrCodexOAuthDeliveryUnknown) {
+			s.sessionStore.Set(input.SessionID, session)
+		}
 		return nil, err
 	}
 
@@ -230,8 +248,9 @@ func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExch
 		}
 	}
 
-	// Delete session after successful exchange
-	s.sessionStore.Delete(input.SessionID)
+	if !claim {
+		s.sessionStore.Delete(input.SessionID)
+	}
 
 	tokenInfo := &OpenAITokenInfo{
 		AccessToken:  tokenResp.AccessToken,
@@ -263,9 +282,48 @@ func (s *OpenAIOAuthService) RefreshToken(ctx context.Context, refreshToken stri
 	return s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, "")
 }
 
+// A local replay suppression is not a second failed upstream attempt.
+var errCodexRefreshAlreadyClaimed = errors.New("refresh already pending or unconfirmed")
+
+// Never evict unconfirmed grants to make room for new ones. Unconfirmed
+// credentials must be reconciled with their owner before they can be reused.
+const maxCodexRefreshGrants = 65536
+
+func (s *OpenAIOAuthService) claimCodexRefresh(key [sha256.Size]byte) bool {
+	s.codexRefreshMu.Lock()
+	defer s.codexRefreshMu.Unlock()
+	if _, busy := s.codexRefreshGrants[key]; busy || len(s.codexRefreshGrants) >= maxCodexRefreshGrants {
+		return false
+	}
+	if s.codexRefreshGrants == nil {
+		s.codexRefreshGrants = make(map[[sha256.Size]byte]struct{})
+	}
+	s.codexRefreshGrants[key] = struct{}{}
+	return true
+}
+
 // RefreshTokenWithClientID refreshes an OpenAI OAuth token with optional client_id.
 func (s *OpenAIOAuthService) RefreshTokenWithClientID(ctx context.Context, refreshToken string, proxyURL string, clientID string) (*OpenAITokenInfo, error) {
+	// Account locks serialize stored-account refreshes, but another waiter
+	// may observe the same database token after an IPC failure. The import
+	// endpoint has no account lock. Protect the grant across both callers
+	// and across rollout changes. A different token is immediately usable.
+	client := strings.TrimSpace(clientID)
+	guarded := (client == "" || client == openai.ClientID) && refreshToken != "" &&
+		(CodexAuxiliaryAccountFromContext(ctx) > 0 || CodexRefreshImportFromContext(ctx))
+	var key [sha256.Size]byte
+	if guarded {
+		key = sha256.Sum256([]byte(refreshToken))
+		if !s.claimCodexRefresh(key) {
+			return nil, errors.Join(ErrCodexOAuthDeliveryUnknown, errCodexRefreshAlreadyClaimed)
+		}
+	}
 	tokenResp, err := s.oauthClient.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
+	if guarded && !errors.Is(err, ErrCodexOAuthDeliveryUnknown) {
+		s.codexRefreshMu.Lock()
+		delete(s.codexRefreshGrants, key)
+		s.codexRefreshMu.Unlock()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -568,6 +626,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	}
 
 	ctx = openai.WithCodexAuthAccount(ctx, account.ID)
+	ctx = WithCodexAuxiliaryAccount(ctx, account)
 	if profile, ok := resolveCodexDeviceProfile(account); ok {
 		ctx = openai.WithCodexClientUserAgent(ctx, profile.UserAgent)
 	}
@@ -576,7 +635,7 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 	s.refreshRecorderMu.RLock()
 	recorder := s.refreshFailureRecorder
 	s.refreshRecorderMu.RUnlock()
-	if err != nil && recorder != nil && !account.IsCredentialShadow() {
+	if err != nil && !errors.Is(err, errCodexRefreshAlreadyClaimed) && recorder != nil && !account.IsCredentialShadow() {
 		// This is an observed failed attempt, not a claim about the final
 		// background retry outcome or the account's present health.
 		at := time.Now()

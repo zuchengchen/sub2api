@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -305,6 +306,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 	failedMessage := ""
 	clientOutputStarted := false
 	var replayGuard openAIResponseReplayGuard
+	rustResponse := codextransport.IsResponse(resp)
 	codexFailureTerminal := account != nil && account.IsOpenAIOAuthLike()
 	upstreamRequestID := strings.TrimSpace(resp.Header.Get("x-request-id"))
 	var streamEarlyErr error
@@ -333,7 +335,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				message = "OpenAI first-output staging limit exceeded"
 			}
 			logger.LegacyPrintf("service.openai_gateway", "%s: account=%d model=%s error=%v", message, account.ID, originalModel, err)
-			if !replayGuard.CanReplay(c) {
+			if rustResponse || !replayGuard.CanReplay(c) {
 				firstOutputStagingFailed = true
 				streamEarlyErr = err
 				_ = resp.Body.Close()
@@ -473,7 +475,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		return finishOpenAIMissingReasoningStream(c, account, false, upstreamRequestID, responseID, originalModel, bareErrorPayload, terminal, clientDisconnected)
 	}
 	finalizeStream := func() (*openaiStreamingResult, error) {
-		if billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
+		if !rustResponse && billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
 			!openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) &&
 			openAIStreamErrorEventShouldFailover(bareErrorPayload, failedMessage) {
 			return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, false, upstreamRequestID, bareErrorPayload, failedMessage, mappedModel, resp)
@@ -511,7 +513,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if !sawTerminalEvent {
 			defer billing.beginReadFailure(c, account, upstreamRequestID, ErrOpenAIUpstreamStreamTruncated, clientDisconnected, nil)()
 		}
-		if !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && replayGuard.CanReplay(c) {
+		if !rustResponse && !sawTerminalEvent && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && replayGuard.CanReplay(c) {
 			return resultWithUsage(), s.newOpenAIStreamFailoverError(
 				c,
 				account,
@@ -541,7 +543,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
 			return resultWithUsage(), finishMissingReasoning(nil), true
 		}
-		if errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
+		if !rustResponse && errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE token exceeded guarded first-output limit: account=%d limit=%d error=%v", account.ID, openAIFirstOutputStageMaxBytes+openAIFirstOutputScannerFramingAllowance, scanErr)
 			failoverErr := s.newOpenAIStreamFailoverError(
 				c, account, false, upstreamRequestID, nil,
@@ -550,7 +552,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			failoverErr.SafeToFailoverAfterWrite = true
 			return resultWithUsage(), failoverErr, true
 		}
-		if errors.Is(scanErr, errSSETransportLimit) && stageFirstOutput && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
+		if !rustResponse && errors.Is(scanErr, errSSETransportLimit) && stageFirstOutput && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE event exceeded transport limit before first output: account=%d error=%v", account.ID, scanErr)
 			failoverErr := s.newOpenAIStreamFailoverError(
 				c, account, false, upstreamRequestID, nil,
@@ -559,7 +561,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			failoverErr.SafeToFailoverAfterWrite = true
 			return resultWithUsage(), failoverErr, true
 		}
-		if errors.Is(scanErr, bufio.ErrTooLong) && stageFirstOutput && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
+		if !rustResponse && errors.Is(scanErr, bufio.ErrTooLong) && stageFirstOutput && !firstOutputProgressObserved && replayGuard.CanReplay(c) {
 			logger.LegacyPrintf("service.openai_gateway", "SSE line too long before first output: account=%d max_size=%d error=%v", account.ID, maxLineSize, scanErr)
 			failoverErr := s.newOpenAIStreamFailoverError(
 				c, account, false, upstreamRequestID, nil,
@@ -594,7 +596,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			sendErrorEvent("response_too_large", "Upstream response exceeded the size limit")
 			return resultWithUsage(), scanErr, true
 		}
-		if !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && replayGuard.CanReplay(c) {
+		if !rustResponse && !openAIStreamClientOutputStarted(c, clientOutputStarted) && !eventShouldFlush && replayGuard.CanReplay(c) {
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(scanErr.Error()); errText != "" {
 				msg += ": " + errText
@@ -1278,7 +1280,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				for ev := range events {
 					observeDrainedEvent(ev)
 				}
-				if replayGuard.CanReplay(c) {
+				if !rustResponse && replayGuard.CanReplay(c) {
 					// Share the first-output budget with the other early stream failures.
 					failoverErr := s.newOpenAIStreamFailoverErrorWithModel(
 						c, account, false, upstreamRequestID, nil,
@@ -1317,11 +1319,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				sendErrorEvent("stream_timeout", "Upstream response stream timed out")
 				return resultWithUsage(), errors.New("stream first output timeout after upstream progress")
 			}
-			return resultWithUsage(), s.newOpenAIFirstOutputTimeoutError(
+			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffort,
 				streamFirstTokenTimeout, "semantic_output", resp.Header,
 			)
+			if rustResponse {
+				timeoutErr.NextAccountAction = NextAccountStop
+			}
+			return resultWithUsage(), timeoutErr
 
 		case <-firstOutputCh:
 			if firstOutputProgressObserved {
@@ -1341,11 +1347,15 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				sendErrorEvent("stream_timeout", "Upstream response stream timed out")
 				return resultWithUsage(), errors.New("stream first output timeout after upstream progress")
 			}
-			return resultWithUsage(), s.newOpenAIFirstOutputTimeoutError(
+			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffort,
 				firstOutputTimeout, "semantic_output", resp.Header,
 			)
+			if rustResponse {
+				timeoutErr.NextAccountAction = NextAccountStop
+			}
+			return resultWithUsage(), timeoutErr
 
 		case <-keepaliveCh:
 			if clientDisconnected || failureDelivered {

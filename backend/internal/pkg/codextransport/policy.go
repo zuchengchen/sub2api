@@ -164,13 +164,22 @@ func sessionKey(path string, account int64, session string) routeKey {
 	return sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", path, account, session)))
 }
 
-// RetainLegacy supplies positive ownership evidence from the previous gateway.
-// It never replaces an existing route (including a safely downgraded one).
-func RetainLegacy(account int64, scoped string) error {
-	if account <= 0 || strings.TrimSpace(scoped) == "" || current() == disabled {
-		return nil
+// ReserveProfile freezes the wire contract before request construction, without
+// consuming the first delivery right. A confirmed legacy binding is only a
+// default for a missing route. Existing Rust and fallback pins win.
+func ReserveProfile(account int64, scoped string, legacyBinding bool) (bool, error) {
+	op := reserve
+	if legacyBinding {
+		op = legacy
 	}
-	return decide(account, http.Header{"Session-Id": {scoped}}, false, legacy).Check()
+	d := decide(account, http.Header{"Session-Id": {scoped}}, false, op)
+	if err := d.Check(); err != nil {
+		return false, err
+	}
+	if d.pin != nil {
+		return d.pin.release, nil
+	}
+	return d.Rust, nil
 }
 
 func decide(account int64, h http.Header, independent bool, op routeOperation) Decision {

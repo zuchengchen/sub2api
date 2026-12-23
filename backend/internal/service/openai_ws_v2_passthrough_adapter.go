@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
@@ -485,6 +486,7 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) WriteFrame(ctx context.Context
 		return err
 	}
 	if businessWrite {
+		observeCodexWSWrite(c.inner)
 		recordOpenAIWSBusinessWrite(&c.businessWrites, "passthrough")
 	}
 	return nil
@@ -1274,6 +1276,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {
+		if rustCodexWS(upstreamConn) && !openAIWSNonGeneratingPrewarm(firstClientMessage) {
+			firstWriteErr = codextransport.NoReplay(firstWriteErr)
+		}
 		return wrapOpenAIWSIngressTurnError(
 			"write_upstream",
 			fmt.Errorf("write first upstream websocket request: %w", firstWriteErr),
@@ -1738,7 +1743,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			"websocket_first_semantic_output",
 			handshakeHeaders,
 		)
-		if turnCount == 0 && !relayExit.WroteDownstream {
+		// A Rust write can already have reached the model before the
+		// semantic output timer fires, even on the first turn.
+		if turnCount == 0 && !relayExit.WroteDownstream && !rustCodexWS(upstreamConn) {
 			relayErr = failoverErr
 		} else {
 			// The handler only retains the initial response.create across

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"io"
 	"net/http"
 	"strconv"
@@ -1395,6 +1396,11 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 					wsAuthAttempt,
 				)
 			})
+			if codextransport.IsTransportError(wsErr) {
+				// Keep partial usage and pricing metadata. Retry and protocol
+				// fallback are both forbidden for indeterminate delivery.
+				break
+			}
 			if signal, ok := asOpenAIRejectedFieldStreamRetrySignal(wsErr); ok {
 				// Keep the repaired final input (including the instructions item)
 				// and strip only the WS transport envelope for HTTP fallback.
@@ -1522,7 +1528,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				wsResult.BillingModel = imageBillingModel
 			}
 		}
-		if IsOpenAIMissingReasoningError(wsErr) {
+		if codextransport.IsTransportError(wsErr) || IsOpenAIMissingReasoningError(wsErr) {
 			return wsResult, wsErr
 		}
 		if wsErr == nil {
@@ -1761,6 +1767,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			httpFallbackStarted = true
 			recordOpenAIWSEdgeAction("http_attempt")
 		}
+		if rustCodexTarget(account, upstreamReq.Header) && !httpFallbackSelected && diagnosticUpstreamAttempt == 1 &&
+			openAIWSHTTPRoot(originalHTTPBody, inputProof) && openAIWSHTTPFresh(context.WithValue(ctx, openAIWSHTTPRootKey{}, true), c, account, 1, body) {
+			upstreamReq = upstreamReq.WithContext(context.WithValue(upstreamReq.Context(), codexFreshRequestKey{}, true))
+		}
 		resp, err := s.doOpenAIResponsesUpstream(c, upstreamReq, proxyURL, account, reqStream, upstreamModel)
 		traceOpenAIUpstreamResult(c, account, diagnosticUpstreamAttempt, resp, err)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
@@ -1769,11 +1779,15 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				_ = resp.Body.Close()
 			}
 			headerGuard.close()
-			return nil, s.newOpenAIFirstOutputTimeoutError(
+			timeoutErr := s.newOpenAIFirstOutputTimeoutError(
 				ctx, c, account, opsUpstreamProxyID(account), opsUpstreamProxyName(account),
 				startTime, originalModel, reasoningEffortValue,
 				firstOutputTimeout, "response_headers", nil,
 			)
+			if codextransport.IsTransportError(err) || codextransport.IsResponse(resp) {
+				timeoutErr.NextAccountAction = NextAccountStop
+			}
+			return nil, timeoutErr
 		}
 		if err != nil {
 			if resp != nil && resp.Body != nil {
@@ -1786,7 +1800,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			// request before the first client byte. The same account is still healthy
 			// (the shared connection died), so replay once on a fresh connection
 			// instead of turning the incident into an account failure / 502.
-			if !connectionResetRetryUsed && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
+			if !codextransport.IsTransportError(err) && !connectionResetRetryUsed && !openAIUpstreamRequestMayHaveReachedUpstreamViaPlugin(err) && openAIUpstreamResetRetryAllowed(
 				c, upstreamReq, ctx, attemptOutputSizeBefore, isOpenAIUpstreamConnectionResetError(err),
 			) {
 				connectionResetRetryUsed = true
@@ -1811,7 +1825,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 		// Handle error response
 		rejectedFieldRetryState.checkMissingReasoningOwner(account, resp)
 		if resp.StatusCode >= 400 {
-			respBody := s.readUpstreamErrorBody(resp)
+			respBody, incompleteErr := s.readUpstreamErrorBodyForRetry(resp)
 			_ = resp.Body.Close()
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			appendOpenAIResponsesValidationDiagnostic(c, account, body, respBody, resp, diagnosticUpstreamAttempt)
@@ -1820,6 +1834,9 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				return partial, err
 			}
 
+			if incompleteErr != nil {
+				return nil, incompleteErr
+			}
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
 			upstreamCode := extractUpstreamErrorCode(respBody)
@@ -1985,7 +2002,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				// the same account; the reset is a transport incident, not an account
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
-				if !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+				if !codextransport.IsResponse(resp) && !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
 					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
 				) {
 					connectionResetRetryUsed = true

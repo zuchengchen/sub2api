@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexwire"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	"github.com/klauspost/compress/zstd"
@@ -246,7 +247,7 @@ func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.R
 	}
 	live := request != nil && request.Context().Value(liveCreateRequestKey{}) == true
 	if response.Body == nil {
-		return !live
+		return !live && !codextransport.IsResponse(response)
 	}
 	limit := int64(maxOpenAIErrorNormalizationBytes)
 	if live {
@@ -256,6 +257,13 @@ func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.R
 	body, err := io.ReadAll(io.LimitReader(original, limit+1))
 	if live && err != nil {
 		response.Body = liveCreateReadError{Closer: original, err: err}
+		return false
+	}
+	if codextransport.IsResponse(response) && (err != nil || int64(len(body)) > limit) {
+		if err == nil {
+			err = ErrUpstreamResponseBodyTooLarge
+		}
+		response.Body = &rustCodexRejectionReader{Closer: original, body: bytes.NewReader(body), cause: codextransport.NoReplay(err)}
 		return false
 	}
 	response.Body = struct {
@@ -418,7 +426,7 @@ func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, prox
 	}
 	// Resolve the HTTP lane from the credential owner's profile. Routing and
 	// concurrency still belong to the selected account, including shadows.
-	if credentialAccount != nil && credentialAccount.UsesOpenAICodexProtocol() && s.isOpenAIWSExactFidelityEnabled() {
+	if credentialAccount != nil && credentialAccount.UsesOpenAICodexProtocol() && (s.isOpenAIWSExactFidelityEnabled() || rustCodexTarget(credentialAccount, codexHTTPRouteHeaders(request, credentialAccount.ID))) {
 		profile := s.resolveCodexHTTPSTLSProfile(credentialAccount)
 		if isCodexOAuthAccount(credentialAccount) {
 			var err error
@@ -427,7 +435,11 @@ func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, prox
 				return nil, err
 			}
 		}
+		request = withCodexHTTPTransport(request, credentialAccount)
 		return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
+	}
+	if RustCodexEligible(credentialAccount) {
+		codextransport.RecordGo(false)
 	}
 	return s.httpUpstream.Do(request, proxyURL, account.ID, account.Concurrency)
 }

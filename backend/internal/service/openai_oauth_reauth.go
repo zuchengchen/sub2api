@@ -1067,7 +1067,7 @@ func (s *OpenAIOAuthReauthService) SubmitCallback(ctx context.Context, taskID in
 	if err := s.repo.UpdateStage(ctx, taskID, record.WorkerID, OpenAIOAuthReauthStageExchangingToken); err != nil {
 		return s.failCallback(ctx, taskID, "re-login task state changed unexpectedly", err)
 	}
-	tokenInfo, err := s.oauth.ExchangeCode(ctx, &OpenAIExchangeCodeInput{
+	tokenInfo, err := s.oauth.ExchangeCode(WithCodexAuxiliaryAccount(ctx, account), &OpenAIExchangeCodeInput{
 		SessionID: record.AuthSessionID, Code: code, State: state,
 	})
 	if err != nil {

@@ -283,6 +283,13 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
+		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
+		}
 		sameAccountRetry = nil
 		attemptStart := service.OpenAIAttemptEvents(c)
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())

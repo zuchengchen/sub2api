@@ -96,7 +96,7 @@ func synthesizeCodexOAuthRequest(reqBody map[string]any, account *Account, upstr
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
 	}
-	if opts.Strict && opts.WireVersion != "" {
+	if opts.Strict && opts.WireVersion != "" && !(opts.WireProfile == codexWireRelease1773 && opts.WireVersion == codexWireRelease1773.Name) {
 		mode := codexWireProfileModeAuto
 		if opts.WireProfile.Name == codexWireProfileStable.Name {
 			mode = codexWireProfileModeStable
@@ -202,7 +202,7 @@ func codexSynthesisBaseInstructions(model string, descriptor openai.CodexCatalog
 			}
 		}
 	}
-	if hasDescriptor && profile.Name == codexWireProfileMain.Name {
+	if hasDescriptor && (profile.Name == codexWireProfileMain.Name || profile.Name == codexWireRelease1773.Name) {
 		if v := strings.TrimSpace(descriptor.ModelMessages.InstructionsTemplate); v != "" {
 			return v
 		}

@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -50,6 +52,53 @@ func TestOpsHandlerWorkerRuntimeStatusMonitoringDisabled(t *testing.T) {
 	r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/workers/status", nil))
 
 	require.Equal(t, http.StatusNotFound, response.Code)
+	require.NotContains(t, response.Body.String(), "codex_transport")
+}
+
+func TestOpsHandlerWorkerRuntimeStatusCodexTransport(t *testing.T) {
+	h := NewOpsHandler(newMonitoringEnabledOpsService())
+	h.SetWorkerRuntime(newStartedRuntimeForHandler(t))
+	r := newOpsSystemLogTestRouter(h, true)
+	dir := t.TempDir()
+	t.Setenv("SUB2API_CODEX_RUST_SOCKET", filepath.Join(dir, "unavailable.sock"))
+	for _, tc := range []struct {
+		mode, config string
+		selected     int
+	}{
+		{"off", "", 0},
+		{"selected", `{"mode":"selected","accounts":[92361475,92361476]}`, 2},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			var file string
+			if tc.config != "" {
+				file = filepath.Join(dir, "rollout.json")
+				require.NoError(t, os.WriteFile(file, []byte(tc.config), 0600))
+			}
+			t.Setenv("SUB2API_CODEX_RUST_ROLLOUT_FILE", file)
+			response := httptest.NewRecorder()
+			r.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/workers/status", nil))
+			require.Equal(t, http.StatusOK, response.Code)
+			var body struct {
+				Data struct {
+					Transport map[string]any `json:"codex_transport"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			s := body.Data.Transport
+			require.Equal(t, tc.mode, s["mode"])
+			require.Equal(t, float64(tc.selected), s["selected_accounts"])
+			require.Equal(t, "0.177.3", s["target_version"])
+			require.Equal(t, false, s["healthy"])
+			require.NotContains(t, s, "protocol_version")
+			require.NotContains(t, s, "build")
+			for _, key := range []string{"http", "ws", "in_flight", "fallbacks", "blocked_replays", "recoveries", "degraded_ms", "degraded"} {
+				require.Contains(t, s, key)
+			}
+			for _, private := range []string{"92361475", "92361476", "rollout.json", "unavailable.sock", dir} {
+				require.NotContains(t, response.Body.String(), private)
+			}
+		})
+	}
 }
 
 func TestOpsHandlerWorkerRuntimeStatusOmitsRawRuntimeErrors(t *testing.T) {

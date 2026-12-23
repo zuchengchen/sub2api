@@ -123,6 +123,7 @@ type codexDeviceRoundTripper struct {
 	timeout   time.Duration
 	authH2    bool
 	authCode  bool
+	refresh   bool
 	codeH1    *codexwire.H1Pool
 	codeH2    *codexwire.H2Pool
 	quotaOnce sync.Once
@@ -174,6 +175,9 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 	ordered := codexDeviceOrderedHeaders(r.URL.String(), headers)
 	if !t.authCode {
 		ordered = appendCodexResponseEncoding(r, ordered)
+	}
+	if resp, err := t.tryRustAuxiliary(r, headers, ordered, body); resp != nil || err != nil {
+		return resp, err
 	}
 	profile := t.profile
 	var pool *codexwire.H2Pool
@@ -261,7 +265,7 @@ func newCodexDeviceReqClientConfigured(proxyURL string, timeout time.Duration, a
 	if err != nil {
 		return nil, err
 	}
-	rt := &codexDeviceRoundTripper{proxyURL: trimmed, profile: codexwire.NativeHTTPProfile(), timeout: timeout}
+	rt := &codexDeviceRoundTripper{refresh: auth, proxyURL: trimmed, profile: codexwire.NativeHTTPProfile(), timeout: timeout}
 	if authCode {
 		rt.authCode = true
 		rt.codeH1 = codexwire.NewH1Pool(codexwire.H1PoolOptions{})

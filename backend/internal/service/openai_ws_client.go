@@ -373,6 +373,7 @@ func (d *coderOpenAIWSClientDialer) SnapshotTransportMetrics() OpenAIWSTransport
 }
 
 type coderOpenAIWSClientConn struct {
+	codexEligible      bool
 	conn               *coderws.Conn
 	upstreamPings      atomic.Int64
 	authAttemptChanged bool

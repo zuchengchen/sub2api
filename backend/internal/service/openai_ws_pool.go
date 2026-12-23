@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"math"
 	"net/http"
 	"sort"
@@ -83,6 +84,7 @@ type openAIWSUnauthorizedAttemptCapture struct {
 }
 
 type openAIWSAcquireRequest struct {
+	rustFresh       bool
 	fillEligibility openAIWSFillEligibility
 	fillRoute       string
 	// Local request metadata. Never sent on the wire.
@@ -121,6 +123,7 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	rust                bool
 	sessionGeneration   uint64
 	oauthReuseScope     string
 	oauthOwner          openAIOAuthOwner
@@ -2828,6 +2831,9 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	}
 	conn, status, handshakeHeaders, err = dialOpenAIWSForAccount(ctx, p.cfg, req, headers, p.clientDialer)
 	modelAttempt = modelAttempt.verified(conn, err)
+	if err == nil && RustCodexEligible(req.Account) {
+		_, dialCompatibility.rust = conn.(*codextransport.WS)
+	}
 	if err != nil {
 		var handshakeErr *openAIWSHandshakeError
 		var responseBody []byte
@@ -3168,6 +3174,7 @@ func normalizeOpenAIWSBetaFeatures(headers http.Header) string {
 
 func normalizeOpenAIWSHandshakeCompatibility(account *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
 	key := openAIWSHandshakeCompatibilityKey{
+		rust:                rustCodexTarget(account, headers),
 		oauthOwner:          openAIOAuthOwnerForAccount(account),
 		reportedIdentity:    account.headerOverrideReportedIdentity(headers),
 		cookieGeneration:    normalizeOpenAIWSStableIdentityHeader(headers, openAICookieWSGenerationHeader),

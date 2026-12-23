@@ -427,6 +427,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		} else if reselect {
 			continue
 		}
+		if err := scheduleDecision.ReserveCodexSession(c, account, sessionHash, body); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
+		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()

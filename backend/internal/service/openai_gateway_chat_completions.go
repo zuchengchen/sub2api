@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -827,6 +828,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			stampOpenAIModelErrorPartialResult(c, partial, responsesBody, originalModel, billingModel, upstreamModel, clientStream, startTime)
 			return partial, err
 		}
+		if incompleteErr := rustCodexIncompleteRejection(resp, completeErrorBody); incompleteErr != nil {
+			return nil, incompleteErr
+		}
 		if nativeChat.rejectedFallback(ctx, c, resp.StatusCode, respBody, completeErrorBody) {
 			_ = resp.Body.Close()
 			continue
@@ -1146,7 +1150,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		return openAICompatPartialForwardResult(c, resp, usage, responseID, originalModel, billingModel, upstreamModel, startTime)
 	}
 	if err != nil {
-		if !replayGuard.CanReplay(c) {
+		if codextransport.IsResponse(resp) || !replayGuard.CanReplay(c) {
 			var readErr *openAICompatBufferedReadError
 			if errors.As(err, &readErr) && shouldClassifyOpenAIUpstreamStreamReadError(readErr.cause, c.Request.Context()) {
 				recordOpenAIStreamReadFailure(c, account, requestID, readErr.cause)
@@ -1198,7 +1202,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		if len(priorModels.failurePayload) > 0 && replayGuard.CanReplay(c) {
+		// A staged bare error followed by EOF or an interrupted read
+		// cannot stand in for an authoritative rejection.
+		canRetry := replayGuard.CanReplay(c) && (!codextransport.IsResponse(resp) || gjson.GetBytes(payload, "type").String() != "error")
+		if len(priorModels.failurePayload) > 0 && canRetry {
 			if retry := newOpenAIRejectedFieldStreamRetrySignal(c, payload); retry != nil {
 				return nil, retry
 			}
@@ -1207,7 +1214,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "error" {
 			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
 		}
-		if replayGuard.CanReplay(c) && shouldFailover {
+		if canRetry && shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
 		message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payload, message, priorModels.billing.diagnostic(false))
@@ -1638,7 +1645,8 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				return true
 			}
 			shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
-			if !clientOutputStarted && replayGuard.CanReplay(c) {
+			canRetry := !clientOutputStarted && replayGuard.CanReplay(c) && (!settlingBareError || !codextransport.IsResponse(resp))
+			if canRetry {
 				if retry := newOpenAIRejectedFieldStreamRetrySignal(c, rawPayload); retry != nil {
 					streamNonFailoverErr = retry
 					return true
@@ -1647,7 +1655,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			if strings.TrimSpace(event.Type) == "error" {
 				shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 			}
-			if !clientOutputStarted && shouldFailover && replayGuard.CanReplay(c) {
+			if canRetry && shouldFailover {
 				streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp)
 				return true
 			}
@@ -1937,7 +1945,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 	readFailover := func(cause error) *UpstreamFailoverError {
 		// The handler owns the shared retry budget. Do not introduce an inner
 		// retry loop or bypass its response-commit boundary (including keepalives).
-		if !oauthStream || clientDisconnected || clientOutputStarted || terminalEventType != "" ||
+		if codextransport.IsResponse(resp) || !oauthStream || clientDisconnected || clientOutputStarted || terminalEventType != "" ||
 			IsResponseCommitted(c) || (c.Writer != nil && c.Writer.Written()) || !replayGuard.CanReplay(c) {
 			return nil
 		}

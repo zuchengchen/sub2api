@@ -28,6 +28,7 @@ import (
 	"golang.org/x/net/http2"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexwire"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
@@ -268,6 +269,24 @@ func (s *httpUpstreamService) releaseClientRequest(entry *upstreamClientEntry) {
 // profile 为 nil 时不启用 TLS 指纹，行为与 Do 方法相同。
 // profile 非 nil 时使用指定的 Profile 进行 TLS 指纹伪装。
 func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, profile *tlsfingerprint.Profile) (*http.Response, error) {
+	if req != nil && service.CodexBusinessHTTPFromContext(req.Context()) {
+		if err := s.validateRequestHost(req); err != nil {
+			return nil, err
+		}
+		decision, fresh, eligible := service.CodexHTTPDecision(req)
+		if decision.Rust {
+			resp, err := s.doRustCodexHTTP(req, proxyURL, decision, fresh)
+			if err == nil || !decision.Fallback(req.Context(), err, fresh) {
+				if err != nil {
+					req.GetBody = nil
+				}
+				return resp, err
+			}
+		}
+		if eligible {
+			codextransport.RecordGo(false)
+		}
+	}
 	if profile == nil {
 		return s.Do(req, proxyURL, accountID, accountConcurrency)
 	}
@@ -1723,6 +1742,52 @@ func appendCodexResponseEncoding(req *http.Request, ordered []codexwire.HeaderKV
 		}
 	}
 	return append(ordered, codexwire.HeaderKV{Name: "accept-encoding", Value: "zstd,gzip"})
+}
+
+// doRustCodexHTTP hands off exactly one exchange. Rust owns TLS and wire
+// framing. The existing gateway owns the stream deadline and decompression.
+func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, decision codextransport.Decision, fresh bool) (*http.Response, error) {
+	if err := decision.Check(); err != nil {
+		return nil, err
+	}
+	body, err := readReplayableBody(req)
+	if err != nil {
+		return nil, err
+	}
+	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
+	headers := service.CodexTransportHeaders(ordered)
+	if req.Header.Get("Range") == "" && req.Header.Get("Accept-Encoding") == "" {
+		headers = append(headers, [2]string{"accept-encoding", "zstd,gzip"})
+	}
+	timeout := defaultResponseHeaderTimeout
+	if service.HTTPUpstreamProfileFromContext(req.Context()) == service.HTTPUpstreamProfileOpenAI {
+		timeout = 0
+		if s.cfg != nil && s.cfg.Gateway.OpenAIResponseHeaderTimeout > 0 {
+			timeout = time.Duration(s.cfg.Gateway.OpenAIResponseHeaderTimeout) * time.Second
+		}
+	}
+	if req.Method == http.MethodGet && strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), "/codex/models") {
+		req = req.Clone(req.Context())
+		q := req.URL.Query()
+		q.Set("client_version", codextransport.Version)
+		req.URL.RawQuery = q.Encode()
+	}
+	resp, err := decision.OpenHTTP(req.Context(), codextransport.Request{
+		URL: req.URL.String(), Method: req.Method, Headers: headers, Proxy: proxy, TimeoutMS: timeout.Milliseconds(),
+	}, body, fresh)
+	if err != nil {
+		return nil, err
+	}
+	// Live stores this exact header snapshot for the later sideband handshake.
+	sent := req.Clone(req.Context())
+	for _, kv := range headers {
+		if kv[0] == "version" || kv[0] == "user-agent" {
+			sent.Header.Set(kv[0], kv[1])
+		}
+	}
+	resp.Request = codextransport.MarkResponse(sent)
+	decompressResponseBody(resp)
+	return resp, nil
 }
 
 // doCodexH1Uncontrolled routes a codex-lane request through the raw HTTP/1.1

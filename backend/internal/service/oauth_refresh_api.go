@@ -337,6 +337,9 @@ func (api *OAuthRefreshAPI) refreshIfNeeded(
 		return api.persistOpenAIRefreshSuccess(persistCtx, attemptedAccount, newCredentials, executor, cacheKey)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(refreshErr, ErrCodexOAuthDeliveryUnknown) {
+			return nil, errors.Join(ctxErr, refreshErr)
+		}
 		// A provider implementation may ignore cancellation and return late
 		// credentials. Never persist them after the attempt/cycle boundary.
 		return nil, ctxErr
