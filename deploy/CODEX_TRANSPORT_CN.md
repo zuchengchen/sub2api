@@ -7,12 +7,12 @@
 - Go 网关负责上游账号、凭据、用户权限、并发、配额、会话、连接池策略、业务恢复和结算。Rust 负责 HTTP、SSE、WS、代理和 TLS。Go 和 Rust 各自以 `sub2api:sub2api` 运行，通过同 UID 的 Unix Socket 通信。不要让其他程序复用这个 UID。
 - systemd 创建 `/run/sub2api-codex`，权限为 `0700`。Rust 创建 `transport.sock`，权限为 `0600`。Rust 检查目录、所有者和对端 UID，拒绝覆盖正常监听的 Socket 或普通文件。没有对外监听端口，也不使用 systemd Socket 激活。
 - Rust 单元独立启用。两个单元同时启动时，`Before=sub2api.service` 提供顺序，网关不依赖 Rust 启动成功。`Type=exec` 仅证明完成进程启动，实际可用性通过 IPC 健康检查确认。
-- 可执行文件、单元和分流策略由 root 管理。Rust 单元屏蔽网关数据目录和分流策略，不读取数据库、Redis 或 Go 的环境文件。保留 DNS、系统信任根、HTTPS 和按请求指定的代理。默认使用系统证书，禁止关闭证书校验、修改主机信任库或给生产单元配置测试回环模式。
+- 可执行文件、单元和分流策略由 root 管理。Rust 单元通过 `InaccessiblePaths` 屏蔽网关数据目录、分流策略和指定的数据库、Redis 本地 Socket 目录。网关不向 Rust 下发数据库或 Redis 的连接配置和凭据，Rust 程序不访问这些服务。两项服务使用同一 UID，Rust 仍允许 IPv4 和 IPv6 出站，目录限制无法阻断 TCP 访问。保留 DNS、系统信任根、HTTPS 和按请求指定的代理。默认使用系统证书，禁止关闭证书校验、修改主机信任库或给生产单元配置测试回环模式。
 - 默认 Rust 最多接纳 1024 个并发 IPC 任务，请求缓冲共用 512 MiB 预算。该预算不包含全部进程内存。`SUB2API_CODEX_RUST_MAX_INFLIGHT` 允许 1 到 8192，调整前先验证资源与延迟。SIGTERM 停止接收新连接，给存量任务最多 30 秒，单元停止上限为 40 秒。异常退出间隔 3 秒重启，60 秒最多启动 5 次。触发频率限制后应先检查故障和流量状态。
 
 ### 刷新令牌保护
 
-启用网关 Redis 路由存储后，Go 在提交 Codex 刷新前使用 `codex:oauth:pending:v1` 记录令牌摘要和一次性随机标记。账号刷新和管理员导入共享同一检查，Rust 无权访问该记录。正常确认后仅本次提交者能释放标记。进程中断、交付不明确或清理失败时保留标记，切换传输和重启服务都不能证明可以重试。
+启用网关 Redis 路由存储后，Go 在提交 Codex 刷新前使用 `codex:oauth:pending:v1` 记录令牌摘要和一次性随机标记。账号刷新和管理员导入共享同一检查，仅由 Go 网关读写该记录。正常确认后仅本次提交者能释放标记。进程中断、交付不明确或清理失败时保留标记，切换传输和重启服务都不能证明可以重试。
 
 同一令牌仍被占用时，先核查账号的最新凭据和授权状态。无法核实时应重新授权取得新凭据。不要清空 Redis、删除标记或强制重试旧令牌。记录没有自动过期时间，最多 65,536 条。存储不可用、容量耗尽或出现 `codex_refresh_claim_cleanup_unconfirmed` 时暂停扩量并排查。旧版网关无法识别这项保护，回滚前应先核对未确认的刷新并暂停相关自动操作。
 
@@ -124,7 +124,7 @@ publish_codex_policy off
 
 策略更新只通过可信操作员执行，勿并发修改。Go 缓存策略约一秒。分流后，已固定传输的会话继续原路径，独立请求和新会话才采用新策略。切换模式时保持控制文件路径不变，不重启 Go。正常关闭按上述 `off` 模式操作，等待存量会话排空。不可把切换模式当成已迁移所有会话的证据。
 
-Go 网关在现有 Redis 中使用独立的 `codex:route:v1:` 前缀。索引由策略路径、上游账号和隔离后的会话标识计算摘要，值只保存传输归属、协议分支和一次性投递标记。预留和投递时刷新 24 小时有效期，查询不延长有效期。Rust 服务没有 Redis 访问权。切换和回滚时均不得清空这些记录。若 Redis 更换、回档、淘汰或丢失记录，应暂停扩量并核查存量会话，不能据此判定原请求尚未执行。
+Go 网关在现有 Redis 中使用独立的 `codex:route:v1:` 前缀。索引由策略路径、上游账号和隔离后的会话标识计算摘要，值只保存传输归属、协议分支和一次性投递标记。预留和投递时刷新 24 小时有效期，查询不延长有效期。切换和回滚时均不得清空这些记录。若 Redis 更换、回档、淘汰或丢失记录，应暂停扩量并核查存量会话，不能据此判定原请求尚未执行。
 
 网关在账号调度前只读检查原始分组绑定。首次确认没有原绑定时，Redis 会在 `codex:migration:fresh:v1:` 下写入独立标记，按分组和会话摘要定位，有效期取账号绑定时限与一小时中的较大值。后续调度前观察到标记与主绑定均有效时，只延长独立标记的期限，调度器仍自行决定是否续期账号绑定。标记缺失、过期、值异常或仅有旧散列绑定时，不凭现有绑定重建标记。它只能阻止把新绑定误认为升级前的旧记录，不授予请求权限，也不让不同 API Key 共用路由。旧版分组级绑定本身没有记录 API Key，无法据此确认原始调用者。证据符合旧版迁移条件时保守保留 Go 传输，仍需通过现有用户和凭据归属校验。
 
@@ -135,6 +135,22 @@ Go 网关在现有 Redis 中使用独立的 `codex:route:v1:` 前缀。索引由
 先完成至少 60 分钟生产自然流量基线，记录时间、版本、资源、错误、延迟、分流、计费和调度。核对发布地址、磁盘、内存、代理、回滚条件和服务 UID。备份网关为 `/opt/sub2api/sub2api.bak.<tag>-<UTC时间戳>`，同时保护既有 Rust 构件、控制文件、systemd 单元、覆盖文件及启动状态。以下命令仅供已获授权并满足全部发布前提的首次安装。已有运行实例升级时应先关闭新分流并排空，避免覆盖正在运行的构件。
 
 ```bash
+wait_codex_transport_socket() {
+  local dir=/run/sub2api-codex deadline state
+  sudo -v || return 1
+  deadline=$((SECONDS + 30))
+  while (( SECONDS < deadline )); do
+    if timeout 2s systemctl is-active --quiet sub2api-codex.service &&
+       state=$(sudo -n timeout 2s env LC_ALL=C stat -c "%a %U %G %F" -- "$dir" "$dir/transport.sock" 2>/dev/null) &&
+       [[ "$state" == $'700 sub2api sub2api directory\n600 sub2api sub2api socket' ]]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  printf '%s\n' "Codex service or private socket not ready. Check service state, type, owner and mode." >&2
+  return 1
+}
+
 systemctl show sub2api.service -p User -p Group
 test -d /usr/local/libexec || sudo install -d -o root -g root -m 0755 /usr/local/libexec
 sudo install -o root -g root -m 0755 "$SUB2API_CODEX_RUST_TEST_BIN" /usr/local/libexec/sub2api-codex-transport
@@ -144,11 +160,14 @@ sudo install -o root -g root -m 0644 deploy/50-codex-transport.conf /etc/systemd
 sudo systemd-analyze verify sub2api-codex.service sub2api.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now sub2api-codex.service
+wait_codex_transport_socket || exit 1
 systemctl show sub2api-codex.service -p ActiveState -p SubState -p NRestarts -p MainPID
 sudo stat -c "%a %U %G %F" /run/sub2api-codex /run/sub2api-codex/transport.sock /etc/sub2api-codex/rollout.json
 /usr/local/libexec/sub2api-codex-transport --version
 sha256sum /usr/local/libexec/sub2api-codex-transport
 ```
+
+冷启动时 Rust 会先加载证书，再创建 Socket 并设置权限。`wait_codex_transport_socket` 给服务和文件状态设置 30 秒轮询窗口。超时后保持 `off` 并排查服务启动、证书加载和权限。等待通过后仍须核验 IPC 健康和构建标识。
 
 确认目录、Socket 和控制文件分别为 `0700 sub2api:sub2api`、`0600 sub2api:sub2api` 和 `0640 root:sub2api`，核对构件标识及摘要。按仓库正式发布流程安装已验证的嵌入式 Go 构件，并在 `off` 模式启动网关。检查两个服务的 `/proc/<MainPID>/exe` 摘要与正式构件对应。首页和健康检查都应返回 200。安装版应为 `0.2.29.9`，管理员更新检查的 `current_release_url` 应精确指向本次 `https://github.com/zuchengchen/sub2api/releases/tag/<tag>`。
 
@@ -164,7 +183,12 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 
 ## 本机故障与恢复
 
-计划停止或升级前先执行 `publish_codex_policy off`。检查存量 Rust 路由和活跃连接，确认任务已排空，再执行 `sudo systemctl stop sub2api-codex.service`。检查服务已停止且 Socket 已清理。使用新标签的构件及配套单元升级后，重新运行单元验证和 `sudo systemctl daemon-reload`，执行 `sudo systemctl start sub2api-codex.service`。重新检查进程摘要、版本、Socket、IPC 健康和两项服务状态，保持关闭新分流直到分批验证开始。
+计划停止或升级前先执行 `publish_codex_policy off`，在管理端确认 `mode=off`。排空时分别核查以下两项。
+
+1. 连续查看 `in_flight`、`active_http`、`active_ws` 和 `queued`，确认在途工作已结束。指标缺失、健康检查失败或单次采样为零都无法证明排空。
+2. 通过已授权的只读方式核对 Redis 存量 Rust 路由和未确认刷新，只记录汇总数量。路由值 `r`、以 `s:` 开头的值和 `c` 都属于 Rust。即使此时没有活跃连接，存量会话仍可能续接。结合近期请求和续接情况确认受影响的会话已结束或可安全等待。仍需服务的会话继续保留原路径。未确认刷新按上文的保护流程处理，不清空路由或刷新标记。
+
+确认排空后执行 `sudo systemctl stop sub2api-codex.service`，检查服务已停止且 Socket 已清理。使用新标签的构件及配套单元升级后，重新运行单元验证和 `sudo systemctl daemon-reload`，执行 `sudo systemctl start sub2api-codex.service`。复用上文定义的 `wait_codex_transport_socket`，等待失败时停止升级流程。重新检查进程摘要、版本、IPC 健康、构建标识和两项服务状态，保持关闭新分流直到分批验证开始。
 
 只有明确未交付本机服务或上游连接前明确未发送的请求才能进入降级判断。新会话须有首轮证明并独占首次尝试，独立请求也须通过原有授权和重放检查。已经选定的协议在本次会话内保持一致。生产网关从 Redis 恢复路由，重启会断开进程内连接并重置本地计数。只有未接入 Redis 的独立录制等环境使用进程内路由表，容量为 65,536，空闲 24 小时到期。该表在进程退出后失效。
 
@@ -177,4 +201,4 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 3. 使用 `publish_codex_policy all` 开放所有合格账号。全量后连续观察至少 60 分钟，与切换前同口径对照。观察中断须重新取得完整窗口。自然样本不足时继续观察，罕见故障标明隔离证据。
 4. 使用计数器增量，标记重启、流量变化和结算延迟。`rust_responses` 包含返回非成功状态的请求，`rust_writes` 记录确认写入的 WS 业务消息，两者都不能单独证明推理成功。结合最终错误和用量记录核验。检查 `active_http`、`active_ws`、`queued`、`resident_bytes`、`fd_count`、降级、阻止重放和恢复。`queued` 表示尚未完成 IPC 校验的已接纳连接，不是账号调度等待时间。
 5. 发现异常立即暂停扩大。明确严重回归时优先执行 `publish_codex_policy off`，核实新请求回到 Go 并观察既有 Rust 会话。只允许有明确未发送证据的新会话或可独立请求安全降级。IPC 中断、进程退出、超时和客户端已收到输出均不得作为跨传输重放依据。授权码和刷新尤其不能重复提交。
-6. 若需要完整回滚，按已验证的应急方案恢复旧版正式网关、策略和服务配置，检查在途会话，排空后再停用本次新增的 Rust 单元。若存量请求的执行状态不明，保留上下文并提示重试，禁止自动重发。复核首页、健康接口、版本、发布链接和自然流量。保留脱敏证据，不修改历史交易。若需更改权限或信任边界，先停止相关操作并按发布流程处理。
+6. 若需要完整回滚，先核查在途会话、存量路由和未确认刷新，暂停涉及未确认令牌的自动刷新。按已验证的应急方案恢复旧版正式网关、策略和服务配置，按上文确认排空后再停用本次新增的 Rust 单元。若存量请求的执行状态不明，保留上下文并提示重试，禁止自动重发。复核首页、健康接口、版本、发布链接和自然流量。保留脱敏证据，不修改历史交易。若需更改权限或信任边界，先停止相关操作并按发布流程处理。
