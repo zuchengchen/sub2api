@@ -4,7 +4,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -21,8 +23,11 @@ func TestCodexLegacySessionAdmittedBinding(t *testing.T) {
 		{"weighted-hit", func(_ *gin.Context, _ *Account, d *OpenAIAccountScheduleDecision) {
 			d.Layer = openAIAccountScheduleLayerLoadBalance
 		}, true},
-		{"previous", func(_ *gin.Context, _ *Account, d *OpenAIAccountScheduleDecision) {
+		{"previous-only", func(_ *gin.Context, _ *Account, d *OpenAIAccountScheduleDecision) {
 			d.Layer, d.StickySessionHit, d.StickyPreviousHit = openAIAccountScheduleLayerPreviousResponse, false, true
+		}, false},
+		{"weighted-both", func(_ *gin.Context, _ *Account, d *OpenAIAccountScheduleDecision) {
+			d.Layer, d.StickyPreviousHit = openAIAccountScheduleLayerLoadBalance, true
 		}, true},
 		{"legacy-header", func(c *gin.Context, _ *Account, _ *OpenAIAccountScheduleDecision) {
 			c.Request.Header.Del("session-id")
@@ -306,4 +311,63 @@ func TestCodexSessionReservationReplacesPreviousOwner(t *testing.T) {
 	require.NoError(t, d.reserveCodexSession(c, next, "", nil, save, save))
 	require.Equal(t, 1, called)
 	require.Same(t, next, codexAccountIdentitySource(c, nil))
+}
+
+func TestCodexLegacySessionMessagesClaudeEvidence(t *testing.T) {
+	const id = "9ed40161-35bb-44b6-919b-f242a4213723"
+	const metadata = `{"session_id":"` + id + `"}`
+	for _, tc := range []struct {
+		name                 string
+		headers              []string
+		user, seed, expected string
+	}{
+		{"header", []string{id}, "", id, "legacy"},
+		{"metadata", nil, metadata, sourceTestModel + "-" + metadata, "legacy"},
+		{"both", []string{id}, metadata, id, "legacy"},
+		{"different-content-binding", []string{id}, "", "content", "reserve"},
+		{"unrelated-metadata-binding", nil, metadata, "content", "reserve"},
+		{"duplicate", []string{id, id}, "", id, ""},
+		{"conflict", []string{"other"}, metadata, "other", ""},
+		{"bare-user", nil, "bare", sourceTestModel + "-bare", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, c, a := sourceTestHandshake(t)
+			c.Request.Method = http.MethodPost
+			c.Request.URL.Path = "/v1/messages"
+			c.Request.Header = make(http.Header)
+			for _, h := range tc.headers {
+				c.Request.Header.Add(claudeCodeSessionHeader, h)
+			}
+			before := c.Request.Header.Clone()
+			body, err := json.Marshal(map[string]any{"model": sourceTestModel, "metadata": map[string]string{"user_id": tc.user}})
+			require.NoError(t, err)
+			d := OpenAIAccountScheduleDecision{SelectedAccountID: a.ID, StickySessionHit: true, Layer: openAIAccountScheduleLayerSessionSticky}
+			called := ""
+			record := func(action string) func(int64, string) error {
+				return func(account int64, scoped string) error {
+					require.Empty(t, called)
+					called = action
+					require.Equal(t, a.ID, account)
+					require.Equal(t, codexTransportSession(c, a, id), scoped)
+					return nil
+				}
+			}
+			require.NoError(t, d.reserveCodexSession(c, a, DeriveSessionHashFromSeed(tc.seed), body, record("legacy"), record("reserve")))
+			require.Equal(t, tc.expected, called)
+			require.Equal(t, before, c.Request.Header)
+		})
+	}
+}
+
+func TestCodexLegacySessionPreviousOnlyKeepsNormalReservation(t *testing.T) {
+	s, c, a := sourceTestHandshake(t)
+	d := OpenAIAccountScheduleDecision{SelectedAccountID: a.ID, StickyPreviousHit: true, Layer: openAIAccountScheduleLayerPreviousResponse}
+	denied := errors.New("synthetic route failure")
+	err := d.reserveCodexSession(c, a, s.GenerateSessionHash(c, nil), nil,
+		func(int64, string) error {
+			t.Fatal("previous_response_id alone cannot establish a prior route")
+			return nil
+		},
+		func(int64, string) error { return denied })
+	require.ErrorIs(t, err, denied)
 }

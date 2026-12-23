@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
@@ -36,7 +37,9 @@ func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, accou
 	const considered = "codex_legacy_route_considered"
 	original := !c.GetBool(considered)
 	c.Set(considered, true)
-	legacy := original && d.SelectedAccountID == account.ID && (d.StickySessionHit || d.StickyPreviousHit) &&
+	// A previous response only establishes account affinity. Its downstream
+	// owner and credentials are validated separately in the forwarding path.
+	legacy := original && d.SelectedAccountID == account.ID && d.StickySessionHit &&
 		d.Layer != openAIAccountScheduleLayerGuardianParent && hash != ""
 
 	// Match codexSessionIdentity. Never reserve a route using a prompt,
@@ -48,10 +51,28 @@ func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, accou
 	if session == "" {
 		session = thread
 	}
+	claude := session == "" && evidence.ClientTurnID == "" && c.Request.Method == http.MethodPost &&
+		c.Request.URL != nil && strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/messages")
+	if claude {
+		// stageCodexHTTPClientSession can use a Claude carrier here. Require
+		// an unambiguous identity and match the exact session it would stage.
+		session = validatedResponsesClaudeSession(c, body)
+		if session == "" || session != extractClaudeCodeSessionID(c, body) {
+			return nil
+		}
+	}
 	if session == "" || session == c.GetString("codex_anonymous_http_session") {
 		return nil
 	}
-	if header := extractClientSessionID(h); header != "" {
+	if claude {
+		// Mirror resolveOpenAIMessagesMetadataSession only for a verified
+		// session. Shared prompt and content affinity cannot prove ownership.
+		seed := ClaudeCodeSessionIDFromHeader(c)
+		if seed == "" {
+			seed = payload.Get("model").Str + "-" + strings.TrimSpace(payload.Get("metadata.user_id").Str)
+		}
+		legacy = legacy && explicitOpenAIRequestSessionID(c, body) == "" && hash == DeriveSessionHashFromSeed(seed)
+	} else if header := extractClientSessionID(h); header != "" {
 		if header != session {
 			return nil
 		}

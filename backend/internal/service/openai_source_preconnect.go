@@ -217,7 +217,7 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	if codextransport.SessionStoreEnabled() && !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserveCodexProfile(view,false)) {
+	if codextransport.SessionStoreEnabled() && !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserveCodexProfile(view, false)) {
 		return nil, nil
 	}
 	s.codexWireProfileForRequest(view, account, nil)
