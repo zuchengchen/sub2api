@@ -18,8 +18,17 @@ import (
 // scheduler write. A later request seeing the new sticky account must not
 // import it as a legacy Go session, even if the gateway has restarted.
 var observeCodexBinding = redis.NewScript(`
-if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
 local existing = redis.call('GET', KEYS[2])
+-- A live marker proves a miss was seen before any new binding. A subsequent
+-- selection can refresh or rebind the primary. Keep only this evidence alive,
+-- never recreate it from an existing sticky key or extend the sticky TTL.
+if existing and string.match(existing, '^[1-9]%d*$') and redis.call('GET', KEYS[1]) == '1' then
+  local remaining = redis.call('PTTL', KEYS[1])
+  if remaining > 0 and redis.call('PTTL', KEYS[2]) > 0 then
+    if remaining < tonumber(ARGV[1]) then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+    return 0
+  end
+end
 if not existing and KEYS[3] then existing = redis.call('GET', KEYS[3]) end
 if existing then return existing end
 redis.call('SET', KEYS[1], '1', 'PX', ARGV[1], 'NX')
