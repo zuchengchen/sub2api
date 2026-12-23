@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
@@ -224,10 +225,14 @@ func writeHTTP1Request(ctx context.Context, conn net.Conn, method, path, host st
 		_ = conn.Close()
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	// The caller may cancel before closing a fully read body. Stopping an
+	// AfterFunc cannot undo a callback that has already started. Share the
+	// socket close and its first error with the cancellation path.
+	closeConn := sync.OnceValue(conn.Close)
+	stop := context.AfterFunc(ctx, func() { _ = closeConn() })
 	fail := func(err error) (*http.Response, error) {
 		stop()
-		_ = conn.Close()
+		_ = closeConn()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
@@ -248,7 +253,7 @@ func writeHTTP1Request(ctx context.Context, conn net.Conn, method, path, host st
 		return fail(fmt.Errorf("read response: %w", err))
 	}
 	_ = conn.SetDeadline(time.Time{})
-	resp.Body = &connBoundBody{ReadCloser: resp.Body, conn: conn, stop: stop}
+	resp.Body = &connBoundBody{ReadCloser: resp.Body, closeConn: closeConn, stop: stop}
 	return resp, nil
 }
 
@@ -294,8 +299,8 @@ type connBoundBody struct {
 		Read([]byte) (int, error)
 		Close() error
 	}
-	conn net.Conn
-	stop func() bool
+	closeConn func() error
+	stop      func() bool
 }
 
 func (b *connBoundBody) Read(p []byte) (int, error) { return b.ReadCloser.Read(p) }
@@ -305,7 +310,7 @@ func (b *connBoundBody) Close() error {
 	}
 	// http.ReadResponse's body may drain on Close. Close the socket first so
 	// abandoning an SSE response cannot block waiting for an endless stream.
-	err := b.conn.Close()
+	err := b.closeConn()
 	_ = b.ReadCloser.Close()
 	return err
 }
