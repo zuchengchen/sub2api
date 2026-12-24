@@ -122,6 +122,8 @@ export default {
       notes: 'Notes',
       notesPlaceholder: 'Enter notes',
       notesHint: 'Notes are optional',
+      platformFilterLabel: 'All Platforms',
+      subscriptionTypeFilterLabel: 'All subscription types',
       allPlatforms: 'All Platforms',
       allTypes: 'All Types',
       allSubscriptionTypes: 'All subscription types',
