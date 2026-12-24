@@ -130,6 +130,7 @@ func (s *liveWireHTTPUpstream) DoWithTLS(request *http.Request, proxy string, ac
 }
 
 func TestLiveCreatedAndSidebandUseObservedWireContract(t *testing.T) {
+	pinCodexTestVersion(t, "0.166.0")
 	t.Setenv("CODEX_CA_CERTIFICATE", "")
 	t.Setenv("SSL_CERT_FILE", "")
 	svc, record := liveTransportTestService(t, true)
@@ -162,9 +163,9 @@ func TestLiveCreatedAndSidebandUseObservedWireContract(t *testing.T) {
 	require.NoError(t, err)
 	createRequest := <-seen
 	assert.Equal(t, "*/*", createRequest.Header.Get("Accept"))
-	assert.NotEmpty(t, createRequest.Header.Get("User-Agent"))
+	assert.Contains(t, createRequest.Header.Get("User-Agent"), "/0.180.0")
 	assert.NotEmpty(t, createRequest.Header.Get("originator"))
-	assert.Equal(t, CodexCanonicalClientVersion(), createRequest.Header.Get("version"))
+	assert.Equal(t, "0.180.0", createRequest.Header.Get("version"))
 	assert.Empty(t, createRequest.Header.Get(openAIWSTurnMetadataHeader), "standalone API has no thread source")
 	assert.Equal(t, createRequest.Header.Get("session-id"), createRequest.Header.Get("x-session-id"))
 	require.NotEmpty(t, createRequest.Header.Get("session-id"))
@@ -223,6 +224,7 @@ func TestLiveSnapshotKeepsSuccessfulReloadRequest(t *testing.T) {
 }
 
 func TestLiveIdentitySeedKeepsConfiguredPersonaAndExplicitMetadata(t *testing.T) {
+	pinCodexTestVersion(t, "0.166.0")
 	for _, enforcement := range []bool{false, true} {
 		t.Run(fmt.Sprint(enforcement), func(t *testing.T) {
 			SetCodexIdentityEnforcementEnabled(enforcement)
@@ -234,9 +236,9 @@ func TestLiveIdentitySeedKeepsConfiguredPersonaAndExplicitMetadata(t *testing.T)
 			metadata := `{"thread_source":"explicit-source","extension":"keep"}`
 			headers.Set(openAIWSTurnMetadataHeader, metadata)
 			svc.applyLiveUpstreamIdentityHeaders(headers, account)
-			require.True(t, strings.HasPrefix(headers.Get("User-Agent"), "codex_vscode/"))
+			require.True(t, strings.HasPrefix(headers.Get("User-Agent"), "codex_vscode/0.180.0 "))
 			require.Equal(t, "codex_vscode", headers.Get("originator"))
-			require.Equal(t, CodexCanonicalClientVersion(), headers.Get("version"))
+			require.Equal(t, "0.180.0", headers.Get("version"))
 			require.Equal(t, metadata, headers.Get(openAIWSTurnMetadataHeader))
 			require.Empty(t, headers.Get("OpenAI-Beta"))
 		})

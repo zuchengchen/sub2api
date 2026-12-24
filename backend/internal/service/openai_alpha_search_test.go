@@ -41,6 +41,7 @@ func alphaSearchResponsesSSE(output string) string {
 }
 
 func TestForwardAlphaSearchOAuthPreservesWire(t *testing.T) {
+	pinCodexTestVersion(t, "0.166.0")
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{
 		"id":"search-session",
@@ -91,7 +92,8 @@ func TestForwardAlphaSearchOAuthPreservesWire(t *testing.T) {
 	require.Equal(t, "Bearer oauth-token", upstream.lastReq.Header.Get("Authorization"))
 	require.Equal(t, "chatgpt-account", upstream.lastReq.Header.Get("chatgpt-account-id"))
 	require.Equal(t, "application/json", upstream.lastReq.Header.Get("Accept"))
-	require.Equal(t, codexCLIVersion, upstream.lastReq.Header.Get("Version"))
+	require.Equal(t, "0.180.0", upstream.lastReq.Header.Get("Version"))
+	require.Contains(t, upstream.lastReq.Header.Get("User-Agent"), "/0.180.0")
 	require.Empty(t, upstream.lastReq.Header.Get("OpenAI-Beta"))
 	require.Equal(t,
 		scopeCodexAccountIdentityValue(account, 0, "session", "search-session"),
