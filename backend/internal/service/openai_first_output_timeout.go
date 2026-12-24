@@ -338,6 +338,7 @@ func (g *openAIFirstOutputHeaderGuard) close() {
 }
 
 type openAIRequestContextReadCloser struct {
+	turn bool
 	io.ReadCloser
 	cleanup func()
 	once    sync.Once
@@ -346,7 +347,13 @@ type openAIRequestContextReadCloser struct {
 
 func (r *openAIRequestContextReadCloser) Close() error {
 	r.once.Do(func() {
-		r.cleanup()
+		if r.turn {
+			// The inner turn body aborts active reads itself. Give it the
+			// opportunity to check a successful lease before releasing the guard.
+			defer r.cleanup()
+		} else {
+			r.cleanup()
+		}
 		r.err = r.ReadCloser.Close()
 	})
 	return r.err

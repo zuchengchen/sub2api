@@ -757,8 +757,13 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 	requestedModel ...string,
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
-	if f := s.accountModelRejection(c, account, resp, body); f != nil {
-		return nil, f
+	executed := codexTurnRejectionBlocksReplay(resp, body)
+	if !executed {
+		if f := s.accountModelRejection(c, account, resp, body); f != nil {
+			return nil, f
+		}
+	} else {
+		SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 	}
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
 	_, inference401 := openAIInferenceUnauthorizedHTTPAttempt(resp)
@@ -853,7 +858,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		)
 	}
 
-	if isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body) {
+	if !executed && isOpenAIRequestBodyTooLargeError(resp.StatusCode, upstreamMsg, body) {
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
@@ -941,8 +946,9 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		reqModel = canonicalOpenAIAccountSchedulingModel(account, reqModel)
 	}
 	shouldDisable := !modelRejection && (inference401 || s.handleOpenAIHTTPAccountUpstreamError(ctx, account, resp, body, reqModel))
+	failover := shouldDisable && !executed
 	kind := "http_error"
-	if shouldDisable {
+	if failover {
 		kind = "failover"
 	}
 	appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -958,7 +964,7 @@ func (s *OpenAIGatewayService) handleErrorResponseWithPolicyChecked(
 		Message:            upstreamMsg,
 		Detail:             upstreamDetail,
 	})
-	if shouldDisable {
+	if failover {
 		if _, hard := openAIQuotaSignal(account, resp.StatusCode, body); hard {
 			return nil, s.newOpenAIAccountFailoverError(account, resp.StatusCode, resp.Header, body, upstreamMsg, true, false)
 		}

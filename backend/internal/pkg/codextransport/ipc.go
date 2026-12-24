@@ -349,6 +349,10 @@ func (s *stream) Close() error {
 }
 
 func (s *stream) Read(b []byte) (int, error) {
+	return s.read(b, false)
+}
+
+func (s *stream) read(b []byte, holdFinish bool) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
@@ -375,7 +379,9 @@ func (s *stream) Read(b []byte) (int, error) {
 			if !errors.Is(err, io.EOF) && s.ctx.Err() == nil {
 				stats.streamErrors.Add(1)
 			}
-			_ = s.Close()
+			if !holdFinish || err != io.EOF {
+				_ = s.Close()
+			}
 			return 0, err
 		}
 	}
@@ -411,7 +417,7 @@ func OpenHTTP(ctx context.Context, req Request, body []byte) (*http.Response, er
 	}
 	return &http.Response{
 		StatusCode: h.Status, Status: fmt.Sprintf("%d %s", h.Status, http.StatusText(h.Status)),
-		Header: hdr, Body: newStream(ctx, c), ContentLength: n,
+		Header: hdr, Body: httpStream(ctx, c, req, h, hdr), ContentLength: n,
 		Proto: h.Protocol, ProtoMajor: major, ProtoMinor: minor,
 	}, nil
 }

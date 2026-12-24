@@ -110,18 +110,32 @@ func markConfirmedCodexUnary(c *gin.Context, resp *http.Response, body []byte) {
 // terminal, suppressed event, read failure, or missing delimiter cannot pass.
 type codexSSEConfirmation struct {
 	terminal, valid, dispatched bool
+	turnError                   bool
+	turnComplete                func(int64)
+	turnEnd                     int64
 }
 
 func (s *codexSSEConfirmation) observe(resp *http.Response, data []byte, event, id string, suppressed bool) {
-	s.valid = !s.terminal && !suppressed && event == "response.completed" && confirmedCodexHTTPOrigin(resp) &&
+	eligible := !s.terminal && !suppressed && event == "response.completed"
+	s.turnComplete = nil
+	if eligible && !s.turnError {
+		s.turnComplete = completedCodexTurn(resp, data, id)
+	}
+	s.valid = eligible && confirmedCodexHTTPOrigin(resp) &&
 		confirmedCodexText(data, true, id)
 	s.terminal = true
 }
 
 func (s *codexSSEConfirmation) finish(c *gin.Context, delivered bool) {
-	valid := s.valid
-	s.valid = false
-	if valid && s.dispatched && delivered && confirmedCodexClient(c) {
+	valid, complete := s.valid, s.turnComplete
+	s.valid, s.turnComplete = false, nil
+	if !s.dispatched || !delivered || !confirmedCodexClient(c) {
+		return
+	}
+	if complete != nil && s.turnEnd > 0 {
+		complete(s.turnEnd)
+	}
+	if valid {
 		confirmedCodex.sse.Add(1)
 	}
 }

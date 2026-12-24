@@ -1784,7 +1784,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				startTime, originalModel, reasoningEffortValue,
 				firstOutputTimeout, "response_headers", nil,
 			)
-			if codextransport.IsTransportError(err) || codextransport.IsResponse(resp) {
+			if codextransport.IsTransportError(err) || codexHTTPNoReplay(resp) {
 				timeoutErr.NextAccountAction = NextAccountStop
 			}
 			return nil, timeoutErr
@@ -1819,7 +1819,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, errors.New("empty upstream response"), false)
 		}
 		if headerGuard != nil {
-			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close}
+			resp.Body = &openAIRequestContextReadCloser{ReadCloser: resp.Body, cleanup: headerGuard.close, turn: isCodexTurnResponse(resp)}
 		}
 
 		// Handle error response
@@ -1836,6 +1836,14 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 
 			if incompleteErr != nil {
 				return nil, incompleteErr
+			}
+			if codexTurnRejectionBlocksReplay(resp, respBody) {
+				partial, terminalErr := s.handleErrorResponse(ctx, resp, c, account, body, resolveOpenAIErrorSchedulingModel(billingModel, upstreamModel))
+				if GetOpsCyberPolicy(c) == nil {
+					partial = openAIMeteredErrorPartialResult(c, resp, respBody, upstreamModel, codexTurnRejectionUsage(account, respBody))
+				}
+				stampOpenAIModelErrorPartialResult(c, partial, body, originalModel, billingModel, upstreamModel, reqStream, startTime)
+				return partial, terminalErr
 			}
 			upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(respBody))
 			upstreamMsg = sanitizeUpstreamErrorMessage(upstreamMsg)
@@ -2002,7 +2010,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAttempt(ctx context.Context
 				// the same account; the reset is a transport incident, not an account
 				// failure, so no failover/health bookkeeping is involved.
 				var resetFailoverErr *UpstreamFailoverError
-				if !codextransport.IsResponse(resp) && !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
+				if !codexHTTPNoReplay(resp) && !connectionResetRetryUsed && errors.As(err, &resetFailoverErr) && openAIUpstreamResetRetryAllowed(
 					c, upstreamReq, ctx, attemptOutputSizeBefore, resetFailoverErr.ConnectionResetBeforeOutput,
 				) {
 					connectionResetRetryUsed = true

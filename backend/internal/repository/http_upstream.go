@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
@@ -175,6 +176,9 @@ type httpUpstreamService struct {
 	// 路由到这里，按需懒初始化。
 	codexH2Once sync.Once
 	codexH2Pool *codexwire.H2Pool
+	// Dedicated, exclusive H1 leases for admitted 0.180.0 Responses turns.
+	codexTurnOnce sync.Once
+	codexTurns    *codexwire.H1Pool
 }
 
 // NewHTTPUpstream 创建通用 HTTP 上游服务
@@ -374,11 +378,14 @@ func doUpstreamRequest(client *http.Client, req *http.Request, drainTimeouts ...
 
 type cancelOnCloseBody struct {
 	io.ReadCloser
-	cancel context.CancelFunc
-	once   sync.Once
-	err    error
-	readMu sync.Mutex
-	closed bool
+	cancel      context.CancelFunc
+	once        sync.Once
+	err         error
+	readMu      sync.Mutex
+	closed      bool
+	turnEnd     atomic.Int64
+	turnRead    int64
+	confirmTurn func()
 }
 
 func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
@@ -387,11 +394,28 @@ func (b *cancelOnCloseBody) Read(p []byte) (int, error) {
 	if b.closed {
 		return 0, http.ErrBodyReadAfterClose
 	}
-	return b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p)
+	if b.confirmTurn != nil {
+		b.turnRead += int64(n)
+	}
+	return n, err
 }
 
 func (b *cancelOnCloseBody) Close() error {
 	b.once.Do(func() {
+		// A dispatched, successful turn can release its exclusive lease only
+		// without an outstanding read. Close transfers ownership of the tail
+		// check before cancelling this attempt. All other closes abort first.
+		if end := b.turnEnd.Load(); end > 0 && b.confirmTurn != nil && b.readMu.TryLock() {
+			if end == b.turnRead {
+				b.confirmTurn()
+			}
+			defer b.readMu.Unlock()
+			defer b.cancel()
+			b.closed = true
+			b.err = b.ReadCloser.Close()
+			return
+		}
 		// Cancel before closing, including before closing a decompressor. In Go
 		// 1.27 an early HTTP/1 close concurrent with Read can otherwise leave an
 		// EOF waiter on a reused connection and stall subsequent responses.
@@ -1796,8 +1820,12 @@ func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, d
 	// wait. Only this attempt owns the child context. Fallback and Live
 	// still use the original request after this attempt releases it.
 	attempt, cancel := pkghttputil.NewUpstreamAttemptContext(req.Context(), s.upstreamDrainTimeout())
+	scope := ""
+	if key := service.CodexTurnHTTPKey(req); key != "" {
+		scope = "turn-h1-v1:" + key
+	}
 	resp, err := decision.OpenHTTP(attempt, codextransport.Request{
-		URL: req.URL.String(), Method: req.Method, Headers: headers, Proxy: proxy, TimeoutMS: timeout.Milliseconds(),
+		URL: req.URL.String(), Method: req.Method, Headers: headers, Proxy: proxy, TimeoutMS: timeout.Milliseconds(), Scope: scope,
 	}, body, fresh)
 	if err != nil {
 		cancel()
@@ -1811,15 +1839,13 @@ func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, d
 		}
 	}
 	resp.Request = codextransport.MarkResponse(sent)
-	decompressResponseBody(resp)
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	wrapCodexHTTPResponse(resp, cancel, service.CodexTurnHTTPProtected(req), codextransport.TurnCompletion(resp))
 	return resp, nil
 }
 
 // doCodexH1Uncontrolled routes a codex-lane request through the raw HTTP/1.1
 // client: OpenSSL-profile ClientHello without ALPN, hyper h1 header order and
-// casing, and one fresh connection per request — the official Codex CLI's
-// default (native-tls) HTTP lane.
+// casing, and a fresh connection unless this exact turn qualifies for reuse.
 func (s *httpUpstreamService) doCodexH1Uncontrolled(req *http.Request, proxyURL string, profile *tlsfingerprint.Profile, upstreamProfile service.HTTPUpstreamProfile) (*http.Response, error) {
 	body, err := readReplayableBody(req)
 	if err != nil {
@@ -1842,19 +1868,64 @@ func (s *httpUpstreamService) doCodexH1Uncontrolled(req *http.Request, proxyURL 
 		}
 	}
 	ctx, cancel := context.WithCancel(req.Context())
-	resp, err := codexwire.DoHTTP1(ctx, req.Method, req.URL.String(), filtered, body, proxyURL, codexwire.HTTP1Options{
+	opts := codexwire.HTTP1Options{
 		TLSProfile:            profile,
 		DialTimeout:           defaultUpstreamDialTimeout + 5*time.Second,
 		ResponseHeaderTimeout: headerTimeout,
-	})
+	}
+	key := service.CodexTurnHTTPKey(req)
+	protected := service.CodexTurnHTTPProtected(req)
+	var wrote atomic.Bool
+	if protected && key == "" {
+		ctx = codexwire.WithSingleWriteAttempt(ctx, &wrote)
+	}
+	var resp *http.Response
+	var complete func()
+	if key != "" {
+		s.codexTurnOnce.Do(func() {
+			s.codexTurns = codexwire.NewH1Pool(codexwire.H1PoolOptions{
+				IdleTimeout: 30 * time.Second, MaxIdleConns: 128, MaxIdlePerKey: 1,
+			})
+		})
+		resp, complete, err = s.codexTurns.DoTurn(ctx, req.Method, req.URL.String(), filtered, body, proxyURL, key, opts)
+	} else {
+		resp, err = codexwire.DoHTTP1(ctx, req.Method, req.URL.String(), filtered, body, proxyURL, opts)
+	}
 	if err != nil {
 		cancel()
+		if wrote.Load() || codexwire.IsTurnDeliveryUncertain(err) {
+			req.GetBody = nil
+			return nil, codextransport.NoReplay(err)
+		}
 		return nil, err
 	}
-	decompressResponseBody(resp)
 	resp.Request = req
-	resp.Body = &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	wrapCodexHTTPResponse(resp, cancel, protected, complete)
 	return resp, nil
+}
+
+func wrapCodexHTTPResponse(resp *http.Response, cancel context.CancelFunc, scoped bool, complete func()) {
+	eligible := scoped && resp.StatusCode == http.StatusOK && resp.ProtoMajor == 1 && resp.ProtoMinor == 1 &&
+		!resp.Close && len(resp.Header.Values("Content-Encoding")) == 0 && len(resp.Header.Values("Content-Type")) == 1
+	decompressResponseBody(resp)
+	body := &cancelOnCloseBody{ReadCloser: resp.Body, cancel: cancel}
+	resp.Body = body
+	if !scoped {
+		return
+	}
+	var confirm func(int64)
+	if eligible && complete != nil {
+		if media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && media == "text/event-stream" {
+			request := resp.Request
+			body.confirmTurn = func() {
+				if service.CodexTurnClientActive(request) {
+					complete()
+				}
+			}
+			confirm = body.turnEnd.Store
+		}
+	}
+	service.MarkCodexTurnResponse(resp, confirm)
 }
 
 // readReplayableBody reads req's body, preferring GetBody so a retry can
@@ -1943,9 +2014,18 @@ func (s *httpUpstreamService) doCodexH2Uncontrolled(req *http.Request, proxyURL 
 	} else {
 		pool = s.codexH2()
 	}
+	protected := service.CodexTurnHTTPProtected(req)
+	var wrote atomic.Bool
+	if protected {
+		ctx = codexwire.WithSingleWriteAttempt(ctx, &wrote)
+	}
 	resp, err := pool.Do(ctx, req.Method, req.URL.String(), ordered, body, proxyURL, strconv.FormatInt(accountID, 10), profile)
 	if err != nil {
 		closeRequest()
+		if wrote.Load() {
+			req.GetBody = nil
+			return nil, codextransport.NoReplay(err)
+		}
 		return nil, err
 	}
 	var complete func() bool
@@ -1954,6 +2034,9 @@ func (s *httpUpstreamService) doCodexH2Uncontrolled(req *http.Request, proxyURL 
 	}
 	decompressResponseBody(resp)
 	resp.Request = req
+	if protected {
+		service.MarkCodexTurnResponse(resp, nil)
+	}
 	if stopOwnedAbort != nil {
 		resp.Body = &codexOwnedH2Body{ReadCloser: resp.Body, ctx: ctx, cancel: cancel, stopAbort: stopOwnedAbort, pool: pool, complete: complete}
 	} else if complete != nil {

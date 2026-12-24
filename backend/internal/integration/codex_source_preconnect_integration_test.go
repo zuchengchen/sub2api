@@ -244,6 +244,13 @@ func runCodexPreconnectHandler(t *testing.T, release bool, startRust func(*testi
 // This second server shares the store, scheduler cache and usage workers.
 func newCodexSourceIntegrationServer(t *testing.T, f *codexIntegrationGateway) *httptest.Server {
 	t.Helper()
+	return newCodexHandlerIntegrationServer(t, f, nil)
+}
+
+// The HTTP recovery test uses the same authenticated routes and shared store.
+// Preconnect callers keep the original WS settings and unmodified transport.
+func newCodexHandlerIntegrationServer(t *testing.T, f *codexIntegrationGateway, wrapHTTP func(service.HTTPUpstream) service.HTTPUpstream) *httptest.Server {
+	t.Helper()
 	store, mode, accounts, tokenProvider := f.store, f.mode, f.accountRepo, f.tokens
 	cfg := &config.Config{RunMode: "standard"}
 	cfg.Default.RateMultiplier = 1
@@ -279,6 +286,13 @@ func newCodexSourceIntegrationServer(t *testing.T, f *codexIntegrationGateway) *
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 5
 	cfg.Gateway.OpenAIWS.ClientFirstMessageTimeoutSeconds = 5
 	cfg.Gateway.OpenAIWS.MaxIngressConnectionsPerAPIKey = 4
+	if wrapHTTP != nil {
+		require.Equal(t, "http", mode)
+		cfg.Gateway.OpenAIWS.SourcePreconnectEnabled = false
+		cfg.Gateway.OpenAIWS.Enabled = false
+		cfg.Gateway.OpenAIWS.OAuthEnabled = false
+		cfg.Gateway.OpenAIMissingReasoningRecoveryEnabled = true
+	}
 	disableTibo := false
 	cfg.Gateway.OpenAITiboRoute.Enabled = &disableTibo
 	schedulerCache := repository.NewSchedulerCache(store.redis)
@@ -306,6 +320,9 @@ func newCodexSourceIntegrationServer(t *testing.T, f *codexIntegrationGateway) *
 	rateLimit := service.NewRateLimitService(accounts, usage, cfg, repository.NewTempUnschedCache(store.redis))
 	rateLimit.SetSettingService(settings)
 	httpUpstream := repository.NewHTTPUpstream(cfg)
+	if wrapHTTP != nil {
+		httpUpstream = wrapHTTP(httpUpstream)
+	}
 	gateway := service.NewOpenAIGatewayService(accounts, usage, usageBilling, users, subs, rates, repository.NewGatewayCache(store.redis), cfg, snapshot, f.concurrency, service.NewBillingService(cfg, nil), rateLimit, billingCache, httpUpstream, deferred, tokenProvider, nil, nil, nil, nil, settings, nil)
 	t.Cleanup(func() { gateway.StopOpenAICodexTicketHarvester(); gateway.CloseOpenAIWSPool() })
 	h := handler.NewOpenAIGatewayHandler(gateway, f.concurrency, billingCache, keyService, f.workers, nil, nil, nil, cfg)

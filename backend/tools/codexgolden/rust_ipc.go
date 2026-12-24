@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -150,6 +151,10 @@ type rustIPCExchange struct {
 	Outgoing  []rustMessage `json:"ws_requests,omitempty"`
 	Incoming  []rustMessage `json:"ws_events,omitempty"`
 	Writes    int           `json:"ws_write_receipts"`
+
+	TurnScope     string `json:"turn_scope_sha256,omitempty"`
+	TurnConfirmed bool   `json:"turn_confirmed,omitempty"`
+	turnReply     bool   // Response goroutine only. Never persist headers or SSE data.
 }
 
 func rustHeaderHash(fields [][2]string) string {
@@ -196,6 +201,7 @@ func (e *rustIPCExchange) query(data []byte, proxy string) error {
 		return errors.New("unexpected IPC authority")
 	}
 	e.Op, e.Method, e.Authority, e.Target = q.Op, q.Method, expected+":443", uri.RequestURI()
+	e.TurnScope = rustTurnScope(q)
 	e.Headers, e.WireBytes, e.Proxy = rustHeaderHash(q.Headers), q.BodyLen, strings.TrimPrefix(proxy, "http://")
 	for _, kv := range q.Headers {
 		if strings.EqualFold(kv[0], "content-encoding") {
@@ -207,11 +213,14 @@ func (e *rustIPCExchange) query(data []byte, proxy string) error {
 
 // The two directions are independent. One goroutine writes only the request
 // fields, the other only the response fields. Validate after both reach EOF.
-func (e *rustIPCExchange) forwardQueries(from, to *net.UnixConn, proxy string) error {
-	defer to.CloseWrite()
+func (e *rustIPCExchange) forwardQueries(from io.Reader, to io.Writer, proxy string, ready *atomic.Bool) error {
 	var sent int
 	for n := 0; n < rustFrameLimit; n++ {
-		tag, data, err := rustReadFrame(from, rustBodyLimit)
+		limit := uint32(rustBodyLimit)
+		if n == 2 && e.Op == "http" {
+			limit = 0 // EOF, or one empty K only.
+		}
+		tag, data, err := rustReadFrame(from, limit)
 		if err == io.EOF && (e.Op == "http" && n == 2 || e.Op == "ws" && n > 0) {
 			return nil
 		}
@@ -250,6 +259,18 @@ func (e *rustIPCExchange) forwardQueries(from, to *net.UnixConn, proxy string) e
 			if err != nil {
 				return err
 			}
+		case n == 2 && e.Op == "http" && tag == 'K' && len(data) == 0 && e.TurnScope != "" && ready.Load():
+			// Never strip an invalid suffix. The worker also needs the EOF
+			// after K, so validate both before forwarding the receipt.
+			var extra [1]byte
+			if count, end := from.Read(extra[:]); count != 0 || end != io.EOF {
+				return errors.New("extra or truncated IPC turn confirmation")
+			}
+			if err = rustSendFrame(to, tag, data); err != nil {
+				return err
+			}
+			e.TurnConfirmed = true
+			return nil
 		case n > 0 && e.Op == "ws" && tag == 'T':
 			msg, err := rustJSONHash(data)
 			if err != nil {
@@ -291,12 +312,14 @@ func (e *rustIPCExchange) forwardResults(from io.Reader, to io.Writer) error {
 				return errors.New("unverified worker response")
 			}
 			e.Status, e.Protocol, e.Build, e.Version = h.Status, h.Protocol, h.Build, h.Version
+			e.turnReply = rustTurnHeaders(h)
 		case n > 0 && e.Status != 101 && tag == 'D' && len(data) > 0 && len(data) <= 64<<10:
 			stream.Write(data)
 			e.Chunks++
 		case n > 0 && e.Status != 101 && tag == 'F' && len(data) == 0:
 			e.Finished = true
 			e.Response = rustMessageHash(stream.Bytes())
+			e.turnReply = e.turnReply && rustTurnTerminal(stream.Bytes())
 		case n > 0 && e.Status == 101 && tag == 'W' && len(data) == 0:
 			e.Writes++
 		case n > 0 && e.Status == 101 && tag == 'T':
@@ -402,9 +425,21 @@ func (r *rustIPCRelay) observe(gateway *net.UnixConn, index int) {
 	_ = upstream.SetDeadline(deadline)
 	e := rustIPCExchange{Index: index, Worker: r.peer.pid, Gateway: os.Getpid()}
 	complete := make(chan error, 2)
-	go func() { complete <- e.forwardQueries(gateway, upstream, r.proxy) }()
+	var ready atomic.Bool
+	go func() {
+		err := e.forwardQueries(gateway, upstream, r.proxy, &ready)
+		if closeErr := upstream.CloseWrite(); err == nil && e.TurnConfirmed {
+			err = closeErr
+		}
+		complete <- err
+	}()
 	go func() {
 		err := e.forwardResults(upstream, gateway)
+		// Publish only after a clean worker EOF, before releasing Go's EOF
+		// probe. Neither goroutine reads the other direction's mutable fields.
+		if err == nil && e.Finished && e.turnReply && e.Chunks > 0 {
+			ready.Store(true)
+		}
 		_ = gateway.CloseWrite()
 		complete <- err
 	}()

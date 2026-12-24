@@ -598,6 +598,33 @@ async fn h2_concurrent_multiplex_cancel_and_reuse() {
 }
 
 #[tokio::test]
+async fn turn_h1_scopes_on_custom_h2_never_multiplex_responses() {
+    let fixture = Test::new("127.0.0.1", true).await;
+    for scope in [
+        format!("turn-h1-v1:{}", "ab".repeat(32)),
+        "turn-h1-v1:bad".into(),
+    ] {
+        let mut query = fixture.request(false);
+        query["method"] = json!("POST");
+        query["url"] = json!(format!(
+            "https://{}/backend-api/codex/responses",
+            fixture.listener.local_addr().unwrap()
+        ));
+        query["scope"] = json!(scope);
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut first = fixture.start(query.clone(), &[]).await;
+        let one = h2_peer(fixture.tls().await, b"first", count.clone());
+        check_h2(&mut first, b"first").await;
+        let mut next = fixture.start(query, &[]).await;
+        let two = h2_peer(fixture.tls().await, b"next", count.clone());
+        check_h2(&mut next, b"next").await;
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        one.abort();
+        two.abort();
+    }
+}
+
+#[tokio::test]
 async fn h2_authority_scope_credential_proxy_and_unscoped_isolation() {
     let fixture = Test::new("127.0.0.1", true).await;
     let count = Arc::new(AtomicUsize::new(0));

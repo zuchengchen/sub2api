@@ -295,6 +295,7 @@ func (p rustProof) validateScenario(rows []record, models string) error {
 		}
 	}
 	matched := make([]bool, len(p.Exchanges))
+	turns := rustTurnHistory{}
 	var httpCount, wsCount uint64
 	used := map[int]bool{}
 	for _, r := range rows {
@@ -352,6 +353,9 @@ func (p rustProof) validateScenario(rows []record, models string) error {
 			return errors.New("wrong IPC owner or release")
 		}
 		if err := validateRustResponses(r, e, messages[r.Conn], models); err != nil {
+			return fmt.Errorf("request %d: %w", r.Seq, err)
+		}
+		if err := turns.observe(p, r, e); err != nil {
 			return fmt.Errorf("request %d: %w", r.Seq, err)
 		}
 		matched[found] = true

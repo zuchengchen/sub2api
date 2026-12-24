@@ -130,7 +130,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	if !canRecoverOpenAIOAuth(credentialAccount) || rejectedToken == "" || rejectedToken == sentAuthorization {
 		return response, nil
 	}
-	retry := request.Clone(request.Context())
+	retry := cloneOpenAIAuthRetry(request)
 	if request.GetBody != nil {
 		retry.Body, err = request.GetBody()
 		if err != nil {
@@ -185,7 +185,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamWithAuthTracking(request *http.Re
 	}
 	credentialAccount = reloadedOwner
 	rejectedToken = strings.TrimPrefix(sentAuthorization, "Bearer ")
-	retry = request.Clone(request.Context())
+	retry = cloneOpenAIAuthRetry(request)
 	if request.GetBody != nil {
 		retry.Body, err = request.GetBody()
 		if err != nil {
@@ -247,7 +247,7 @@ func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.R
 	}
 	live := request != nil && request.Context().Value(liveCreateRequestKey{}) == true
 	if response.Body == nil {
-		return !live && !codextransport.IsResponse(response)
+		return !live && !codexHTTPNoReplay(response)
 	}
 	limit := int64(maxOpenAIErrorNormalizationBytes)
 	if live {
@@ -259,7 +259,7 @@ func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.R
 		response.Body = liveCreateReadError{Closer: original, err: err}
 		return false
 	}
-	if codextransport.IsResponse(response) && (err != nil || int64(len(body)) > limit) {
+	if codexHTTPNoReplay(response) && (err != nil || int64(len(body)) > limit) {
 		if err == nil {
 			err = ErrUpstreamResponseBodyTooLarge
 		}
@@ -273,7 +273,7 @@ func isOpenAIHTTPAuthRejectionForRequest(request *http.Request, response *http.R
 	if live && (len(body) > liveUpstreamBodyLimit || liveCreateHasExecutionEvidence(response.Header, body)) {
 		return false
 	}
-	return err == nil && isOpenAIUnauthorizedError(response.StatusCode, body)
+	return err == nil && !codexTurnRejectionBlocksReplay(response, body) && isOpenAIUnauthorizedError(response.StatusCode, body)
 }
 
 // A redirect can change the endpoint, omit credentials, or select a different
@@ -411,7 +411,7 @@ func (s *OpenAIGatewayService) doOpenAIUpstreamOnce(request *http.Request, proxy
 }
 
 func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, proxyURL string, account, credentialAccount *Account) (*http.Response, error) {
-	// Each OAuth API attempt builds a fresh official HTTP client. Scope the
+	// Each OAuth API attempt rechecks the credential owner. Scope the
 	// marker to this clone, including explicitly clearing it on other accounts.
 	if business := codexBusinessHTTPAccount(credentialAccount); business || CodexBusinessHTTPFromContext(request.Context()) {
 		original := request
@@ -436,6 +436,9 @@ func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, prox
 			}
 		}
 		request = withCodexHTTPTransport(request, credentialAccount)
+		if account == credentialAccount {
+			request = withCodexTurnTransport(request, credentialAccount, proxyURL, profile)
+		}
 		return s.httpUpstream.DoWithTLS(request, proxyURL, account.ID, account.Concurrency, profile)
 	}
 	if RustCodexEligible(credentialAccount) {
@@ -447,8 +450,8 @@ func (s *OpenAIGatewayService) doOpenAIHTTPTransport(request *http.Request, prox
 // resolveCodexHTTPSTLSProfile 为 codex lane 的 HTTP 请求解析 TLS 指纹。
 //
 // 官方 Codex CLI（Linux）的 HTTP 出站走 reqwest default-tls → native-tls →
-// 静态链接的 OpenSSL 3.6：不发 ALPN、走 HTTP/1.1、每个请求新建连接
-// （codexgolden 实抓，testdata/golden/0.163.0）。因此默认档是 openssl36
+// 静态链接的 OpenSSL 3.6：不发 ALPN、走 HTTP/1.1。旧版每次新建连接
+// （testdata/golden/0.163.0），0.180.0 可在同一轮成功后复用。默认档是 openssl36
 // （codexwire 原始 h1 客户端）。
 //
 // 只有配置了自定义 CA（CODEX_CA_CERTIFICATE / SSL_CERT_FILE）时官方才切到

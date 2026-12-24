@@ -179,6 +179,22 @@ pub async fn frame(writer: &mut WriteHalf<'_>, kind: u8, bytes: &[u8]) -> Result
     .map_err(|_| Failure::IPC)
 }
 
+// Only a completed, eligible turn may get a success receipt. This is
+// advisory after F. Never send a second terminal frame or log its content.
+pub async fn turn_confirmed(reader: &mut ReadHalf<'_>, writer: &mut WriteHalf<'_>) -> bool {
+    // Go verifies that F was the final worker frame. Its receipt is
+    // exactly one empty K followed by EOF on this same Unix connection.
+    timeout(Duration::from_secs(2), async {
+        let mut ack = [0; 5];
+        writer.shutdown().await.is_ok()
+            && reader.read_exact(&mut ack).await.is_ok()
+            && ack == [b'K', 0, 0, 0, 0]
+            && matches!(reader.read(&mut [0]).await, Ok(0))
+    })
+    .await
+    .unwrap_or(false)
+}
+
 async fn frame_header(reader: &mut ReadHalf<'_>) -> Result<(u8, usize)> {
     // A WebSocket can be idle for an arbitrary time. Start the frame timer only
     // when a new frame arrives. The query and HTTP body have an outer timer.
