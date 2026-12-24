@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -90,6 +91,432 @@ func directRoute(r record) (string, error) {
 		}
 	}
 	return "", errors.New("unclassified direct operation")
+}
+
+// These are projections of files already written by recordScenario. No new
+// probes, timers or CLI options. Never export an error string or a session ID.
+type directBinding struct {
+	Seq        int    `json:"seq"`
+	Connection int    `json:"connection"`
+	Index      int    `json:"index"`
+	Protocol   string `json:"protocol"`
+	StreamID   uint32 `json:"stream_id"`
+}
+
+type directUsage struct {
+	Input  int64 `json:"input_tokens"`
+	Output int64 `json:"output_tokens"`
+	Total  int64 `json:"total_tokens"`
+}
+
+var errDirectEnd = errors.New("missing or inconsistent direct completion evidence")
+
+// Require exactly the serialized schema, including false and zero fields.
+// Native JSON rejects duplicate keys. The typed round trip also rejects
+// unknown fields, null scalars, noncanonical connection keys and omissions.
+func directReadEnds(root *os.Root, name string) (map[int]*h2ReadEnd, error) {
+	raw, err := root.ReadFile(name + "-h2-connection-ends.json")
+	if err != nil {
+		return nil, errDirectEnd
+	}
+	original, err := nativeJSON(raw)
+	var ends map[int]*h2ReadEnd
+	if err != nil || json.Unmarshal(raw, &ends) != nil || ends == nil || customCARecording() != (len(ends) != 0) {
+		return nil, errDirectEnd
+	}
+	typed, err := nativeJSON(mustJSON(ends))
+	if err != nil || !reflect.DeepEqual(original, typed) {
+		return nil, errDirectEnd
+	}
+	return ends, nil
+}
+
+// Frames describe client -> fixture only. In particular a request DATA
+// END_STREAM is not receipt of the response END_STREAM. Preserve every
+// RST_STREAM, GOAWAY and clean_peer_close value for independent review.
+func directPhysicalOrder(end *h2ReadEnd) (map[uint32]int, error) {
+	if end == nil || end.FrameDirection != "client_to_fixture" || end.FrameTraceVersion != h2FrameTraceVersion ||
+		end.FrameTraceLimit != maxH2FrameTraceFrames || end.FrameTraceOverflow || end.Frames == nil ||
+		end.CompletedFrames != len(end.Frames) || len(end.Frames) > end.FrameTraceLimit ||
+		end.PartialBytes != 0 || len(end.PendingStreams) != 0 ||
+		(end.Phase != "frame" && (end.Phase != "preface" || len(end.Frames) != 0)) {
+		return nil, errDirectEnd
+	}
+	order := make(map[uint32]int)
+	pending := make(map[uint32]bool)
+	var latest, continuation uint32
+	for i, f := range end.Frames {
+		id := f.StreamID
+		if f.Index != i+1 || id >= 1<<31 || f.Length >= 1<<24 || f.Type > 9 ||
+			f.TypeName != h2FrameTypeName(f.Type) || (f.ErrorCode != nil) != (f.Type == 3 || f.Type == 7) ||
+			(f.LastStreamID != nil) != (f.Type == 7) || (f.WindowIncrement != nil) != (f.Type == 8) ||
+			(continuation != 0 && (f.Type != 9 || continuation != id)) {
+			return nil, errDirectEnd
+		}
+		switch f.Type {
+		case 0, 1: // DATA or HEADERS (including trailers)
+			if f.Type == 1 && order[id] == 0 {
+				if id <= latest || id%2 == 0 {
+					return nil, errDirectEnd
+				}
+				latest = id
+				order[id] = len(order) + 1
+				pending[id] = true
+			}
+			if !pending[id] {
+				return nil, errDirectEnd
+			}
+			if f.Type == 1 && f.Flags&4 == 0 {
+				continuation = id
+			}
+			if f.Flags&1 != 0 {
+				delete(pending, id)
+			}
+		case 2:
+			if id == 0 || f.Length != 5 {
+				return nil, errDirectEnd
+			}
+		case 3:
+			if f.Length != 4 || order[id] == 0 {
+				return nil, errDirectEnd
+			}
+			delete(pending, id)
+		case 4:
+			if id != 0 || f.Length%6 != 0 || (f.Flags&1 != 0 && f.Length != 0) {
+				return nil, errDirectEnd
+			}
+		case 5: // A client cannot send PUSH_PROMISE.
+			return nil, errDirectEnd
+		case 6:
+			if id != 0 || f.Length != 8 {
+				return nil, errDirectEnd
+			}
+		case 7:
+			if id != 0 || f.Length < 8 || *f.LastStreamID >= 1<<31 {
+				return nil, errDirectEnd
+			}
+		case 8:
+			if f.Length != 4 || *f.WindowIncrement == 0 || *f.WindowIncrement >= 1<<31 {
+				return nil, errDirectEnd
+			}
+		case 9:
+			if continuation == 0 {
+				return nil, errDirectEnd
+			}
+			if f.Flags&4 != 0 {
+				continuation = 0
+			}
+		}
+	}
+	if continuation != 0 || len(pending) != 0 {
+		return nil, errDirectEnd
+	}
+	return order, nil
+}
+
+func directBindings(rows []record, ends map[int]*h2ReadEnd) ([]directBinding, error) {
+	streams := make(map[int]map[uint32]int)
+	for id, end := range ends {
+		order, err := directPhysicalOrder(end)
+		if id <= 0 || err != nil {
+			return nil, errDirectEnd
+		}
+		streams[id] = order
+	}
+	http1 := make(map[int]int)
+	var bindings []directBinding
+	for _, r := range rows {
+		if r.Kind == "ws_message" {
+			continue
+		}
+		b := directBinding{Seq: r.Seq, Connection: r.Conn, Index: r.ConnReq, Protocol: r.Proto}
+		switch r.Proto {
+		case "HTTP/1.1":
+			http1[r.Conn]++
+			if r.H2 != nil || ends[r.Conn] != nil || r.ConnReq != http1[r.Conn] {
+				return nil, errDirectEnd
+			}
+		case "HTTP/2.0":
+			if r.H2 == nil || r.ConnReq <= 0 || streams[r.Conn][r.H2.StreamID] != r.ConnReq {
+				return nil, errDirectEnd
+			}
+			b.StreamID = r.H2.StreamID
+			// Frame lengths include padding. Never infer a padded payload
+			// length from a trace which deliberately contains no DATA bytes.
+			var data int64
+			padded := false
+			for _, f := range ends[r.Conn].Frames {
+				if f.StreamID == b.StreamID && f.Type == 0 {
+					data += int64(f.Length)
+					padded = padded || f.Flags&8 != 0
+				}
+			}
+			if !padded && data != int64(r.BodyWireLen) {
+				return nil, errDirectEnd
+			}
+			delete(streams[r.Conn], b.StreamID)
+		default:
+			return nil, errDirectEnd
+		}
+		bindings = append(bindings, b)
+	}
+	for _, order := range streams {
+		if len(order) != 0 {
+			return nil, errDirectEnd
+		}
+	}
+	return bindings, nil
+}
+
+// This private comparison never serializes the request identities, response
+// identifiers, assistant text, the rollout file, or its filesystem path.
+type directTurn struct {
+	Turn, Root, Session, Thread string
+}
+
+func directIdentity(item map[string]any) directTurn {
+	var turn directTurn
+	turn.Turn, _ = item["turn_id"].(string)
+	turn.Root, _ = item["root_turn_id"].(string)
+	turn.Session, _ = item["session_id"].(string)
+	turn.Thread, _ = item["thread_id"].(string)
+	return turn
+}
+
+func directTokens(item map[string]any) (directUsage, bool) {
+	usage, _ := item["usage"].(map[string]any)
+	var value directUsage
+	for key, dst := range map[string]*int64{
+		"input_tokens": &value.Input, "output_tokens": &value.Output, "total_tokens": &value.Total,
+	} {
+		number, _ := usage[key].(json.Number)
+		n, err := number.Int64()
+		if err != nil || n < 0 {
+			return directUsage{}, false
+		}
+		*dst = n
+	}
+	return value, value.Total > 0 && value.Input+value.Output == value.Total
+}
+
+func directAnswer(item map[string]any) string {
+	content, _ := item["content"].([]any)
+	if item["role"] != "assistant" || item["type"] != "message" || len(content) != 1 {
+		return ""
+	}
+	part, _ := content[0].(map[string]any)
+	if part["type"] != "output_text" {
+		return ""
+	}
+	text, _ := part["text"].(string)
+	return text
+}
+
+func directTerminal(root *os.Root, name string, rows []record) (map[string]any, error) {
+	// Match every business receipt in order. No billing event is expected
+	// for a rejected attempt or a synthetic generate=false warmup.
+	var identity directTurn
+	var ids []string
+	var expected []directUsage
+	var answer string
+	for _, r := range rows {
+		route, err := directRoute(r)
+		if err != nil {
+			return nil, errDirectEnd
+		}
+		if route != "responses" && route != "ws_frame" {
+			continue
+		}
+		raw, err := nativeJSON(r.BodyJSON)
+		body, _ := raw.(map[string]any)
+		if err != nil || body == nil || r.NativeResponse == nil {
+			return nil, errDirectEnd
+		}
+		if body["generate"] == false {
+			if route != "ws_frame" || r.NativeResponse.Status != 200 {
+				return nil, errDirectEnd
+			}
+			continue
+		}
+		meta, _ := body["client_metadata"].(map[string]any)
+		current := directIdentity(meta)
+		if current.Turn == "" || current.Root == "" || current.Session == "" || current.Thread == "" {
+			return nil, errDirectEnd
+		}
+		if identity == (directTurn{}) {
+			identity = current
+		}
+		if current != identity {
+			return nil, errDirectEnd
+		}
+		events := r.NativeResponse.Events
+		if r.NativeResponse.Status == 401 {
+			if len(events) != 0 {
+				return nil, errDirectEnd
+			}
+			continue
+		}
+		state, err := nativeEvidenceState(r)
+		if err != nil || len(events) == 0 || state.id == "" || len(state.output) == 0 {
+			return nil, errDirectEnd
+		}
+		value, err := nativeJSON(events[len(events)-1])
+		event, _ := value.(map[string]any)
+		response, _ := event["response"].(map[string]any)
+		usage, valid := directTokens(response)
+		if err != nil || event["type"] != "response.completed" || response["id"] != state.id || !valid {
+			return nil, errDirectEnd
+		}
+		ids = append(ids, state.id)
+		expected = append(expected, usage)
+		last, _ := state.output[len(state.output)-1].(map[string]any)
+		answer = directAnswer(last)
+	}
+	if answer == "" || len(ids) == 0 {
+		return nil, errDirectEnd
+	}
+
+	// The fixed CLI writes one rollout per disposable scenario. Use the
+	// provider's token_usage_record. In a compaction event the UI token_count
+	// can instead reflect the size of the newly compacted context.
+	dir := name + "-sandbox/home/.codex/sessions"
+	var filename string
+	err := fs.WalkDir(root.FS(), dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry == nil || entry.Type()&fs.ModeSymlink != 0 {
+			return errDirectEnd
+		}
+		if !entry.IsDir() && strings.HasSuffix(path, ".jsonl") {
+			if !entry.Type().IsRegular() || filename != "" {
+				return errDirectEnd
+			}
+			filename = path
+		}
+		return nil
+	})
+	if err != nil || filename == "" {
+		return nil, errDirectEnd
+	}
+	data, err := root.ReadFile(filename)
+	if err != nil || len(data) == 0 || data[len(data)-1] != '\n' {
+		return nil, errDirectEnd
+	}
+	lines := bytes.Split(data[:len(data)-1], []byte("\n"))
+	started, completed, assistants, matched := 0, 0, 0, 0
+	for i, line := range lines {
+		value, err := nativeJSON(line)
+		item, _ := value.(map[string]any)
+		p, _ := item["payload"].(map[string]any)
+		if err != nil || p == nil {
+			return nil, errDirectEnd
+		}
+		switch item["type"] {
+		case "event_msg":
+			switch p["type"] {
+			case "task_started", "task_complete":
+				if p["turn_id"] != identity.Turn || p["root_turn_id"] != identity.Root {
+					return nil, errDirectEnd
+				}
+				if p["type"] == "task_started" {
+					started++
+				} else {
+					if started != 1 || i != len(lines)-1 || p["last_agent_message"] != answer {
+						return nil, errDirectEnd
+					}
+					completed++
+				}
+			case "error", "turn_aborted", "task_aborted":
+				return nil, errDirectEnd
+			}
+		case "response_item":
+			if p["role"] == "assistant" {
+				if started != 1 || directAnswer(p) != answer {
+					return nil, errDirectEnd
+				}
+				assistants++
+			}
+		case "token_usage_record":
+			usage, valid := directTokens(p)
+			if started != 1 || matched >= len(ids) || directIdentity(p) != identity ||
+				p["response_id"] != ids[matched] || !valid || usage != expected[matched] {
+				return nil, errDirectEnd
+			}
+			matched++
+		}
+	}
+	if started != 1 || completed != 1 || assistants != 1 || matched != len(ids) {
+		return nil, errDirectEnd
+	}
+	return map[string]any{
+		"contract": 1, "task_started": started, "task_complete": completed, "assistant_messages": assistants,
+		"same_turn": true, "answer_matches": true, "usage_matches": true, "usage": expected,
+	}, nil
+}
+
+// Only names and input shapes observed in the two pinned 0.180.0 direct
+// references may be exported. Do not include rejected values in diagnostics.
+func directWireFieldsAllowed(headers []headerKV, encoding string) bool {
+	if encoding != "" && encoding != "zstd" {
+		return false
+	}
+	for _, h := range headers {
+		// HTTP names are ASCII case-insensitive. Reject non-ASCII before folding.
+		for _, ch := range h.Name {
+			if ch > 127 {
+				return false
+			}
+		}
+		switch strings.ToLower(h.Name) {
+		case ":authority", ":method", ":path", ":scheme", "accept", "accept-encoding", "authorization",
+			"chatgpt-account-id", "connection", "content-encoding", "content-length", "content-type",
+			"host", "openai-beta", "originator", "sec-websocket-extensions", "sec-websocket-key",
+			"sec-websocket-version", "session-id", "thread-id", "upgrade", "user-agent", "version",
+			"x-client-request-id", "x-codex-beta-features", "x-codex-exclude",
+			"x-codex-exclude-stream-fields", "x-codex-routing-hint", "x-codex-turn-metadata",
+			"x-codex-turn-state", "x-codex-window-id", "x-openai-internal-codex-responses-lite":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func directPayloadFieldsAllowed(body map[string]any) bool {
+	for key := range body {
+		switch key {
+		case "client_metadata", "generate", "include", "input", "model", "parallel_tool_calls",
+			"previous_response_id", "prompt_cache_key", "reasoning", "store", "stream", "text",
+			"tool_choice", "type":
+		default:
+			return false
+		}
+	}
+	items, ok := body["input"].([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		object, _ := item.(map[string]any)
+		kind, _ := object["type"].(string)
+		role := object["role"]
+		switch kind {
+		case "message":
+			if role != "user" && role != "developer" {
+				return false
+			}
+		case "additional_tools":
+			if role != "developer" {
+				return false
+			}
+		case "compaction", "compaction_trigger", "custom_tool_call", "custom_tool_call_output",
+			"reasoning":
+			if role != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Only the synthetic protocol's shape and digests leave the runner. In
@@ -193,6 +620,9 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 			transport = append(transport, map[string]any{"connection": r.Conn, "client_hello": hello})
 		}
 		path, _, _ := strings.Cut(r.Target, "?")
+		if !directWireFieldsAllowed(r.Headers, r.BodyEncoding) {
+			return nil, errors.New("unexpected direct transport field")
+		}
 		row := map[string]any{"connection": r.Conn, "index": r.ConnReq, "kind": r.Kind, "method": r.Method, "path": path, "protocol": r.Proto, "encoding": r.BodyEncoding}
 		if err := directHeaders(norm, row, r); err != nil {
 			return nil, err
@@ -231,6 +661,9 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 				body, _ := v.(map[string]any)
 				if err != nil || body == nil {
 					return nil, errors.New("invalid JSON")
+				}
+				if !directPayloadFieldsAllowed(body) {
+					return nil, errors.New("unexpected direct payload field")
 				}
 				b := norm.value(rootReferencePath("body"), body).(map[string]any)
 				input, ok := b["input"].([]any)
@@ -307,7 +740,29 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 	if modelReads != 2 || prompt == 0 || terminal != 1 || !directStatesOK(sc.Name, states) {
 		return nil, fmt.Errorf("unexpected %s lifecycle, models=%d prompt=%d terminal=%d states=%v", sc.Name, modelReads, prompt, terminal, states)
 	}
-	return map[string]any{"scenario": sc.Name, "record_count": len(rows), "record_order": trace, "records_sha256": directDigest(rows), "ws_evidence_sha256": directHash(raw), "ws_lifecycle_sha256": directDigest(events), "states": states, "requests": requests, "tls": transport, "model_reads": modelReads}, nil
+	root, err := os.OpenRoot(filepath.Dir(sidecar))
+	if err != nil {
+		return nil, errDirectEnd
+	}
+	defer root.Close()
+	ends, err := directReadEnds(root, sc.Name)
+	if err != nil {
+		return nil, err
+	}
+	bindings, err := directBindings(rows, ends)
+	if err != nil {
+		return nil, err
+	}
+	cli, err := directTerminal(root, sc.Name, rows)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"scenario": sc.Name, "record_count": len(rows), "record_order": trace, "records_sha256": directDigest(rows),
+		"ws_evidence_sha256": directHash(raw), "ws_lifecycle_sha256": directDigest(events),
+		"states": states, "requests": requests, "tls": transport, "model_reads": modelReads,
+		"h2_connection_ends": ends, "request_bindings": bindings, "cli_terminal": cli,
+	}, nil
 }
 
 func directStatesOK(name string, states []string) bool {
@@ -607,7 +1062,29 @@ func directHeaders(norm *referenceNormalizer, row map[string]any, r record) erro
 	return nil
 }
 
+func checkDirectExportGuards(t *testing.T) {
+	t.Helper()
+	if !directWireFieldsAllowed([]headerKV{{Name: "Host"}}, "zstd") ||
+		directWireFieldsAllowed([]headerKV{{Name: "host"}, {Name: "x-unseen"}}, "") ||
+		directWireFieldsAllowed([]headerKV{{Name: "sec-websoc\u212aet-key"}}, "") ||
+		directWireFieldsAllowed(nil, "unknown") {
+		t.Fatal("direct transport export guard")
+	}
+	valid := func(kind, role any) bool {
+		item := map[string]any{"type": kind, "role": role}
+		return directPayloadFieldsAllowed(map[string]any{"input": []any{item}})
+	}
+	if !valid("message", "user") || !valid("additional_tools", "developer") || !valid("reasoning", nil) ||
+		valid("unknown", nil) || valid("message", "unknown") || valid("message", nil) ||
+		valid("additional_tools", "user") || valid("reasoning", "developer") || valid(nil, nil) ||
+		valid([]any{"message"}, "user") || valid("message", map[string]any{}) ||
+		directPayloadFieldsAllowed(map[string]any{"input": []any{}, "unknown": nil}) {
+		t.Fatal("direct payload export guard")
+	}
+}
+
 func TestDirectContext(t *testing.T) {
+	checkDirectExportGuards(t)
 	context := "<environment_context>\n  <current_date>2026-12-23</current_date>\n  <timezone>Etc/UTC</timezone>\n  <permission>no-write</permission>\n</environment_context>"
 	block := func(role, text string) any {
 		return map[string]any{"role": role, "type": "message", "content": []any{map[string]any{"type": "input_text", "text": text}}}
