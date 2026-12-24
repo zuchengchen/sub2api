@@ -33,7 +33,9 @@ Mac 使用实际运行器架构对应的包。录制器核验包内全部常规�
 
 采样 ID 校验补充提交为 `040b5b10ff1fb98d142b2e468d70b242d2789679`，只修改 `normalize.go` 和 `normalize_semantics_test.go`。采样 ID 仅在 0.180.0 生成请求的内嵌元数据中按合法 UUIDv4 映射，保留重试关联、来源与用户内容。
 
-启动请求校验提交为 `c2b16f6654268a1b296409df725867487abc89a9`。下方校准锁定此提交的树。官方 CLI 在启动时向模拟上游读取一次 Statsig 配置，直接处理 401 的两个场景在刷新后各再读取一次。保留原始顺序并按发起者核验，网关不得代发。
+启动请求校验提交为 `c2b16f6654268a1b296409df725867487abc89a9`。官方 CLI 在启动时向模拟上游读取一次 Statsig 配置，直接处理 401 的两个场景在刷新后各再读取一次。保留原始顺序并按发起者核验，网关不得代发。
+
+连接与终态校验提交为 `830e28504444a081bc2b24e3e70d2558dd91df8b`。下方校准锁定该提交的树。每次请求须关联实际连接、连接内序号以及适用的 HTTP/2 流。用 CLI 会话的任务开始、最终回答、任务完成和逐响应计量核对模拟服务的终态。压缩后的上下文估算不能替代上游计量。只导出限定的合成协议字段、关联序号、数值和摘要，遇到未知字段停止导出。
 
 在 [GitHub Actions](https://github.com/zuchengchen/sub2api/actions) 独立核对实际运行记录。仓库通用权限显示启用也可能存在 fork 暂停提示。推送成功、零运行、排队中、交叉编译成功都无法证明真实 Mac 已执行。没有成功运行和完整样本时暂停合入。
 
@@ -41,9 +43,9 @@ Mac 使用实际运行器架构对应的包。录制器核验包内全部常规�
 
 ## 在独立目录还原与校准
 
-从产品工作树根目录执行。使用已验证的 Go 1.27.5、对应离线依赖、Python 3.10 以上版本和绝对路径。下列 `REVISION` 取自已核实的成功运行。没有真实运行时也可用启动请求校验提交做本地校准，结果仅供诊断。若重试提交改变了录制源码或工作流，须复核并更新独立基准，不能直接放宽树校验。
+从产品工作树根目录执行。使用已验证的 Go 1.27.5、对应离线依赖、Python 3.10 以上版本和绝对路径。下列 `REVISION` 取自已核实的成功运行。没有真实运行时也可用连接与终态校验提交做本地校准，结果仅供诊断。若重试提交改变了录制源码或工作流，须复核并更新独立基准，不能直接放宽树校验。
 
-`PACKAGE_REPORT` 是本次独立下载核验的 Mac 包清单 JSON。其 `verified_without_execution` 数组首项包含 `metadata`、`sha256` 和 `files`，分别为包内 codex-package.json 对象、压缩包 SHA-256 和相对文件名到 SHA-256 的完整映射。两个 Linux 目录分别取本次系统信任和自定义 CA 的官方直连结果，均应包含原始 WS 侧录、模型目录、六个场景、完整网络跟踪和元数据。
+`PACKAGE_REPORT` 是本次独立下载核验的 Mac 包清单 JSON。其 `verified_without_execution` 数组首项包含 `metadata`、`sha256` 和 `files`，分别为包内 codex-package.json 对象、压缩包 SHA-256 和相对文件名到 SHA-256 的完整映射。两个 Linux 目录分别取本次系统信任和自定义 CA 的官方直连结果，均应包含原始 WS 侧录、HTTP/2 收尾记录、各场景隔离目录下的 CLI 会话、模型目录、六个场景、完整网络跟踪和元数据。
 
 ```bash
 set -euo pipefail
@@ -53,7 +55,7 @@ tools=backend/tools/codexgolden/macos
 PRIVATE_TMP=$(mktemp -d)
 git fetch origin refs/heads/feature/codex-01800-macos-reference
 git merge-base --is-ancestor "$REVISION" FETCH_HEAD
-test "$(git rev-parse "$REVISION^{tree}")" = 7d0da37f39c9dd20ca6d5be486890cf7e1661e5f
+test "$(git rev-parse "$REVISION^{tree}")" = b6ab8edc9a063e60233e162eeb25d6bfbb2f0cd7
 mkdir "$PRIVATE_TMP/direct"
 git archive "$REVISION" backend/go.mod backend/go.sum backend/tools/codexgolden |
   tar -xf - -C "$PRIVATE_TMP/direct"
@@ -89,5 +91,7 @@ python3 -I -B "$tools/compare.py" \
 核实退出码为零，报告属于本次运行，两种信任环境各有六个完整且一一匹配的场景。检查客户端和版本头、报头顺序、模型读取、HTTP 版本和 H2 参数、WS 握手及帧顺序、工具输入与返回、授权恢复、压缩、续接、终态和关闭。WS 401 成功升级后可能预热或直接进入首轮，两端必须匹配。其他 WS 场景仍须预热。授权令牌端点允许按实测省略版本和 UA，各字段出现时均须有一致证据。
 
 仅允许独立冷启动模型请求的先后、UA 中的平台及架构、固定合成提示前 CLI 生成的日期及时区、连接绝对编号、按字段识别的时钟与动态标识、压缩帧字节长度等已限定变化。权限文本、工具内容和用户输入逐项核查。对辅助请求数量和顺序差异逐项复核。未知请求、缺失或矛盾证据均不能通过。
+
+查看每个场景的 `physical_evidence`。系统信任下检查工具首轮和回传是否共用同一条 HTTP/1.1 连接，401 后应使用新连接。自定义 CA 下检查每个 HTTP/2 请求的帧顺序、窗口更新和关闭。核心流重置、截断或缺失均不能通过。辅助流重置和未确认关闭等逐项列入 `mandatory_review`，须结合原始方向、服务端交付记录与 CLI 终态人工复核。客户端发送的 END_STREAM 只能证明请求方向结束，不能推断客户端收到了响应最后一帧。HTTP/1.1 请求序号也不能单独证明收到响应 EOF。
 
 报告始终保留 `transport_review_required`。核实每条连接的 TLS 与 ALPN 观察、差异字段及摘要，再结合官方源码、两条网关实际连接和 HTTP/2 帧证据记录影响。直连结果只证明本次比较范围。任何未解释差异都应暂停合入。
