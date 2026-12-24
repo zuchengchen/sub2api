@@ -113,7 +113,7 @@ describe('account subscription plan filtering', () => {
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.get(planSelect).findAll('option').map(option => option.text())).toEqual([
-      'admin.accounts.allSubscriptionTypes', 'Plus', 'Pro 100', 'Pro 200', 'Pro 500', 'Free'
+      'admin.accounts.allSubscriptionTypes', 'Plus', 'Pro 100', 'Pro 200', 'Pro 500', 'Business Premium', 'Free'
     ])
     await wrapper.get('[data-test="next-page"]').trigger('click')
     await flushPromises()
@@ -138,6 +138,7 @@ describe('account subscription plan filtering', () => {
   it.each([
     { platform: '', saved: 'Pro_200', expected: 'pro' },
     { platform: 'openai', saved: 'pro500', expected: 'promax' },
+    { platform: 'openai', saved: 'self_serve_business_prolite', expected: 'self_serve_business_prolite' },
     { platform: 'openai', saved: 'unrecognized', expected: '' },
     { platform: 'grok', saved: 'pro', expected: '' }
   ])('restores only compatible plan filters: $platform / $saved', async ({ platform, saved, expected }) => {
@@ -147,6 +148,24 @@ describe('account subscription plan filtering', () => {
     expect(api.list).toHaveBeenCalledWith(1, 50,
       expect.objectContaining({ platform, plan_type: expected }), expect.any(Object))
     expect(wrapper.find(planSelect).exists()).toBe(platform !== 'grok')
+  })
+
+  it('filters Business Premium separately from regular Business', async () => {
+    const plan = 'self_serve_business_prolite'
+    const premium = { ...account, credentials: { plan_type: plan } }
+    api.list.mockResolvedValue({ items: [premium], total: 1, page: 1, page_size: 50, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get(planSelect).setValue(plan)
+    await vi.advanceTimersByTimeAsync(350)
+    expect(api.list).toHaveBeenLastCalledWith(1, 50,
+      expect.objectContaining({ plan_type: plan }), expect.any(Object))
+    expect(wrapper.findAll('[data-test="row"]')).toHaveLength(1)
+
+    api.refreshCredentials.mockResolvedValue({ account: { ...premium, credentials: { plan_type: 'team' } } })
+    wrapper.findComponent(AccountActionMenu).vm.$emit('refresh-token', premium)
+    await flushPromises()
+    expect(wrapper.findAll('[data-test="row"]')).toHaveLength(0)
   })
 
   it('clears the OpenAI plan when changing platforms and does not restore the hidden filter', async () => {
