@@ -64,6 +64,12 @@ func directRoute(r record) (string, error) {
 		return "responses", nil
 	case "POST /oauth/token":
 		return "refresh", nil
+	case "POST " + statsigPath:
+		// The complete transcript was validated by statsigInventory before
+		// assigning names. Do not accept a query, fragment or a sender hop.
+		if r.Target == statsigPath && r.Hop == "" {
+			return "statsig_bootstrap", nil
+		}
 	case "GET /backend-api/wham/accounts/check":
 		return "account_check", nil
 	case "GET /backend-api/wham/settings/user":
@@ -107,6 +113,9 @@ func directProjection(sc scenario, rows []record, sidecar string) (map[string]an
 	var frames map[int]*wsConnectionEvidence
 	if err := json.Unmarshal(raw, &frames); err != nil || frames == nil {
 		return nil, errors.New("missing WS lifecycle")
+	}
+	if _, err := statsigInventory(rows, runtime.GOOS, recorderTLSMode(), false, sc.UnauthorizedUntilRefresh); err != nil {
+		return nil, err
 	}
 	all := map[recordKey]record{}
 	trace := make([]string, 0, len(rows))

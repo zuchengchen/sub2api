@@ -95,7 +95,7 @@ class Tests(unittest.TestCase):
             # query is guaranteed to carry the version in the core projection.
             i = next(i for i, line in enumerate(lines)
                      if json.loads(line).get("target", "").split("?", 1)[0] == C["MODELS_PATH"])
-            stale = lines[i].replace(b"0.177.3", b"0.166.0")
+            stale = lines[i].replace(b"0.180.0", b"0.166.0")
             self.assertNotEqual(stale, lines[i])
             lines[i] = stale
 
@@ -116,6 +116,49 @@ class Tests(unittest.TestCase):
         for fn in (lambda raw: raw[:-8], lambda raw: b"{}", lambda raw: raw + raw):
             with self.assertRaises(RuntimeError):
                 self.sample(change_sidecar=fn)
+
+    def test_statsig_shape_and_inventory(self):
+        route = "/backend-api/wham/statsig/bootstrap"
+        self.assertEqual(self.linux["record_order"].count("statsig_bootstrap"), 1)
+
+        def mutate(fn):
+            def apply(lines):
+                i = next(i for i, raw in enumerate(lines) if json.loads(raw).get("target") == route)
+                row = json.loads(lines[i])
+                fn(row)
+                body = json.dumps(row["body_json"], separators=(",", ":"), ensure_ascii=False)
+                row["body_wire_len"] = len(body.encode())
+                for h in row["headers"]:
+                    if h["name"].lower() == "content-length":
+                        h["value"] = str(row["body_wire_len"])
+                lines[i] = json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode()
+            return apply
+
+        # Re-encoding alone must leave a valid control. Negative bodies have
+        # matching lengths so a framing error cannot mask a classifier defect.
+        self.assertEqual(self.sample(mutate(lambda r: None))["record_order"], self.linux["record_order"])
+        for mutate_row in (
+            lambda r: r.update(method="GET"), lambda r: r.update(target=route + "?s=1"),
+            lambda r: r.update(hop="gateway_upstream"),
+            lambda r: r["tls"].update(server_name="unexpected.invalid"),
+            lambda r: next(h for h in r["headers"] if h["name"].lower() in ("host", ":authority")).update(value="unexpected.invalid"),
+            lambda r: r["body_json"].update(app_version="0.177.3"),
+            lambda r: r["body_json"].update(system_name="macos"),
+            lambda r: r["body_json"].update(stable_id=""),
+            lambda r: r["body_json"].pop("locale"),
+            lambda r: r["body_json"].update(window_type="cli"),
+            lambda r: r["body_json"].update(unclassified={}),
+        ):
+            with self.subTest(mutation=mutate_row), self.assertRaises(RuntimeError):
+                self.sample(mutate(mutate_row))
+        for count in (0, 2):
+            peer = self.peer()
+            trace = peer["record_order"]
+            i = trace.index("statsig_bootstrap")
+            trace[i:i+1] = ["statsig_bootstrap"] * count
+            peer["record_count"] = len(trace)
+            with self.assertRaises(bad):
+                compare_case(peer, self.linux, self.mode)
 
     def peer(self):
         # An in-memory comparison unit test only. It has neither a package,
@@ -198,7 +241,7 @@ class Tests(unittest.TestCase):
                           ws_lifecycle_sha256=digest, ws_evidence_sha256=digest)
                      for name in C["CASES"]]
             skeleton["modes"].append(dict(trust=mode, cases=cases, os="darwin", arch="arm64",
-                                          models_sha256=C["MODELS"], version="0.177.3",
+                                          models_sha256=C["MODELS"], version="0.180.0",
                                           local_ca_sha256=fingerprint, recorder_stdout_sha256=digest,
                                           recorder_stderr_sha256=digest))
         def verify(item):

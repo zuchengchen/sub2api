@@ -18,7 +18,7 @@ CAPTURE = runpy.run_path(HERE / "capture.py")
 BUNDLES, COMMIT, MODELS, TAG, CASES, MODES = (
     CAPTURE[k] for k in ("BUNDLES", "COMMIT", "MODELS", "TAG", "CASES", "MODES"))
 check = CAPTURE["check"]
-VERSION = "0.177.3"
+VERSION = "0.180.0"
 MODELS_PATH = "/backend-api/codex/models"
 RESPONSES = "/backend-api/codex/responses"
 TOKEN = "/oauth/token"
@@ -217,7 +217,7 @@ CORE = {("http_request", "GET", MODELS_PATH): "models",
         ("ws_handshake", "GET", RESPONSES): "ws_upgrade",
         ("ws_message", "", ""): "ws_frame"}
 DRIVER = {"account_check", "user_settings", "plugins_installed", "plugins_suggested",
-          "plugins_featured", "analytics", "mcp_initialize"}
+          "plugins_featured", "analytics", "mcp_initialize", "statsig_bootstrap"}
 
 
 def record_order(case):
@@ -229,6 +229,15 @@ def record_order(case):
           "unclassified direct operation")
     expected = [CORE.get((r["kind"], r["method"], r["path"])) for r in case["requests"]]
     check([v for v in trace if v not in DRIVER] == expected, "unbound core request")
+    refresh = case["scenario"] in ("http_unauthorized_refresh", "ws_unauthorized_refresh")
+    positions = [i for i, v in enumerate(trace) if v == "statsig_bootstrap"]
+    check(len(positions) == 1 + int(refresh) and trace.count("refresh") == int(refresh),
+          "Statsig count or refresh ownership")
+    check(any(v in ("ws_upgrade", "responses") for v in trace) and
+          positions[0] < next(i for i, v in enumerate(trace) if v in ("ws_upgrade", "responses")),
+          "late Statsig startup")
+    if refresh:
+        check(positions[0] < trace.index("refresh") < positions[1], "Statsig refresh order")
     return trace
 
 
