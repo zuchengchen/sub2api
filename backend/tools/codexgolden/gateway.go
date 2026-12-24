@@ -462,10 +462,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 				return
 			}
 			before := svc.SnapshotOpenAIWSPoolMetrics().AcquireTotal
-			observation := gatewayIngressObservation{Sequence: entrySequence, ActualMode: ingressMode, Upgrade426Before: up.upgrade426Responses.Load(), AccountMode: acc.ResolveOpenAIResponsesWebSocketV2Mode(cfg.Gateway.OpenAIWS.IngressModeDefault), ResolverTransport: string(service.NewOpenAIWSProtocolResolver(cfg).Resolve(acc).Transport), PoolAcquiresBefore: before}
+			observation := gatewayIngressObservation{Sequence: entrySequence, ActualMode: ingressMode, Upgrade426Before: up.upgrade426Count(), AccountMode: acc.ResolveOpenAIResponsesWebSocketV2Mode(cfg.Gateway.OpenAIWS.IngressModeDefault), ResolverTransport: string(service.NewOpenAIWSProtocolResolver(cfg).Resolve(acc).Transport), PoolAcquiresBefore: before}
 			defer func() {
 				observation.PoolAcquiresAfter = svc.SnapshotOpenAIWSPoolMetrics().AcquireTotal
-				observation.Upgrade426After = up.upgrade426Responses.Load()
+				observation.Upgrade426After = up.upgrade426Count()
 				observation.HTTPResponses = httpObservation.responses.Load()
 				if observation.PoolAcquiresAfter == observation.PoolAcquiresBefore && observation.HTTPResponses > 0 {
 					observation.ActualMode = "http_bridge"
@@ -634,7 +634,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	}
 	mu.Lock()
 	fingerprintEvidence := gatewayFingerprintEvidence{Contract: gatewayFingerprintContract, Mode: string(account.GetCodexFingerprintMode()), Seed: account.GetExtraString("codex_fingerprint_seed"), Ingress: append([]gatewayFingerprintIngress(nil), fingerprintIngress...)}
-	provenance := map[string]any{"scenario": sc.Name, "candidate_ingress_mode": ingressMode, "gateway_config_sha256": configHash, "ingress_observations": ingressObservations, "upstream_upgrade_426_responses": up.upgrade426Responses.Load(), "service_routes": routes, "route_errors": routeErrors, "cli_exit_success": runErr == nil, "context_error": fmt.Sprint(ctx.Err()), "synthetic_account_id": id, "model_policy_source": "explicit_synthetic_astra_health_snapshot", "model_policy_bypassed": false, "credential_writes": accounts.credentialWrites, "proxy_targets": proxy.targets, "proxy_denied": proxy.denied}
+	provenance := map[string]any{"scenario": sc.Name, "candidate_ingress_mode": ingressMode, "gateway_config_sha256": configHash, "ingress_observations": ingressObservations, "upstream_upgrade_426_responses": up.upgrade426Count(), "service_routes": routes, "route_errors": routeErrors, "cli_exit_success": runErr == nil, "context_error": fmt.Sprint(ctx.Err()), "synthetic_account_id": id, "model_policy_source": "explicit_synthetic_astra_health_snapshot", "model_policy_bypassed": false, "credential_writes": accounts.credentialWrites, "proxy_targets": proxy.targets, "proxy_denied": proxy.denied}
 	mu.Unlock()
 	fingerprintProof, fingerprintErr := validateGatewayFingerprintExecution(fingerprintEvidence, recs)
 	fingerprintEvidence.Execution = fingerprintProof
@@ -645,10 +645,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if fingerprintErr != nil {
 		return recs, hellos.export(), provenance, fingerprintErr
 	}
-	if err := validateGatewayModeEvidence(captureMetadata{GatewayMode: ingressMode, GatewayConfigHash: configHash}, gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, routes["WS /backend-api/codex/responses"]); err != nil {
+	if err := validateGatewayModeEvidence(captureMetadata{GatewayMode: ingressMode, GatewayConfigHash: configHash}, gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Count(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, routes["WS /backend-api/codex/responses"]); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
-	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
+	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Count(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
 	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" || actualVersion == rustReleaseCLI || actualVersion == matrixCLI {
