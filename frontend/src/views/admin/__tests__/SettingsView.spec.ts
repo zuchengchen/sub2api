@@ -34,6 +34,7 @@ const {
   deleteProvider,
   fetchPublicSettings,
   adminSettingsFetch,
+  ops,
   showError,
   showSuccess,
 } = vi.hoisted(() => ({
@@ -75,6 +76,7 @@ const {
   deleteProvider: vi.fn(),
   fetchPublicSettings: vi.fn(),
   adminSettingsFetch: vi.fn(),
+  ops: { enabled: false, getWorkerRuntimeStatus: vi.fn() },
   showError: vi.fn(),
   showSuccess: vi.fn(),
 }));
@@ -83,6 +85,7 @@ const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
 
 vi.mock("@/api", () => ({
   adminAPI: {
+    ops,
     settings: {
       getSettings,
       updateSettings,
@@ -132,6 +135,7 @@ vi.mock("@/stores", () => ({
 vi.mock("@/stores/adminSettings", () => ({
   useAdminSettingsStore: () => ({
     fetch: adminSettingsFetch,
+    opsMonitoringEnabled: ops.enabled,
   }),
 }));
 
@@ -626,6 +630,8 @@ describe("admin SettingsView email domain quota copy", () => {
 describe("admin SettingsView payment visible method controls", () => {
   beforeEach(() => {
     getSettings.mockReset();
+    ops.enabled = false;
+    ops.getWorkerRuntimeStatus.mockReset();
     updateSettings.mockReset();
     getWebSearchEmulationConfig.mockReset();
     updateWebSearchEmulationConfig.mockReset();
@@ -715,6 +721,50 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     fetchPublicSettings.mockResolvedValue(undefined);
     adminSettingsFetch.mockResolvedValue(undefined);
+  });
+
+  it("loads the Rust version only on the monitored gateway tab and keeps it out of saved Go settings", async () => {
+    ops.enabled = true;
+    ops.getWorkerRuntimeStatus.mockResolvedValue({
+      codex_transport: {
+        mode: "all", healthy: true, degraded: false,
+        target_version: "0.177.3", protocol_version: "0.177.3", build: "test-build",
+      },
+    });
+    getSettings.mockResolvedValue({ ...baseSettingsResponse, openai_codex_client_version: "0.166.0" });
+    const wrapper = mountView();
+    await flushPromises();
+    expect(ops.getWorkerRuntimeStatus).not.toHaveBeenCalled();
+    await openGatewayTab(wrapper);
+    expect(ops.getWorkerRuntimeStatus).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexVersionScope");
+    expect(wrapper.text()).toContain("0.177.3");
+    expect(wrapper.text()).toContain("test-build");
+    expect(wrapper.text()).not.toContain("admin.ops.codexTransport.metrics");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[0][0]).toMatchObject({ openai_codex_client_version: "0.166.0" });
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("codex_transport");
+  });
+
+  it("skips operations requests when monitoring is disabled", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    expect(ops.getWorkerRuntimeStatus).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexStatusUnavailable");
+  });
+
+  it("keeps gateway settings usable when monitoring is unavailable", async () => {
+    ops.enabled = true;
+    ops.getWorkerRuntimeStatus.mockRejectedValue(new Error("test-only-error"));
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    expect(ops.getWorkerRuntimeStatus).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).not.toContain("test-only-error");
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexStatusUnavailable");
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.openaiCodexClientVersion");
   });
 
   it("loads and saves the open button visibility for each custom menu", async () => {

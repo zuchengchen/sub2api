@@ -768,6 +768,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
 	}
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, sessionHashBody)
 	c.Request = c.Request.WithContext(service.WithOpenAIGuardianParentAffinity(
 		c.Request.Context(), c, sessionHashBody, reqModel,
 	))
@@ -1109,6 +1110,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			return
 		} else if reselect {
 			continue
+		}
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, sessionHashBody); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
 		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
@@ -1734,6 +1742,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	if h.rejectIfCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatAnthropic) {
 		return
 	}
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, body)
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -1949,6 +1958,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			return
 		} else if reselect {
 			continue
+		}
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, body); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.anthropicStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "session routing unavailable, please retry", streamStarted)
+			return
 		}
 
 		service.SetOpsLatencyMs(c, service.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
@@ -3712,6 +3728,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		c, firstMessage, textModel,
 		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
 	)
+	h.gatewayService.CaptureCodexSessionBinding(c, requestPlatform, sessionHash, firstMessage)
 	ctx = service.WithOpenAIGuardianParentAffinity(ctx, c, firstMessage, reqModel)
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
@@ -3996,6 +4013,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			}
 			writeContentModerationGateWSError(ctx, wsConn, wsDecision)
 			closeOpenAIClientWS(wsConn, contentModerationWSCloseStatus(wsDecision), contentModerationWSCloseReason(wsDecision))
+			return
+		}
+		if err := h.gatewayService.ReserveCodexSession(c, scheduleDecision, account, sessionHash, firstMessage); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "session routing unavailable, please retry")
 			return
 		}
 		// Account selection starts a fresh upstream attempt. Clear any model

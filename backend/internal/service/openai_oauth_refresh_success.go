@@ -85,6 +85,7 @@ func (api *OAuthRefreshAPI) persistOpenAIRefreshSuccess(ctx context.Context, att
 	// The SQL update (and its outbox) has succeeded. In a surrounding admin
 	// transaction, all non-transactional publications wait until its commit.
 	if applied {
+		confirmCodexRefreshOnCommit(ctx, attempted, credentials)
 		AfterAccountCommit(ctx, func(committed context.Context) {
 			cleanup, stop := context.WithTimeout(context.WithoutCancel(committed), defaultRefreshPostPersistCleanupTimeout)
 			defer stop()

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexwire"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
@@ -1733,6 +1734,7 @@ type openAIModelsRequest struct {
 	accountConcurrency int
 	useAPIKeyUpstream  bool
 	sourceBuild        bool
+	codexPlan          *codextransport.Decision
 	// Cached bodies have already been converted to their requested format.
 	standardModelsList bool
 }
@@ -1844,6 +1846,18 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)
+	var plan *codextransport.Decision
+	if RustCodexEligible(account) {
+		selected := codextransport.Plan(account.ID, nil, true)
+		if err := selected.Check(); err != nil {
+			return nil, err
+		}
+		plan = &selected
+	}
+	release := plan != nil && plan.Rust
+	if release {
+		clientVersion = codexWireRelease1773.Name
+	}
 	if clientVersion == "" {
 		clientVersion = CodexCanonicalClientVersion()
 	}
@@ -1914,10 +1928,15 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 	}
 	identity := resolveCodexOutboundIdentity(overrideUA)
 	sourceIdentity, sourceBuild := codexModelsSourceBuildIdentity(ctx, account, clientVersion)
+	if release {
+		sourceBuild = false
+		identity = releaseCodexIdentity(identity)
+	}
 	if sourceBuild {
 		identity = sourceIdentity
 	}
-	if !sourceBuild && !useAPIKeyUpstream && codexModelsBootstrapRequest(ctx) {
+	pinnedBootstrap, _ := ctx.Value(codexPinnedBootstrapKey{}).(bool)
+	if !sourceBuild && !useAPIKeyUpstream && (codexModelsBootstrapRequest(ctx) || (release && pinnedBootstrap)) {
 		// Before app-server initialization the CLI has not installed its
 		// product suffix yet (0.166.0's first models request). Keep the
 		// account's family/version/platform, changing only this lifecycle bit.
@@ -1958,6 +1977,7 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 		accountConcurrency: account.Concurrency,
 		useAPIKeyUpstream:  useAPIKeyUpstream,
 		sourceBuild:        sourceBuild,
+		codexPlan:          plan,
 	}
 	if fresh {
 		return s.fetchCodexModelsManifestUpstream(ctx, request, "")
@@ -2223,6 +2243,10 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 			}
 			if err == nil {
 				req = req.Clone(WithCodexBusinessHTTP(req.Context(), codexBusinessHTTPAccount(request.credentialAccount)))
+				if request.codexPlan != nil && (request.accountID != request.credentialAccount.ID || !RustCodexEligible(request.credentialAccount)) {
+					return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_OWNER_CHANGED", "model catalog credential owner changed")
+				}
+				req = withCodexHTTPPlan(req, request.credentialAccount, request.codexPlan)
 				resp, err = s.httpUpstream.DoWithTLS(req, request.proxyURL, request.accountID, request.accountConcurrency, profile)
 			}
 			handled = true
@@ -2934,6 +2958,11 @@ func validateCodexModelsManifestEnvelope(body []byte) error {
 
 func buildOpenAIModelsCacheKey(request openAIModelsRequest) string {
 	hasher := sha256.New()
+	// An administrator can explicitly select the same UA/version for the old
+	// path. Keep cached bodies and singleflight separate across the rollout.
+	if request.codexPlan != nil && request.codexPlan.Rust {
+		_, _ = hasher.Write([]byte("rust:" + codextransport.Version + "\n"))
+	}
 	_, _ = fmt.Fprintf(hasher, "%d\n%t\n%s\n%s\n", request.accountID, request.standardModelsList, request.proxyURL, request.url)
 	headerNames := make([]string, 0, len(request.headers))
 	for name := range request.headers {

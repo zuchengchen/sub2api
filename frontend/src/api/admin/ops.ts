@@ -1344,7 +1344,53 @@ export interface OpsWSPoolSnapshot {
   }
 }
 
+export interface OpsCodexTransportMetrics {
+  rust_attempts: number
+  rust_responses: number
+  go_attempts: number
+  transport_errors: number
+  header_time_us: number
+}
+
+// Confirmed completions form a lower bound. Older gateways omit these
+// process counters, so a missing value must remain distinct from zero.
+export interface OpsCodexConfirmed {
+  http_unary?: number
+  http_sse?: number
+  http_via_ws?: number
+  ws_ctx_pool?: number
+  ws_passthrough?: number
+}
+
+export interface OpsCodexTransportStatus {
+  confirmed?: OpsCodexConfirmed
+  mode: string
+  selected_accounts: number
+  target_version: string
+  protocol_version?: string
+  build?: string
+  healthy: boolean
+  degraded: boolean
+  http: OpsCodexTransportMetrics
+  ws: OpsCodexTransportMetrics & { rust_writes?: number; go_writes?: number }
+  in_flight: number
+  stream_errors: number
+  fallbacks: number
+  socket_unavailable: number
+  recovery_holds?: number
+  connect_failures: number
+  blocked_replays: number
+  recoveries: number
+  degraded_ms: number
+  active_http?: number
+  active_ws?: number
+  queued?: number
+  resident_bytes?: number
+  fd_count?: number
+}
+
 export interface OpsWorkerRuntimeStatus {
+  codex_transport?: OpsCodexTransportStatus
   scope: string
   // Process counters are absent on older servers. They do not follow the time picker.
   openai_ws_transport?: {

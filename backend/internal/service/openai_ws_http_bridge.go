@@ -16,6 +16,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -944,6 +945,9 @@ retryHTTPBridge:
 			}
 			return partial, fmt.Errorf("upstream http bridge overloaded: status=%d", resp.StatusCode)
 		}
+		if err := rustCodexIncompleteRejection(resp, completeBody); err != nil {
+			return nil, err
+		}
 		if resp.StatusCode == http.StatusBadRequest &&
 			extractUpstreamErrorCode(respBody) == openAIWSFallbackReasonInvalidEncryptedContent {
 			s.markOpenAIWSInvalidEncryptedContentLineageFromPayload(
@@ -1447,7 +1451,7 @@ retryHTTPBridge:
 						return finishMissingContext()
 					}
 					const limitMessage = "OpenAI WS HTTP bridge first-output staging limit exceeded"
-					if !canReplayTurn() {
+					if codextransport.IsResponse(resp) || !canReplayTurn() {
 						if canceled := openAINativeWSCanceled(ctx); canceled != nil {
 							return partialResultWithUsage(), canceled
 						}
@@ -1546,7 +1550,7 @@ retryHTTPBridge:
 		// A clean EOF still permits the existing transient failover, provided
 		// every consumed frame remained free of execution and metered usage.
 		bareStatus := openAIStreamFailureStatus(bareErrorPayload, bareErrorMessage)
-		if scanner.Err() == nil && canReplayTurn() &&
+		if !codextransport.IsResponse(resp) && scanner.Err() == nil && canReplayTurn() &&
 			openAIStreamErrorEventShouldFailover(bareErrorPayload, bareErrorMessage) && (turn == 1 || bareStatus == http.StatusTooManyRequests) {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, true, resp.Header.Get("x-request-id"), bareErrorPayload, bareErrorMessage, mappedModel, resp)
 		}
@@ -1573,7 +1577,7 @@ retryHTTPBridge:
 	}()
 	if err := scanner.Err(); err != nil {
 		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
-		if turn == 1 && canReplayTurn() {
+		if turn == 1 && !codextransport.IsResponse(resp) && canReplayTurn() {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, streamErr, true)
 		}
 		return resultWithUsage(), streamErr
@@ -1582,7 +1586,7 @@ retryHTTPBridge:
 	if sawDone {
 		terminalErr = errors.New("upstream http bridge stream sent [DONE] before terminal event")
 	}
-	if turn == 1 && canReplayTurn() {
+	if turn == 1 && !codextransport.IsResponse(resp) && canReplayTurn() {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, terminalErr, true)
 	}
 	return resultWithUsage(), terminalErr

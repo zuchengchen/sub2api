@@ -705,8 +705,13 @@ func openAIUpstreamErrorBodyReadLimitForConfig(cfg *config.Config) int64 {
 }
 
 func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte {
+	body, _ := s.readUpstreamErrorBodyForRetry(resp)
+	return body
+}
+
+func (s *OpenAIGatewayService) readUpstreamErrorBodyForRetry(resp *http.Response) ([]byte, error) {
 	if resp == nil || resp.Body == nil {
-		return nil
+		return nil, rustCodexIncompleteRejection(resp, false)
 	}
 	cfg := (*config.Config)(nil)
 	if s != nil {
@@ -720,9 +725,9 @@ func (s *OpenAIGatewayService) readUpstreamErrorBody(resp *http.Response) []byte
 		s.observeLiteralOpenAIHTTPModelMessage(resp, body)
 	}
 	if int64(len(body)) > limit {
-		return body[:limit]
+		return body[:limit], rustCodexIncompleteRejection(resp, false)
 	}
-	return body
+	return body, rustCodexIncompleteRejection(resp, err == nil)
 }
 
 func (s *OpenAIGatewayService) handleFailoverSideEffects(ctx context.Context, resp *http.Response, account *Account, responseBody []byte, canonicalModel ...string) bool {

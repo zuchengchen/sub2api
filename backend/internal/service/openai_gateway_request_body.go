@@ -2043,6 +2043,20 @@ func preserveCodexSourceToolUUIDs(c *gin.Context, account *Account) bool {
 	return ok
 }
 
+// The release CLI, like the source build, keeps canonical UUIDv7 declarations
+// and their item references intact. Use the session's pinned outbound profile,
+// never a client-supplied version or a fresh rollout decision.
+func (s *OpenAIGatewayService) preserveCodexToolUUIDs(c *gin.Context, account *Account, body []byte) bool {
+	if preserveCodexSourceToolUUIDs(c, account) {
+		return true
+	}
+	if c == nil || c.Request == nil || !RustCodexEligible(account) {
+		return false
+	}
+	profile, ok := s.codexWireProfileForRequest(c, account, body)
+	return ok && profile == codexWireRelease1773
+}
+
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite, preserveSourceToolUUIDs bool) ([]byte, bool, error) {
 	return normalizeOpenAIResponsesCompatibilityBodyWithOptions(body, account, openAIResponsesCompatibilityOptions{
 		Config: cfg, ResponsesLite: responsesLite, PreserveSourceToolUUIDs: preserveSourceToolUUIDs,

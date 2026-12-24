@@ -310,7 +310,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	// Retain only the last accepted client window. Never feed a synthesized
 	// or account-scoped upstream ID back through identity normalization.
 	var acceptedWindowID string
-	preserveSourceToolUUIDs := preserveCodexSourceToolUUIDs(c, account)
+	preserveSourceToolUUIDs := s.preserveCodexToolUUIDs(c, account, firstClientMessage)
 	parseClientPayload := func(turn int, raw []byte) (openAIWSClientPayload, error) {
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) == 0 {
@@ -1536,6 +1536,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 		}
 		if err := lease.writeRequest(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout(), businessWrite, "ctx_pool"); err != nil {
+			if businessWrite {
+				err = lease.businessTransportError(err)
+			}
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
@@ -1757,6 +1760,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				if !bareOverloadWritten {
 					turnBilling.classifyReadFailure(c, readErr, clientDisconnected || ctx.Err() != nil)
 					auditOpenAIReadFailure(c, account, OpenAIAttemptEvents(c), "", turnBilling.wsDiagnostic(responseID, &usage))
+				}
+				if businessWrite {
+					readErr = lease.businessTransportError(readErr)
 				}
 				return partialResultWithUsage(), wrapOpenAIWSIngressTurnError("read_upstream", fmt.Errorf("read upstream websocket event: %w", readErr), !canReplayTurn())
 			}
@@ -2066,6 +2072,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				status := eventResponse.Get("status").String()
 				delivered := !clientDisconnected && !turnInterrupt.requested
 				webSearchHistory.complete(eventResponse.Get("id").String(), delivered && successfulOpenAIResponseAuthOwnerTerminal(terminalEvent) && (status == "" || status == "completed"))
+				if delivered && wroteDownstream && businessWrite && observedFirstOutput && terminalEventCount == 1 &&
+					terminalEvent == "response.completed" && status == "completed" && !turnBilling.overloaded &&
+					turnInterrupt.ready() && turnInterrupt.reusable() && ctx.Err() == nil && lease.rustConfirmedTransport() &&
+					confirmedCodexText(upstreamMessage, true, responseID) {
+					confirmedCodex.pool.Add(1)
+				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
 				if clientDisconnected && !turnInterrupt.requested {
 					lease.MarkBroken()

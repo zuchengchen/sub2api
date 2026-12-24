@@ -252,7 +252,7 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, ob
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
+	callCtx, cancel := context.WithTimeout(WithCodexAuxiliaryAccount(ctx, preparedAccount), openaiQuotaUpstreamTimeout)
 	defer cancel()
 	account, _ := s.accountRepo.GetByID(ctx, accountID)
 	agentIdentity := account != nil && account.IsOpenAIAgentIdentity()
@@ -266,12 +266,12 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, ob
 
 	var payload OpenAIQuotaUsage
 	for recovered := false; ; {
-		quotaHeaders, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+		quotaHeaders, expectedTaskID, readCtx, headerErr := s.codexQuotaReadHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
 		if headerErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
 		request := client.R().
-			SetContext(callCtx).
+			SetContext(readCtx).
 			SetHeaders(quotaHeaders).
 			SetSuccessResult(&payload)
 		resp, err := request.Get(chatGPTUsageURL)
@@ -447,13 +447,13 @@ func buildOpenAIQuotaUsageWindowUpdates(usage *OpenAIQuotaUsage, now time.Time) 
 }
 
 func (s *OpenAIQuotaService) queryResetCreditDetails(ctx context.Context, client *req.Client, accessToken, chatGPTAccountID string, fedRAMP bool, accountID int64) *openAIRateLimitResetCreditDetails {
-	quotaHeaders, _, headerErr := s.buildCodexQuotaHeaders(ctx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+	quotaHeaders, _, readCtx, headerErr := s.codexQuotaReadHeaders(ctx, accountID, accessToken, chatGPTAccountID, fedRAMP)
 	if headerErr != nil {
 		slog.Warn("openai_quota_reset_credit_details_auth_failed", "account_id", accountID, "error", headerErr)
 		return nil
 	}
 	resp, err := client.R().
-		SetContext(ctx).
+		SetContext(readCtx).
 		SetHeaders(quotaHeaders).
 		Get(chatGPTRateLimitCreditsURL)
 	if err != nil {
@@ -531,7 +531,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_CLIENT_ERROR", "failed to build upstream client: %v", err)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
+	callCtx, cancel := context.WithTimeout(WithCodexAuxiliaryAccount(ctx, account), openaiQuotaUpstreamTimeout)
 	defer cancel()
 	agentIdentity := s.isAgentIdentityAccount(ctx, accountID)
 	if !targeted {
@@ -695,45 +695,56 @@ func (s *OpenAIQuotaService) isAgentIdentityAccount(ctx context.Context, account
 }
 
 func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, accountID int64, accessToken, chatGPTAccountID string, fedRAMP bool) (map[string]string, string, error) {
+	headers, taskID, _, err := s.codexQuotaReadHeaders(ctx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+	return headers, taskID, err
+}
+
+func (s *OpenAIQuotaService) codexQuotaReadHeaders(ctx context.Context, accountID int64, accessToken, chatGPTAccountID string, fedRAMP bool) (map[string]string, string, context.Context, error) {
+	readCtx := WithCodexAuxiliaryAccount(ctx, nil)
 	headers := buildCodexCommonHeaders(accessToken, chatGPTAccountID, fedRAMP)
 	if s == nil || s.accountRepo == nil {
 		if adminaccess.FromContext(ctx) != nil {
-			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
+			return nil, "", nil, infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账号不存在")
 		}
-		return headers, "", nil
+		return headers, "", readCtx, nil
 	}
 	account, err := s.accountRepo.GetByID(ctx, accountID)
 	if scopeErr := scopedAccountAccess(ctx, account, scopedAccountOperation(ctx, "openai.quota.read")); scopeErr != nil {
-		return nil, "", scopeErr
+		return nil, "", nil, scopeErr
 	}
 	if err != nil || account == nil {
 		if adminaccess.FromContext(ctx) != nil {
-			return nil, "", infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账户不存在")
+			return nil, "", nil, infraerrors.NotFound("SCOPED_ACCOUNT_NOT_FOUND", "账号不存在")
 		}
 		if strings.TrimSpace(accessToken) == "" {
-			return nil, "", fmt.Errorf("agent identity account credentials are unavailable")
+			return nil, "", nil, fmt.Errorf("agent identity account credentials are unavailable")
 		}
-		return headers, "", nil
+		return headers, "", readCtx, nil
 	}
 	if profile, ok := resolveCodexDeviceProfile(account); ok {
 		headers["user-agent"] = profile.UserAgent
 	}
 	if !account.IsOpenAIAgentIdentity() {
-		return headers, "", nil
+		// Verify the current header owner as well as the account that supplied
+		// the original proxy and token. Never promote an inherited marker.
+		if accountID > 0 && account.ID == accountID && CodexAuxiliaryAccountFromContext(ctx) == accountID && RustCodexEligible(account) {
+			readCtx = ctx
+		}
+		return headers, "", readCtx, nil
 	}
 	if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, account, ""); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	key, err := agentIdentityKeyFromAccount(account)
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	assertion, err := buildAgentAssertion(key, time.Now())
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	headers["authorization"] = assertion
-	return headers, key.taskID, nil
+	return headers, key.taskID, readCtx, nil
 }
 
 func (s *OpenAIQuotaService) redactQuotaErrorBody(ctx context.Context, accountID int64, body string) string {

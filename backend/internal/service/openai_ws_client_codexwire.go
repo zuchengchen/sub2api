@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codexwire"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
@@ -20,7 +22,8 @@ import (
 // ErrClosedByPeer surfaces as coderws.CloseError so the existing close-status
 // classifiers keep working.
 type codexWireClientConn struct {
-	conn *codexwire.WSConn
+	conn          *codexwire.WSConn
+	codexEligible bool
 }
 
 var _ openAIWSClientConn = (*codexWireClientConn)(nil)
@@ -154,9 +157,21 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	// The raw lane tunnels TLS only. Keep explicit plaintext proxy routes on
 	// the existing dialer rather than silently bypassing their configured proxy.
 	plaintextProxy := target != nil && (target.Scheme == "ws" || target.Scheme == "http") && strings.TrimSpace(req.ProxyURL) != ""
-	if plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
+	eligible := RustCodexEligible(req.Account)
+	var decision codextransport.Decision
+	if eligible {
+		decision = codextransport.Plan(req.Account.ID, headers, false)
+	}
+	useRust := decision.Rust
+	if req.backgroundFill && req.fillTarget != "" && req.rustTarget != useRust {
+		return nil, 0, nil, errOpenAIWSFillTargetChanged
+	}
+	if (!useRust && (plaintextProxy || cfg == nil || !cfg.Gateway.OpenAIWS.ExactFidelityEnabled)) || req.Account == nil || !req.Account.UsesOpenAICodexProtocol() {
 		row := startOpenAIWSDial(ctx, req)
 		started := time.Now()
+		if eligible {
+			codextransport.RecordGo(true)
+		}
 		conn, status, responseHeaders, err := fallback.Dial(ctx, req.WSURL, headers, req.ProxyURL)
 		elapsed := time.Since(started)
 		// A successful upgrade after an OAuth endpoint or identity change
@@ -169,6 +184,9 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 			processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, false, elapsed)
 			row.finish(0, nil, err)
 			return nil, 0, nil, err
+		}
+		if ws, ok := conn.(*coderOpenAIWSClientConn); ok && ws != nil && ws.conn != nil && err == nil && (status == 0 || status == http.StatusSwitchingProtocols) {
+			ws.codexEligible = eligible
 		}
 		processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, conn != nil && err == nil && status < 400, elapsed)
 		if conn == nil && err == nil {
@@ -205,11 +223,45 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		}
 	}
 	timeout := 15 * time.Second
-	if cfg.Gateway.OpenAIWS.DialTimeoutSeconds > 0 {
+	if cfg != nil && cfg.Gateway.OpenAIWS.DialTimeoutSeconds > 0 {
 		timeout = time.Duration(cfg.Gateway.OpenAIWS.DialTimeoutSeconds) * time.Second
 	}
 	row := startOpenAIWSDial(ctx, req)
 	started := time.Now()
+	if eligible {
+		if decision.Rust {
+			fresh := req.rustFresh && !req.reconnecting && !req.backgroundFill && !req.CookieWarmup && !req.preconnect && req.PreferredConnID == ""
+			conn, upgrade, err := decision.OpenWS(ctx, codextransport.Request{
+				URL: req.WSURL, Headers: CodexTransportHeaders(ordered), Proxy: req.ProxyURL,
+				TimeoutMS: timeout.Milliseconds(), Compress: !openAIWSCompressionDisabled(ctx),
+			}, fresh)
+			if err == nil {
+				processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, true, time.Since(started))
+				row.finish(http.StatusSwitchingProtocols, upgrade.Headers, nil)
+				return conn, 0, upgrade.Headers, nil
+			}
+			// A rejection is an upstream response. Preserve the existing status-based
+			// recovery logic and never reinterpret it as a worker outage.
+			if upgrade.Status != 0 || !decision.Fallback(ctx, err, fresh) {
+				processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, false, time.Since(started))
+				if upgrade.Incomplete {
+					// Keep the observed status for diagnostics and Live termination.
+					// A prefix cannot authorize refresh, failover, or edge recovery.
+					failure := &openAIWSHandshakeError{
+						Err:                 fmt.Errorf("incomplete Codex WebSocket rejection (HTTP %d): %w", upgrade.Status, err),
+						modelBodyIncomplete: true,
+						incompleteStatus:    upgrade.Status,
+					}
+					row.finish(upgrade.Status, nil, failure)
+					return nil, 0, nil, failure
+				}
+				failure := &openAIWSHandshakeError{Body: upgrade.Body, Err: err}
+				row.finish(upgrade.Status, upgrade.Headers, failure)
+				return nil, upgrade.Status, upgrade.Headers, failure
+			}
+		}
+		codextransport.RecordGo(true)
+	}
 	wsConn, res, err := codexwire.DialWS(ctx, req.WSURL, ordered, req.ProxyURL, codexwire.DialOptions{
 		DisableCompression: openAIWSCompressionDisabled(ctx),
 		TLSProfile:         profile,
@@ -230,5 +282,5 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 		return nil, status, respHeaders, failure
 	}
 	row.finish(http.StatusSwitchingProtocols, res.Headers, nil)
-	return &codexWireClientConn{conn: wsConn}, 0, res.Headers, nil
+	return &codexWireClientConn{conn: wsConn, codexEligible: eligible}, 0, res.Headers, nil
 }

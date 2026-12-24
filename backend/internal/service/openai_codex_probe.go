@@ -90,6 +90,10 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 		req.Header = make(http.Header)
 	}
 	identity := resolveCodexOutboundIdentity(s.codexIdentityOverrideUA(account))
+	release := rustCodexEnabled(account)
+	if release {
+		identity = releaseCodexIdentity(identity)
+	}
 	req.Header.Set("User-Agent", identity.userAgent)
 	req.Header.Set("originator", identity.originator)
 	req.Header.Set("version", identity.version)
@@ -114,6 +118,9 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 	body["model"] = model
 	descriptor, hasDescriptor := openai.CodexCatalogModelForSlug(model)
 	profile, _ := resolveCodexWireProfile(identity.version, codexProbeConfig(s.cfg).Gateway.CodexWire.Profile)
+	if release {
+		profile = codexWireRelease1773
+	}
 	device, ok := codexDeviceProfileForRequest(account)
 	if !ok {
 		// Setup tokens use the Codex endpoint without OAuth-only device extras.

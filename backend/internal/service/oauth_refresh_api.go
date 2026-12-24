@@ -326,6 +326,7 @@ func (api *OAuthRefreshAPI) refreshIfNeeded(
 
 	// 4. 执行平台特定刷新逻辑
 	attemptedAccount := snapshotOAuthRefreshAccount(freshAccount)
+	ctx = withCodexRefreshCommit(ctx, attemptedAccount)
 	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
 	if refreshErr == nil && hasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {
 		// The upstream rotation is irreversible. Cancellation of optional
@@ -337,6 +338,9 @@ func (api *OAuthRefreshAPI) refreshIfNeeded(
 		return api.persistOpenAIRefreshSuccess(persistCtx, attemptedAccount, newCredentials, executor, cacheKey)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(refreshErr, ErrCodexOAuthDeliveryUnknown) {
+			return nil, errors.Join(ctxErr, refreshErr)
+		}
 		// A provider implementation may ignore cancellation and return late
 		// credentials. Never persist them after the attempt/cycle boundary.
 		return nil, ctxErr

@@ -43,3 +43,12 @@ func codexModelsBootstrapRequest(ctx context.Context) bool {
 	value, _ := ctx.Value(codexModelsBootstrapKey{}).(bool)
 	return value
 }
+
+type codexPinnedBootstrapKey struct{}
+
+// WithPinnedCodexModelsClientContext passes only the CLI startup phase into
+// group fan-out. Each account still chooses its own device, version and route.
+func WithPinnedCodexModelsClientContext(ctx context.Context, userAgent, originator string) context.Context {
+	phase := WithCodexModelsClientContext(ctx, userAgent, originator)
+	return context.WithValue(ctx, codexPinnedBootstrapKey{}, codexModelsBootstrapRequest(phase))
+}

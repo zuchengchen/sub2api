@@ -781,7 +781,11 @@ func (s *OpenAIGatewayService) ProxyLiveSideband(
 func liveSessionEnded(err error) bool {
 	var handshake *liveSidebandHandshakeError
 	if errors.As(err, &handshake) {
-		switch handshake.status {
+		status := handshake.status
+		if status == 0 {
+			status = incompleteOpenAIWSRejectionStatus(handshake.err)
+		}
+		switch status {
 		case http.StatusNotFound, http.StatusGone, http.StatusUnauthorized, http.StatusForbidden:
 			// A saved call cannot be rejoined with a rejected auth snapshot, and
 			// 404/410 mean the existing call has ended. Retrying this snapshot

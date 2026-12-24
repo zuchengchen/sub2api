@@ -96,6 +96,10 @@ type upstreamOptions struct {
 	TLS *tls.Config
 	// OnHello observes every TLS ClientHello before the handshake.
 	OnHello func(*clientHello)
+	// ProductPeer runs after the upstream TLS handshake and before any
+	// application bytes are accepted. Direct reference and CLI bootstrap
+	// connections never participate in the candidate tunnel witness.
+	ProductPeer func(id int, conn net.Conn, sni string) error
 	// Candidate captures route only the real CLI's core requests through the
 	// local gateway. Upstream connections (different SNI) are always recorded.
 	RouteRequest func(net.Conn, *bufio.Reader, string, string, string, []headerKV) (handled, done bool)
@@ -210,6 +214,16 @@ func (f *fakeUpstream) serve() {
 				conn = tc
 			}
 			id := int(f.connSeq.Add(1))
+			if f.opts.ProductPeer != nil && !front {
+				if capturedHello == nil || f.opts.RouteRequest == nil {
+					f.captureError(errors.New("missing product connection metadata"))
+					return
+				}
+				if err := f.opts.ProductPeer(id, conn, capturedHello.ServerName); err != nil {
+					f.captureError(err)
+					return
+				}
+			}
 			f.mu.Lock()
 			f.connHellos[id] = capturedHello
 			if f.opts.RouteRequest != nil {
@@ -672,8 +686,8 @@ func (f *fakeUpstream) writeSSE(c net.Conn, requestSeq, connID int, events []map
 		}
 		sent = append(sent, append(json.RawMessage(nil), data...))
 	}
-	f.nativeEvidence(requestSeq, connID, 200, sent, true, nil)
-	_ = writeFixtureBytes(c, []byte("0\r\n\r\n"))
+	err = writeFixtureBytes(c, []byte("0\r\n\r\n"))
+	f.nativeEvidence(requestSeq, connID, 200, sent, err == nil, err)
 }
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

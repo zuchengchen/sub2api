@@ -213,6 +213,9 @@ func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact
 
 func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuthTransformOptions) codexTransformResult {
 	result := codexTransformResult{}
+	if opts.WireProfile != nil && *opts.WireProfile == codexWireRelease1773 && !opts.IsCompact && omitCodex1773RedundantUpdates(reqBody) {
+		result.Modified = true
+	}
 	keepContentMetadata := opts.ResponsesLite || (opts.WireProfile != nil && !opts.WireProfile.ClearContentItemMetadata)
 	if normalizeOpenAIOAuthResponsesCompatibilityFieldsWithMetadata(reqBody, opts.WireProfile != nil && !opts.IsCompact, keepContentMetadata) {
 		result.Modified = true
@@ -410,6 +413,62 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		result.Modified = true
 	}
 	return result
+}
+
+// Codex 0.177.3 core/src/client.rs filters configuration_update in the
+// outbound copy if a model cannot use it. Gateway inputs may carry other
+// policy data or a different effort. Only remove updates fully represented
+// by the top-level parameter; never guess an override or mutate saved items.
+func omitCodex1773RedundantUpdates(body map[string]any) bool {
+	if _, prev := body["previous_response_id"]; prev || body["generate"] == false || body["type"] == "response.create" {
+		return false
+	}
+	reasoning, _ := body["reasoning"].(map[string]any)
+	effort, _ := reasoning["effort"].(string)
+	if _, known := reasoningEffortRank(effort); !known || effort == "" {
+		return false
+	}
+	input, _ := body["input"].([]any)
+	if len(input) < 2 {
+		return false
+	}
+	model, _ := body["model"].(string)
+	desc, known := openai.CodexCatalogModelForSlug(model)
+	if !known || desc.SupportsReasoningEffortUpdates {
+		return false
+	}
+	var next []any
+	for i, raw := range input {
+		var isUpdate bool
+		switch item := raw.(type) {
+		case map[string]any:
+			isUpdate = item["type"] == responsesConfigurationUpdate
+		case json.RawMessage:
+			isUpdate = gjson.GetBytes(item, "type").Str == responsesConfigurationUpdate
+		}
+		if !isUpdate {
+			if next != nil {
+				next = append(next, raw)
+			}
+			continue
+		}
+		if next == nil {
+			next = append(make([]any, 0, len(input)), input[:i]...)
+		}
+		update, ok := decodeCodexSynthItem(raw)
+		if !ok || len(update) != 2 {
+			return false
+		}
+		override, _ := update["reasoning"].(map[string]any)
+		if len(override) != 1 || override["effort"] != effort {
+			return false
+		}
+	}
+	if len(next) == 0 {
+		return false
+	}
+	body["input"] = next
+	return true
 }
 
 // applyCodexWireProfileInputRules applies version-scoped input transformations

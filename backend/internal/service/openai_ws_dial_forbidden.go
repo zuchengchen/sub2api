@@ -83,7 +83,16 @@ func openAIWSDialRejectClass(dialErr *openAIWSDialError) string {
 // to tell an edge block from an account rejection after the fact.
 func recordOpenAIWSDialRejected(c *gin.Context, account *Account, err error) {
 	var dialErr *openAIWSDialError
-	if c == nil || account == nil || !errors.As(err, &dialErr) || dialErr == nil || dialErr.StatusCode < http.StatusBadRequest {
+	if c == nil || account == nil || !errors.As(err, &dialErr) || dialErr == nil {
+		return
+	}
+	status := dialErr.StatusCode
+	reason := openAIWSDialRejectClass(dialErr)
+	if status == 0 {
+		status = incompleteOpenAIWSRejectionStatus(err)
+		reason = "ws_rejection_incomplete"
+	}
+	if status < http.StatusBadRequest {
 		return
 	}
 	headers := dialErr.ResponseHeaders
@@ -104,12 +113,12 @@ func recordOpenAIWSDialRejected(c *gin.Context, account *Account, err error) {
 		Platform:           account.Platform,
 		AccountID:          account.ID,
 		AccountName:        account.Name,
-		UpstreamStatusCode: dialErr.StatusCode,
+		UpstreamStatusCode: status,
 		UpstreamRequestID:  strings.TrimSpace(headers.Get("x-request-id")),
 		Kind:               "ws_dial_rejected",
 		WSRecovery:         dialErr.edgeRecovery,
 		Stage:              "ws_handshake",
-		Reason:             openAIWSDialRejectClass(dialErr),
+		Reason:             reason,
 		Message:            strings.TrimSpace(err.Error()),
 		Detail:             strings.Join(detail, " "),
 	})
