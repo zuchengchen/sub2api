@@ -239,6 +239,24 @@ func TestRustProofTurnTwoPOSTsOneWitnessedConnection(t *testing.T) {
 		rows = append(rows, r)
 	}
 	require.NoError(t, p.validateScenario(rows, ""))
+	t.Run("redacted failure counters", func(t *testing.T) {
+		for _, tc := range []struct {
+			field string
+			value func(*codextransport.Status) *uint64
+		}{
+			{"blocked", func(s *codextransport.Status) *uint64 { return &s.Blocked }},
+			{"http_errors", func(s *codextransport.Status) *uint64 { return &s.HTTP.TransportErrors }},
+			{"ws_errors", func(s *codextransport.Status) *uint64 { return &s.WS.TransportErrors }},
+		} {
+			q := p
+			*tc.value(&q.Before) = 7
+			*tc.value(&q.After) = 7
+			require.NoError(t, q.validateScenario(rows, ""))
+			*tc.value(&q.After) = 8
+			want := "missing Rust requests or unexpected transport errors: ipc=3 blocked=0->0 http_attempts=0->2 http_responses=0->2 http_errors=0->0 ws_attempts=0->1 ws_responses=0->1 ws_errors=0->0"
+			require.EqualError(t, q.validateScenario(rows, ""), strings.Replace(want, tc.field+"=0->0", tc.field+"=7->8", 1))
+		}
+	})
 	for _, mutate := range []func(*rustProof, []record){
 		func(q *rustProof, _ []record) { q.Exchanges[1].TurnConfirmed = false },
 		func(q *rustProof, _ []record) { q.Exchanges[1].TurnScope = "" },

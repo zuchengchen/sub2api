@@ -282,7 +282,13 @@ func (p rustProof) validateScenario(rows []record, models string) error {
 	}
 	if p.Scenario == "native" || len(p.Exchanges) == 0 || p.After.Blocked != p.Before.Blocked ||
 		p.After.HTTP.TransportErrors != p.Before.HTTP.TransportErrors || p.After.WS.TransportErrors != p.Before.WS.TransportErrors {
-		return errors.New("missing Rust requests or unexpected transport errors")
+		// Keep failure evidence numeric. Never include IPC payloads, request
+		// identity, worker paths or upstream error text in the test output.
+		b, a := p.Before, p.After
+		return fmt.Errorf("missing Rust requests or unexpected transport errors: ipc=%d blocked=%d->%d http_attempts=%d->%d http_responses=%d->%d http_errors=%d->%d ws_attempts=%d->%d ws_responses=%d->%d ws_errors=%d->%d",
+			len(p.Exchanges), b.Blocked, a.Blocked,
+			b.HTTP.RustAttempts, a.HTTP.RustAttempts, b.HTTP.RustResponses, a.HTTP.RustResponses, b.HTTP.TransportErrors, a.HTTP.TransportErrors,
+			b.WS.RustAttempts, a.WS.RustAttempts, b.WS.RustResponses, a.WS.RustResponses, b.WS.TransportErrors, a.WS.TransportErrors)
 	}
 	sockets := map[int]rustSocketEvidence{}
 	for _, s := range p.Sockets {
