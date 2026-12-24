@@ -112,3 +112,25 @@ func HasStoredSession(account int64, scoped string) (bool, error) {
 	count, err := s.client.Exists(ctx, redisRouteKey(sessionKey(s.path, account, scoped))).Result()
 	return count == 1, err
 }
+
+// ReserveNewSession is only for an admitted, initial speculative upgrade.
+// SET NX uses the same route and lifetime as bindSession. It neither extends
+// an existing pin nor consumes the first application's delivery right.
+func ReserveNewSession(ctx context.Context, account int64, scoped string) (bool, error) {
+	s := sharedStore.Load()
+	p := current()
+	if s == nil || s.path != os.Getenv(RolloutEnv) || p == invalid || p == disabled || account <= 0 || scoped == "" || ctx.Err() != nil {
+		return false, errUnavailable
+	}
+	route := "g"
+	if p.Mode == "all" || p.selected[account] {
+		route = "r"
+	}
+	claimCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	created, err := s.client.SetNX(claimCtx, redisRouteKey(sessionKey(s.path, account, scoped)), route, pinIdle).Result()
+	if err != nil || !created {
+		return false, errUnavailable
+	}
+	return route == "r", nil
+}

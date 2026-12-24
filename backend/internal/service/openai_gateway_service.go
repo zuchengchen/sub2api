@@ -538,6 +538,7 @@ type OpenAIGatewayService struct {
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 
+	openaiWSPreconnecting               sync.Map // openAIWSSessionScope -> *CodexSourcePreconnection, through first frame only
 	openaiWSSessionDisabled             sync.Map // key: openAIWSSessionScope, value: openAIWSSessionDisableState
 	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockLocks      sync.Map // key: int64(accountID), value: *sync.Mutex

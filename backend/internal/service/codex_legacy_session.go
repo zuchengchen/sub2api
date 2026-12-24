@@ -142,6 +142,10 @@ func (s *OpenAIGatewayService) deferLegacyCodexPreconnect(ctx context.Context, c
 		if errors.Is(err, ErrStickySessionNotFound) {
 			return 0, nil
 		}
+		// Only an explicit miss proves that no sticky owner exists.
+		if c.GetHeader("Version") == "0.180.0" && err == nil && id <= 0 {
+			return 0, errors.New("invalid sticky session owner")
+		}
 		return id, err
 	}
 	id, err := lookup(hash)

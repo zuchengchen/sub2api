@@ -21,7 +21,7 @@ func codex180ExecHandshake(h http.Header) {
 func TestCodex180PreconnectRestrictedToInitialAuthorizedExec(t *testing.T) {
 	codexSourceTestState(t)
 	t.Setenv(codextransport.RolloutEnv, "")
-	for _, reason := range []string{"no-cache", "no-store", "cache-error", "sticky", "other-owner", "sample", "lineage", "off", "owner", "managed", "registration", "duplicate", "trailer", "version", "resume", "previous", "thread", "generation", "model", "disabled", "first", "426"} {
+	for _, reason := range []string{"no-cache", "no-store", "cache-error", "zero-owner", "negative-owner", "sticky", "other-owner", "sample", "lineage", "off", "owner", "managed", "registration", "duplicate", "trailer", "version", "resume", "previous", "thread", "generation", "model", "disabled", "first", "426"} {
 		t.Run(reason, func(t *testing.T) {
 			s, c, a := sourceTestHandshake(t)
 			group := int64(19)
@@ -41,11 +41,16 @@ func TestCodex180PreconnectRestrictedToInitialAuthorizedExec(t *testing.T) {
 				t.Setenv(codextransport.RolloutEnv, t.TempDir()+"/configured")
 			case "cache-error":
 				s.cache = &stubGatewayCache{}
-			case "sticky", "other-owner":
+			case "zero-owner", "negative-owner", "sticky", "other-owner":
 				hash, _ := deriveOpenAISessionHashes(sourceTestSession)
 				id := a.ID
-				if reason == "other-owner" {
+				switch reason {
+				case "other-owner":
 					id++
+				case "zero-owner":
+					id = 0
+				case "negative-owner":
+					id = -1
 				}
 				s.cache = &schedulerTestGatewayCache{sessionBindings: map[string]int64{s.openAISessionCacheKey(hash): id}}
 			case "sample":
@@ -101,6 +106,10 @@ func TestCodex180PreconnectRestrictedToInitialAuthorizedExec(t *testing.T) {
 				require.Zero(t, d.calls)
 			}
 			require.Empty(t, d.conn.payload)
+			s.openaiWSPreconnecting.Range(func(_, _ any) bool {
+				t.Error("pending handshake retained after close or failed admission")
+				return false
+			})
 		})
 	}
 }
@@ -133,4 +142,35 @@ func TestCodex180PreconnectDefersExistingAndUncertainSessions(t *testing.T) {
 			require.Equal(t, state != "new", deferred)
 		})
 	}
+}
+
+func TestCodex180PreconnectNoDuplicateHandshakeBeforeFirstFrame(t *testing.T) {
+	codexSourceTestState(t)
+	t.Setenv(codextransport.RolloutEnv, "")
+	s, c, a := sourceTestHandshake(t)
+	group := int64(19)
+	getAPIKeyFromContext(c).GroupID = &group
+	s.cache = &schedulerTestGatewayCache{}
+	a.Concurrency = 2
+	codex180ExecHandshake(c.Request.Header)
+	peer := c.Copy()
+	peer.Request = c.Request.Clone(t.Context())
+	peer.Request.Header.Set("Sec-WebSocket-Key", "MDEyMzQ1Njc4OWFiY2RlZg==")
+	d := &sourcePreconnectTestDialer{status: http.StatusSwitchingProtocols}
+	s.openaiWSPassthroughDialer = d
+	first, err := s.PreconnectCodexSourceWebSocket(t.Context(), c, a, sourceTestModel)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	defer first.Close()
+	// The first client still holds a speculative socket. A concurrent
+	// upgrade must wait for its own authenticated first frame.
+	second, err := s.PreconnectCodexSourceWebSocket(t.Context(), peer, a, sourceTestModel)
+	defer second.Close()
+	require.NoError(t, err)
+	require.Equal(t, 1, d.calls)
+	require.Nil(t, second)
+	require.Empty(t, d.conn.payload)
+	first.Close()
+	_, busy := s.openaiWSPreconnecting.Load(first.binding.scope)
+	require.False(t, busy)
 }

@@ -136,11 +136,18 @@ func sourceHandshakeIdentity(c *gin.Context, account *Account, model, mode strin
 // exclusive ownership. A late Close cannot touch a transferred connection.
 type CodexSourcePreconnection struct {
 	once     sync.Once
+	pending  *sync.Map
 	lifetime context.Context
 	cancel   context.CancelFunc
 	binding  sourceHandshakeBinding
 	dial     openAIWSPassthroughDialResult
 	lease    *openAIWSConnLease
+}
+
+func (p *CodexSourcePreconnection) releaseScope() {
+	if p.pending != nil {
+		p.pending.CompareAndDelete(p.binding.scope, p)
+	}
 }
 
 func (p *CodexSourcePreconnection) discard() {
@@ -156,6 +163,7 @@ func (p *CodexSourcePreconnection) discard() {
 func (p *CodexSourcePreconnection) Close() {
 	if p != nil {
 		p.once.Do(func() {
+			defer p.releaseScope()
 			if p.cancel != nil {
 				p.cancel()
 			}
@@ -220,6 +228,20 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if p.binding.keyID == 0 || !s.sourcePreconnectAvailable(p.binding.scope) {
 		return nil, nil
 	}
+	// Two upgrades can pass the sticky lookup before either has a first
+	// frame. Only one may hold a speculative connection for this scope.
+	initial := c.GetHeader("Version") == "0.180.0"
+	if initial {
+		p.pending = &s.openaiWSPreconnecting
+		if _, busy := p.pending.LoadOrStore(p.binding.scope, p); busy {
+			return nil, nil
+		}
+		defer func() {
+			if p.lifetime == nil {
+				p.releaseScope()
+			}
+		}()
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
 	defer cancel()
 	token, _, err := s.GetAccessToken(dialCtx, account)
@@ -230,8 +252,22 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	if codextransport.SessionStoreEnabled() && !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserveCodexProfile(view, false)) {
-		return nil, nil
+	if codextransport.SessionStoreEnabled() {
+		reserve := reserveCodexProfile(view, false)
+		if initial {
+			// A different process or normal turn may win between the
+			// read-only check and this point. Defer instead of reusing it.
+			reserve = func(id int64, scoped string) error {
+				release, err := codextransport.ReserveNewSession(dialCtx, id, scoped)
+				if err == nil {
+					view.Set(codexAdmissionKey, codexAdmissionProfile{account: id, session: scoped, release: release})
+				}
+				return err
+			}
+		}
+		if !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserve) {
+			return nil, nil
+		}
 	}
 	s.codexWireProfileForRequest(view, account, nil)
 	// Apply the same per-account projection as the post-admission path,
@@ -340,6 +376,7 @@ func (s *OpenAIGatewayService) takeSourcePreconnection(ctx context.Context, c *g
 	}
 	var taken *CodexSourcePreconnection
 	p.once.Do(func() {
+		defer p.releaseScope()
 		defer p.cancel()
 		binding := sourceHandshakeIdentity(c, account, model, mode, frame)
 		binding.digest = sourceHandshakeDigest(h, url, resolveAccountProxyURL(account), account)
