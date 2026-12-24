@@ -4,7 +4,7 @@
 
 ## 运行边界
 
-- Go 网关负责上游账号、凭据、用户权限、并发、配额、会话、连接池策略、业务恢复和结算。Rust 负责 HTTP、SSE、WS、代理和 TLS。Go 和 Rust 各自以 `sub2api:sub2api` 运行，通过同 UID 的 Unix Socket 通信。不要让其他程序复用这个 UID。
+- Go 网关负责上游账号、凭据、用户权限、并发、配额、会话、连接池策略、业务恢复和结算。Rust 负责 HTTP、SSE、WS、代理和 TLS。Go 和 Rust 各自以 `sub2api:sub2api` 运行，通过同 UID 的 Unix Socket 通信。如主机上其他程序已共用这个 UID，先按[同机 IPC 访问隔离](codex-ipc/README.md)配置专用组、受限父目录和启动检查，替换下文默认权限及路径，检查通过后才能切流。
 - systemd 创建 `/run/sub2api-codex`，权限为 `0700`。Rust 创建 `transport.sock`，权限为 `0600`。Rust 检查目录、所有者和对端 UID，拒绝覆盖正常监听的 Socket 或普通文件。没有对外监听端口，也不使用 systemd Socket 激活。
 - Rust 单元独立启用。两个单元同时启动时，`Before=sub2api.service` 提供顺序，网关不依赖 Rust 启动成功。`Type=exec` 仅证明完成进程启动，实际可用性通过 IPC 健康检查确认。
 - 可执行文件、单元和分流策略由 root 管理。Rust 单元通过 `InaccessiblePaths` 屏蔽网关数据目录、分流策略和指定的数据库、Redis 本地 Socket 目录。网关不向 Rust 下发数据库或 Redis 的连接配置和凭据，Rust 程序不访问这些服务。两项服务使用同一 UID，Rust 仍允许 IPv4 和 IPv6 出站，目录限制无法阻断 TCP 访问。保留 DNS、系统信任根、HTTPS 和按请求指定的代理。默认使用系统证书，禁止关闭证书校验、修改主机信任库或给生产单元配置测试回环模式。
