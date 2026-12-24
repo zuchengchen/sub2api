@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -35,7 +36,8 @@ func (s *OpenAIGatewayService) CodexSourcePreconnectModel(c *gin.Context) string
 		!httpguts.HeaderValuesContainsToken(h.Values("Connection"), "upgrade") ||
 		len(h.Values("Upgrade")) != 1 || !strings.EqualFold(h.Get("Upgrade"), "websocket") ||
 		len(h.Values("Sec-WebSocket-Version")) != 1 || h.Get("Sec-WebSocket-Version") != "13" ||
-		len(h.Values("Sec-WebSocket-Key")) != 1 || !IsCodexSourceBuildHTTPIdentity(h) {
+		len(h.Values("Sec-WebSocket-Key")) != 1 ||
+		(!IsCodexSourceBuildHTTPIdentity(h) && !codex1773PreconnectIdentity(h)) {
 		return ""
 	}
 	key, err := base64.StdEncoding.DecodeString(h.Get("Sec-WebSocket-Key"))
@@ -184,6 +186,15 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if _, ok := c.Get(sourcePreconnectionKey); ok {
 		return nil, nil
 	}
+	if codextransport.SessionStoreEnabled() && s.deferLegacyCodexPreconnect(ctx, c, account, codextransport.HasStoredSession) {
+		return nil, nil
+	}
+	// A real release handshake may opt into early dialing only for an
+	// eligible Rust-selected credential owner. All other release clients
+	// keep first-frame admission. Never treat the UA as authorization.
+	if codex1773PreconnectIdentity(c.Request.Header) && !rustCodexTarget(account, http.Header{"Session-Id": {codexTransportSession(c, account, extractClientSessionID(c.Request.Header))}}) {
+		return nil, nil
+	}
 	decision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	mode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
 	if decision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 || (mode != OpenAIWSIngressModeCtxPool && mode != OpenAIWSIngressModePassthrough) {
@@ -192,12 +203,6 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	view := c.Copy()
 	view.Request = c.Request.Clone(ctx)
 	defer stageCodexHTTPClientSession(view, account, nil)()
-	s.codexWireProfileForRequest(view, account, nil)
-	// Apply the same per-account projection as the post-admission path,
-	// using only the actual handshake evidence available at this point.
-	if codexFingerprintConvergenceEnabled(codexAccountIdentitySource(view, account)) {
-		stageCodexFingerprintIDs(view, resolveCodexFingerprintIDsForRawBody(view, account, nil, nil))
-	}
 	p := &CodexSourcePreconnection{binding: sourceHandshakeIdentity(view, account, model, mode, nil)}
 	if p.binding.keyID == 0 || !s.sourcePreconnectAvailable(p.binding.scope) {
 		return nil, nil
@@ -211,6 +216,15 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	url, err := s.buildOpenAIResponsesWSURL(account)
 	if err != nil {
 		return nil, err
+	}
+	if codextransport.SessionStoreEnabled() && !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserveCodexProfile(view, false)) {
+		return nil, nil
+	}
+	s.codexWireProfileForRequest(view, account, nil)
+	// Apply the same per-account projection as the post-admission path,
+	// using only the actual handshake evidence available at this point.
+	if codexFingerprintConvergenceEnabled(codexAccountIdentitySource(view, account)) {
+		stageCodexFingerprintIDs(view, resolveCodexFingerprintIDsForRawBody(view, account, nil, nil))
 	}
 	h, _, err := s.buildOpenAIWSHeaders(dialCtx, view, account, token, decision, true, "", view.GetHeader(openAIWSTurnMetadataHeader), view.GetHeader("session-id"), model, "")
 	if err != nil {

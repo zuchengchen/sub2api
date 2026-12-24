@@ -14,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -637,7 +638,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 		// 8. Handle error response with failover
 		if resp.StatusCode >= 400 {
-			respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+			respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
 			if isSIWCEligibilityRejection(account, resp.StatusCode, respBody) {
 				return nil, writeSIWCGatewayEligibilityRejection(c, account, resp, true)
 			}
@@ -647,6 +648,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 			if !account.IsOpenAIOAuthLike() {
 				appendOpenAIResponsesValidationDiagnostic(c, account, responsesBody, respBody, resp, 1)
+			}
+			if incompleteErr := rustCodexIncompleteRejection(resp, completeErrorBody); incompleteErr != nil {
+				return nil, incompleteErr
 			}
 			if encryptedRejection {
 				return handleOpenAIMessagesEncryptedRejection(ctx, c, account, resp, upstreamMsg)
@@ -879,7 +883,10 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		if len(prior.failurePayload) > 0 && replayGuard.CanReplay(c) {
+		// A staged bare error followed by EOF or an interrupted read
+		// cannot stand in for an authoritative rejection.
+		canRetry := replayGuard.CanReplay(c) && (!codextransport.IsResponse(resp) || gjson.GetBytes(payload, "type").String() != "error")
+		if len(prior.failurePayload) > 0 && canRetry {
 			if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, payload); retryErr != nil {
 				return nil, retryErr
 			}
@@ -888,7 +895,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		if gjson.GetBytes(payload, "type").String() == "error" {
 			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
 		}
-		if replayGuard.CanReplay(c) && shouldFailover {
+		if canRetry && shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp)
 		}
 		message = s.recordOpenAIStreamBillingError(c, account, false, requestID, "http_error", payload, message, prior.billing.diagnostic(false))
@@ -1575,13 +1582,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if isBareErrorEvent {
 					shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 				}
-				if !clientOutputStarted && replayGuard.CanReplay(c) {
+				canRetry := !clientOutputStarted && replayGuard.CanReplay(c) && (!settlingBareParameterError || !codextransport.IsResponse(resp))
+				if canRetry {
 					if retryErr := newOpenAIRejectedFieldStreamRetrySignal(c, rawPayload); retryErr != nil {
 						streamNonFailoverErr = retryErr
 						return true
 					}
 				}
-				if !clientOutputStarted && shouldFailover && replayGuard.CanReplay(c) {
+				if canRetry && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp)
 					return true
 				}
@@ -1742,7 +1750,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 		}
 		message := "OpenAI messages stream ended before a terminal event"
-		if !clientOutputStarted && replayGuard.CanReplay(c) {
+		if !codextransport.IsResponse(resp) && !clientOutputStarted && replayGuard.CanReplay(c) {
 			return result, s.newOpenAIStreamFailoverError(c, account, false, requestID, nil, message)
 		}
 		s.recordOpenAIMessagesStreamUpstreamError(c, account, requestID, "stream_missing_terminal", message)

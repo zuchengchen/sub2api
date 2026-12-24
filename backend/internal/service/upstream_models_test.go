@@ -1332,3 +1332,45 @@ func TestMatchModelsDevProviderOfficialHostsWithoutAPI(t *testing.T) {
 	}}
 	require.False(t, upstreamCatalogNeedsRegistry(capabilitySyncModelIDs([]string{"gpt-6-astra", "gpt-image-2"}), metadata))
 }
+
+func TestModelsDevRegistrySkipsOAuthTransports(t *testing.T) {
+	for _, binding := range []bool{false, true} {
+		t.Run(map[bool]string{true: "plugin", false: "native"}[binding], func(t *testing.T) {
+			upstream := &httpUpstreamRecorder{resp: &http.Response{
+				StatusCode: http.StatusOK, Header: make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{"openai":{"models":{"test":{"id":"test"}}}}`)),
+			}}
+			svc := &AccountTestService{httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+			svc.cfg.Gateway.OpenAIWS.ExactFidelityEnabled = true
+			account := &Account{ID: 54, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 3,
+				Credentials: map[string]any{"access_token": "synthetic"},
+				ProxyID:     new(int64), Proxy: &Proxy{Protocol: "http", Host: "127.0.0.1", Port: 8123}}
+			if binding {
+				// An unavailable plugin would fail this fetch if the public
+				// registry were mistaken for an authenticated Codex endpoint.
+				svc.pluginManager = &PluginManager{}
+				svc.pluginManager.route.Store(&pluginRoute{rolloutPercent: 100, unavailable: "test"})
+				require.True(t, svc.pluginManager.ShouldRouteOpenAIOAuth(account))
+			}
+			result, err := svc.fetchModelsDevRegistry(t.Context(), account)
+			require.NoError(t, err)
+			require.Contains(t, result, "openai")
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, modelsDevRegistryURL, upstream.lastReq.URL.String())
+			require.Equal(t, account.Proxy.URL(), upstream.lastProxyURL)
+			require.Empty(t, upstream.lastReq.Header.Get("Authorization"))
+			require.Empty(t, upstream.lastReq.Header.Get("ChatGPT-Account-Id"))
+			require.False(t, CodexBusinessHTTPFromContext(upstream.lastReq.Context()))
+			_, _, eligible := CodexHTTPDecision(upstream.lastReq)
+			require.False(t, eligible)
+			if binding {
+				// The real manifest must still honor its configured plugin.
+				req, err := svc.buildOpenAIOAuthUpstreamModelsRequest(t.Context(), account)
+				require.NoError(t, err)
+				_, err = svc.doUpstreamModelsRequest(req, upstreamModelsProxyURL(account), account)
+				require.Error(t, err)
+				require.Len(t, upstream.requests, 1)
+			}
+		})
+	}
+}

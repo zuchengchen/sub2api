@@ -44,7 +44,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 	if apiKey.Group.Platform == service.PlatformOpenAI &&
 		apiKey.Group.CodexModelsManifestConfig.Enabled {
 		pinnedManifest, pinnedAccount, pinnedErr := h.gatewayService.FetchPinnedCodexModelsManifest(
-			c.Request.Context(),
+			service.WithPinnedCodexModelsClientContext(c.Request.Context(), c.GetHeader("User-Agent"), c.GetHeader("originator")),
 			apiKey.Group,
 			c.Query("client_version"),
 		)

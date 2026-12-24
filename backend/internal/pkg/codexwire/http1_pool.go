@@ -235,6 +235,9 @@ func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 	if opts.ResponseHeaderTimeout > 0 {
 		_ = c.nc.SetDeadline(time.Now().Add(opts.ResponseHeaderTimeout))
 	}
+	if err := beginOAuthWrite(ctx); err != nil {
+		return fail(err)
+	}
 	if n, err := c.nc.Write(wire); err != nil {
 		return fail(err)
 	} else if n != len(wire) {

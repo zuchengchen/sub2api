@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 )
 
 // Only the live checkout and its bounded worker need these digests. Neither
@@ -110,7 +112,7 @@ func (req openAIWSAcquireRequest) openAIWSFillTarget(k openAIWSHandshakeCompatib
 		return ""
 	}
 	owner := k.oauthOwner
-	return hashOpenAIWSEdgeDialParts(k.oauthReuseScope, req.WSURL, req.ProxyURL,
+	return hashOpenAIWSEdgeDialParts(k.oauthReuseScope, req.WSURL, req.ProxyURL, strconv.FormatBool(k.rust),
 		strconv.FormatInt(owner.accountID, 10), owner.platform, owner.kind, owner.workspace, owner.user,
 		owner.authMode, owner.legacyAuthMode, string(owner.unknownCredentials[:]),
 		strconv.FormatUint(k.sessionGeneration, 10), k.betaFeatures, k.excludeStreamFields, k.excludeResponse,
@@ -119,14 +121,25 @@ func (req openAIWSAcquireRequest) openAIWSFillTarget(k openAIWSHandshakeCompatib
 		req.Headers.Get("Accept-Language"), req.Headers.Get("Version"), codexWireTLSProfileName(req.Account))
 }
 
-func (p *openAIWSConnPool) afterOpenAIWSCheckout(accountID int64, generation uint64, req openAIWSAcquireRequest, lease *openAIWSConnLease) {
+func (p *openAIWSConnPool) afterOpenAIWSCheckout(accountID int64, generation uint64, req openAIWSAcquireRequest, lease *openAIWSConnLease) (*openAIWSConnLease, error) {
+	req.rustTarget = lease.conn.handshakeCompatibility.rust
+	if lease.reused {
+		if req.rustTarget {
+			if err := codextransport.ConfirmRustReuse(accountID, req.Headers); err != nil {
+				lease.Release()
+				return nil, err
+			}
+		}
+		p.metrics.acquireReuseTotal.Add(1)
+	}
 	req.fillGuard = lease.conn.fillGuard
 	req.fillTarget = lease.conn.fillTarget
 	p.recordLastSuccessfulAcquire(accountID, generation, req)
 	if req.fillTarget == "" || req.ForceNewConn || req.ForcePreferredConn || req.preconnect || req.CookieWarmup {
-		return
+		return lease, nil
 	}
 	p.ensureTargetIdleAsync(accountID, req)
+	return lease, nil
 }
 
 // The per-account minimum is a shared floor, never multiplied by scope.
@@ -297,7 +310,7 @@ func (p *openAIWSConnPool) ensureTargetIdleAsync(accountID int64, live ...openAI
 		// Unknown/private identities, stale credentials and OAuth without
 		// precise attribution are never used for speculative work.
 		if p.fillService == nil || p.fillService.accountRepo == nil || len(req.oauthReuseScope) != 2*sha256.Size ||
-			req.openAIWSFillTarget(req.handshakeCompatibility()) != req.fillTarget ||
+			req.openAIWSFillTarget(req.localHandshakeCompatibility()) != req.fillTarget ||
 			(req.Account.IsOpenAIOAuth() && (req.fillGuard.registry == nil || req.fillGuard.key == (openAIWSEdgeBackoffKey{}))) {
 			recordOpenAIWSEdgeAction("fill_auth_changed")
 			return

@@ -26,6 +26,10 @@ type gatewayConnectProxy struct {
 // Every CONNECT terminates at the local recorder. No hostname from the request
 // is ever resolved or dialled. Denials are retained as failed evidence.
 func newGatewayConnectProxy(upstream string) *gatewayConnectProxy {
+	return newObservedGatewayConnectProxy(upstream, nil)
+}
+
+func newObservedGatewayConnectProxy(upstream string, observe func(target string, client, recorder net.Conn) error) *gatewayConnectProxy {
 	p := &gatewayConnectProxy{connections: make(map[net.Conn]bool), targets: make(map[string]int)}
 	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect || (r.Host != "chatgpt.com:443" && r.Host != "auth.openai.com:443") {
@@ -44,6 +48,16 @@ func newGatewayConnectProxy(upstream string) *gatewayConnectProxy {
 		if err != nil {
 			_ = remote.Close()
 			return
+		}
+		if observe != nil {
+			if err := observe(r.Host, client, remote); err != nil {
+				p.mu.Lock()
+				p.denied = append(p.denied, "unverified client connection")
+				p.mu.Unlock()
+				_ = client.Close()
+				_ = remote.Close()
+				return
+			}
 		}
 		p.mu.Lock()
 		p.targets[r.Host]++

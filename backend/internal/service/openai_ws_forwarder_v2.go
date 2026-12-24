@@ -476,6 +476,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			acquireCtx = withOpenAIWSEdgeHTTPWait(acquireCtx, deadline)
 		}
 	}
+	acquireRequest.rustFresh = eligibleHTTPFallback && turnState == "" && rustCodexTarget(account, acquireRequest.Headers) && openAIWSHTTPFresh(acquireCtx, c, account, attempt, bodyRaw)
 	lease, err := s.acquireOpenAIWSWithAuthRecovery(acquireCtx, s.getOpenAIWSConnPool(), &acquireRequest)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -843,7 +844,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			truncateOpenAIWSLogValue(writeErr.Error(), openAIWSLogValueMaxLen),
 			resolvePayloadBytes(),
 		)
-		return nil, wrapOpenAIWSFallback("write_request", writeErr)
+		return nil, wrapOpenAIWSFallback("write_request", lease.businessTransportError(writeErr))
 	}
 	if prewarmTrial != nil && prewarmTrial.skipped {
 		c.Set(responsesStatelessCacheActionKey, "full_input_written")
@@ -894,6 +895,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	eventCount := 0
 	tokenEventCount := 0
 	terminalEventCount := 0
+	var terminalWritten bool
 	bufferedEventCount := 0
 	flushedBufferedEventCount := 0
 	firstEventType := ""
@@ -1037,7 +1039,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		frame = append(frame, "data: "...)
 		frame = append(frame, message...)
 		frame = append(frame, '\n', '\n')
-		_, wErr := c.Writer.Write(frame)
+		n, wErr := c.Writer.Write(frame)
+		if forceFlush && wErr == nil && n == len(frame) && lease.rustConfirmedTransport() {
+			terminalWritten = confirmedCodexText(message, true, responseID)
+		}
 		if wErr == nil {
 			s.noteOpenAICodexTurnStateEvent(c, account, message)
 			wroteDownstream = true
@@ -1269,7 +1274,7 @@ readLoop:
 				return incompleteAfterProgress(errors.New("upstream websocket returned malformed Responses event JSON"))
 			}
 			if !wroteDownstream {
-				return nil, wrapOpenAIWSFallback("invalid_event_json", errors.New("upstream websocket returned malformed Responses event JSON"))
+				return nil, wrapOpenAIWSFallback("invalid_event_json", lease.businessTransportError(errors.New("upstream websocket returned malformed Responses event JSON")))
 			}
 			return nil, errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
 		}
@@ -1327,7 +1332,7 @@ readLoop:
 				return incompleteAfterProgress(readErr)
 			}
 			if !wroteDownstream {
-				return nil, wrapOpenAIWSFallback(classifyOpenAIWSReadFallbackReason(readErr), readErr)
+				return nil, wrapOpenAIWSFallback(classifyOpenAIWSReadFallbackReason(readErr), lease.businessTransportError(readErr))
 			}
 			setOpsUpstreamError(c, 0, sanitizeUpstreamErrorMessage(readErr.Error()), "")
 			return nil, fmt.Errorf("openai ws read event: %w", readErr)
@@ -1731,10 +1736,13 @@ readLoop:
 			}
 			// error 事件后连接不再可复用，避免回池后污染下一请求。
 			lease.MarkBroken()
-			if failoverErr := s.openAIWSV2PreOutputAccountFailover(c, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, replayUnsafe(), clientDisconnected); failoverErr != nil {
+			// Restoring a staged overload after a failed read or deadline
+			// must not silently authorize a new Rust business write.
+			unsafeRetry := replayUnsafe() || (settlingOverload && rustCodexWS(lease.conn.ws))
+			if failoverErr := s.openAIWSV2PreOutputAccountFailover(c, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, unsafeRetry, clientDisconnected); failoverErr != nil {
 				return nil, failoverErr
 			}
-			if !replayUnsafe() && canFallback {
+			if !unsafeRetry && canFallback {
 				return nil, wrapOpenAIWSEventFallback(fallbackReason, errors.New(errMsg), message)
 			}
 			statusCode := openAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
@@ -1901,7 +1909,7 @@ readLoop:
 				return incompleteAfterProgress(errors.New("no terminal response payload"))
 			}
 			if !wroteDownstream {
-				return nil, wrapOpenAIWSFallback("missing_final_response", errors.New("no terminal response payload"))
+				return nil, wrapOpenAIWSFallback("missing_final_response", lease.businessTransportError(errors.New("no terminal response payload")))
 			}
 			return nil, errors.New("ws finished without final response")
 		}
@@ -1922,7 +1930,9 @@ readLoop:
 		} else {
 			finalResponse = stripOpenAISafetyReviewDetailsFromFailedResponseForClient(finalResponse)
 		}
-		c.Data(http.StatusOK, "application/json", prepareOpenAIImageOutput(c, finalResponse))
+		rendered := prepareOpenAIImageOutput(c, finalResponse)
+		c.Data(http.StatusOK, "application/json", rendered)
+		terminalWritten = lease.rustConfirmedTransport() && c.Writer.Size() == len(rendered) && confirmedCodexText(rendered, false, responseID)
 	} else {
 		flushStreamWriter(true)
 	}
@@ -1984,6 +1994,10 @@ readLoop:
 
 	if billing.overloaded && len(pendingOverload) > 0 {
 		return partialResultWithUsage(), errors.New("upstream websocket overloaded")
+	}
+	if upstreamTerminalEvent == "response.completed" && terminalWritten && terminalEventCount == 1 && cleanExit && observedFirstOutput &&
+		!interruptState.requested && !clientDisconnected && ctx.Err() == nil && confirmedCodexClient(c) {
+		confirmedCodex.viaWS.Add(1)
 	}
 	return resultWithUsage(), nil
 }

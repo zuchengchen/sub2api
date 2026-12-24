@@ -1125,6 +1125,9 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 
 	gateway := &OpenAIGatewayService{cfg: s.cfg}
 	identity := resolveCodexOutboundIdentity(gateway.codexIdentityOverrideUA(account))
+	if rustCodexEnabled(account) {
+		identity = releaseCodexIdentity(identity)
+	}
 	modelsURL, err := buildCodexModelsManifestURL(
 		chatgptCodexModelsURL,
 		false,
@@ -1184,6 +1187,11 @@ func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL
 		return nil, err
 	}
 	if account.IsOpenAIOAuth() {
+		// The public capability registry shares this account's proxy and
+		// concurrency budget, but has no credential or OAuth plugin binding.
+		if req.Method == http.MethodGet && req.URL.String() == modelsDevRegistryURL {
+			return s.httpUpstream.Do(req, proxyURL, account.ID, account.Concurrency)
+		}
 		// Keep the models endpoint's own retry policy. The official models
 		// client shares device transport, but has no Responses 401 replay loop.
 		gateway := &OpenAIGatewayService{

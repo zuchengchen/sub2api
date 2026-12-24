@@ -46,6 +46,7 @@ func TestWorkerRuntimeStatusRouteRequiresAdminAuthentication(t *testing.T) {
 			}
 			router.ServeHTTP(recorder, request)
 			require.Equal(t, tc.wantStatus, recorder.Code)
+			require.NotContains(t, recorder.Body.String(), "codex_transport")
 			require.NotContains(t, recorder.Body.String(), "secret")
 			require.NotContains(t, recorder.Body.String(), "payload")
 		})

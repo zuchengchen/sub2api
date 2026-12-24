@@ -171,7 +171,12 @@ func readGatewayModeEvidence(dir, scenario string, meta captureMetadata) error {
 	for _, row := range rows {
 		records = append(records, row)
 	}
-	if meta.SourceBuildReceiptHash != "" {
+	if meta.Version == rustReleaseCLI {
+		if err := validateRecordedRust(dir, scenario, meta); err != nil {
+			return err
+		}
+	}
+	if meta.SourceBuildReceiptHash != "" || meta.Version == rustReleaseCLI {
 		if err := validateGatewaySourcePreconnect(scenario, provenance.Observations, provenance.Routes, records); err != nil {
 			return err
 		}

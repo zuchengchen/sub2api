@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/gin-gonic/gin"
 )
 
@@ -46,6 +47,14 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 		namespace += fmt.Sprintf(":source-build:%x", sha256.Sum256([]byte(sourceIdentity.userAgent)))
 	}
 	contextKey := "codex_session_identity:" + namespace
+	// A single handler context can fail over between local rows for one
+	// ChatGPT identity. The deployment selects those rows independently.
+	// Scope only this per-attempt lookup. Shared device/session identities
+	// and the upstream namespace must never contain a local row ID.
+	eligible := RustCodexEligible(account) && (s == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account))
+	if account != nil {
+		contextKey += fmt.Sprintf(":route:%d:%t", account.ID, eligible)
+	}
 	if c != nil {
 		if cached, ok := c.Get(contextKey); ok {
 			if snapshot, ok := cached.(codexSessionIdentitySnapshot); ok {
@@ -70,6 +79,19 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 	}
 	key := ""
 	anonymous := c != nil && c.GetString("codex_anonymous_http_session") != "" && c.GetString("codex_anonymous_http_session") == session
+	release := false
+	if eligible {
+		scoped := codexTransportSession(c, account, session)
+		if v, ok := reservedCodexProfile(c, account.ID, scoped); ok {
+			release = v
+		} else {
+			release = codextransport.ReleaseProfile(account.ID, scoped)
+		}
+		if release {
+			sourceBuild = false
+			namespace += ":rust-01773"
+		}
+	}
 	if session != "" && !anonymous {
 		key = fmt.Sprintf("%x", sha256.Sum256([]byte(namespace+"\x00"+session+"\x00"+thread)))
 	}
@@ -97,6 +119,10 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 		// 0.0.0 says nothing about release feature ordering. Keep the configured
 		// wire profile while preserving the observed source-build identity.
 		profile, _ := resolveCodexWireProfile(profileVersion, mode)
+		if release {
+			identity = releaseCodexIdentity(identity)
+			profile = codexWireRelease1773
+		}
 		snapshot = codexSessionIdentitySnapshot{identity: identity, profile: profile}
 		codexSessionIdentities.Lock()
 		if existing, ok := codexSessionIdentities.entries[key]; ok && now.Sub(existing.lastUsed) < codexSessionIdentityIdleTTL {
@@ -143,7 +169,7 @@ func (s *OpenAIGatewayService) applyCodexSessionIdentity(c *gin.Context, account
 	if headers == nil || !isCodexOAuthAccount(account) {
 		return
 	}
-	if !codexIdentityEnforcement.Load() {
+	if !codexIdentityEnforcement.Load() && (!RustCodexEligible(account) || s.codexSessionIdentity(c, account, rawBody).profile.Name != codexWireRelease1773.Name) {
 		if c == nil || c.Request == nil {
 			return
 		}
@@ -161,4 +187,57 @@ func (s *OpenAIGatewayService) applyCodexSessionIdentity(c *gin.Context, account
 	headers.Set("User-Agent", identity.userAgent)
 	headers.Set("originator", identity.originator)
 	headers.Set("version", identity.version)
+}
+
+// Use the same credential and API-key namespace as outbound HTTP and WS.
+// Never look up a transport pin with an untrusted inbound session ID.
+func codexTransportSession(c *gin.Context, account *Account, session string) string {
+	if session == "" {
+		return ""
+	}
+	source := codexAccountIdentitySource(c, account)
+	key := getAPIKeyIDFromContext(c)
+	if account.GetCodexFingerprintMode() == codexFingerprintSession && (c == nil || c.GetString("codex_anonymous_http_session") != session) {
+		if _, ok := codexFingerprintSeed(account.Extra); ok {
+			return resolveConvergedSessionID(fmt.Sprintf("%s:user:%d", codexAccountIdentityNamespace(source), key))
+		}
+	}
+	if codexAccountIdentityNamespace(source) == "" || (c != nil && c.Request != nil && c.Request.Header.Get("session-id") == "" && c.Request.Header.Get("session_id") != "") {
+		if _, ok := codexFingerprintSeed(account.Extra); !ok || account.GetCodexFingerprintMode() != codexFingerprintFull {
+			return canonicalCodexSessionHeaderValue(isolateOpenAIUpstreamSessionID(key, source, session))
+		}
+	}
+	return scopeCodexAccountIdentityValue(source, key, "session", session)
+}
+
+// Keep the admission result on this attempt. A second Redis read while
+// constructing headers could fail and change a previously frozen profile.
+type codexAdmissionProfile struct {
+	account int64
+	session string
+	release bool
+}
+
+const codexAdmissionKey = "codex_admitted_profile"
+
+func reserveCodexProfile(c *gin.Context, legacy bool) func(int64, string) error {
+	return func(account int64, scoped string) error {
+		release, err := codextransport.ReserveProfile(account, scoped, legacy)
+		if err == nil {
+			c.Set(codexAdmissionKey, codexAdmissionProfile{account: account, session: scoped, release: release})
+		}
+		return err
+	}
+}
+
+func reservedCodexProfile(c *gin.Context, account int64, scoped string) (bool, bool) {
+	if c == nil || scoped == "" {
+		return false, false
+	}
+	v, _ := c.Get(codexAdmissionKey)
+	p, ok := v.(codexAdmissionProfile)
+	if !ok || p.account != account || p.session != scoped {
+		return false, false
+	}
+	return p.release, true
 }

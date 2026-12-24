@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
@@ -1986,8 +1987,11 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesOAuth(
 		return nil, fmt.Errorf("upstream request failed: %s", safeErr)
 	}
 	if resp.StatusCode >= 400 {
-		respBody := s.readUpstreamErrorBody(resp)
+		respBody, incompleteErr := s.readUpstreamErrorBodyForRetry(resp)
 		_ = resp.Body.Close()
+		if incompleteErr != nil {
+			return nil, incompleteErr
+		}
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
 		endpointUnavailable := resp.StatusCode == http.StatusMethodNotAllowed ||
 			(resp.StatusCode == http.StatusNotFound && !isOpenAICompatibleModelNotFoundBody(respBody))
@@ -2159,6 +2163,13 @@ func (s *OpenAIGatewayService) buildCodexImagesUpstreamRequest(ctx context.Conte
 		req.Header.Set("Accept", "text/event-stream")
 	}
 	req.Header.Set("x-codex-image-turn-id", codexImageTurnID(c, account))
+	if c != nil && RustCodexEligible(account) {
+		if v, ok := c.Get(codexAdmissionKey); ok {
+			if pin, ok := v.(codexAdmissionProfile); ok && pin.account == account.ID && pin.session != "" {
+				req = req.WithContext(context.WithValue(req.Context(), codexImageRouteKey{}, pin))
+			}
+		}
+	}
 	return req, nil
 }
 
@@ -2260,7 +2271,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			requestID = strings.TrimSpace(resp.Header.Get("x-request-id"))
 		}
 		kind := "failover"
-		if responseWritten {
+		if responseWritten || codextransport.IsResponse(resp) {
 			kind = "retry_exhausted_failover"
 		}
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -2270,7 +2281,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesOAuthResponseError(
 			UpstreamStatusCode: statusCode, UpstreamRequestID: requestID, UpstreamURL: upstreamURL,
 			Kind: kind, Message: message,
 		})
-		if responseWritten {
+		if responseWritten || codextransport.IsResponse(resp) {
 			return err
 		}
 		responseBody := []byte(fmt.Sprintf(`{"error":{"type":"upstream_error","code":%q,"message":%q}}`, code, message))

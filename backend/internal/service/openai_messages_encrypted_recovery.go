@@ -125,6 +125,10 @@ func (s *OpenAIGatewayService) sendOpenAIMessagesResponsesRequest(
 			return resp, err, false
 		}
 		responseBody, _, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if incompleteErr := rustCodexIncompleteRejection(resp, complete); incompleteErr != nil {
+			resp.Body = &rustCodexRejectionReader{Closer: resp.Body, body: bytes.NewReader(responseBody), cause: incompleteErr}
+			return resp, nil, false
+		}
 		appendOpenAIResponsesValidationDiagnostic(c, account, diagnosticBody, responseBody, resp, attempt)
 		encryptedRejection := complete && openAIMessagesEncryptedRejection(resp.StatusCode, responseBody)
 		var replayGuard openAIResponseReplayGuard

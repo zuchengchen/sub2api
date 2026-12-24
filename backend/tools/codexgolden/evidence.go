@@ -50,6 +50,9 @@ var fullScenarioNames = []string{"ws_initial", "ws_tool_loop", "http_fallback_to
 var traceOutputDir string
 
 type captureMetadata struct {
+	RustBinaryHash           string            `json:"rust_binary_sha256,omitempty"`
+	RustBuild                string            `json:"rust_build,omitempty"`
+	RustEvidenceHashes       map[string]string `json:"rust_evidence_sha256,omitempty"`
 	WSEvidenceHashes         map[string]string `json:"ws_evidence_sha256"`
 	GatewayFingerprintHashes map[string]string `json:"gateway_fingerprint_evidence_sha256"`
 	SourceBuildReceiptHash   string            `json:"source_build_receipt_sha256,omitempty"`
@@ -166,6 +169,24 @@ func readCaptureMetadata(dir string) (captureMetadata, error) {
 		return meta, fmt.Errorf("invalid recording metadata: %s", reason)
 	}
 	hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
+	if meta.Version == "codex-cli 0.177.3" {
+		if meta.Commit != "58a34cdec07973026e933ce8ee6d436df11d22b9" || meta.BinaryHash != "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e" ||
+			meta.ModelsHash != "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb" || meta.SourceBuildReceiptHash != "" {
+			return invalid("unexpected 0.177.3 release inputs")
+		}
+	}
+	if meta.isRustGateway() {
+		if !hex64.MatchString(meta.RustBinaryHash) || meta.RustBuild == "" || len(meta.RustEvidenceHashes) != 1+len(fullScenarioNames) {
+			return invalid("missing Rust worker evidence")
+		}
+		for _, scene := range append([]string{"native"}, fullScenarioNames...) {
+			if !hex64.MatchString(meta.RustEvidenceHashes[scene]) {
+				return invalid("invalid Rust evidence digest")
+			}
+		}
+	} else if meta.RustBinaryHash != "" || meta.RustBuild != "" || len(meta.RustEvidenceHashes) != 0 {
+		return invalid("unexpected Rust provenance")
+	}
 	if meta.Contract != recordingContract || !regexp.MustCompile(`^codex-cli [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`).MatchString(meta.Version) || !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(meta.Commit) {
 		return invalid("contract, version or commit")
 	}
@@ -255,6 +276,10 @@ func validateScenarioFiles(dir string) error {
 	return nil
 }
 
+func (meta captureMetadata) isRustGateway() bool {
+	return meta.Recorder == "backend/tools/codexgolden gateway" && meta.Version == "codex-cli 0.177.3"
+}
+
 func validateCoreTransports(meta captureMetadata, records map[recordKey]record) error {
 	observed := 0
 	streams := map[string]bool{}
@@ -270,7 +295,10 @@ func validateCoreTransports(meta captureMetadata, records map[recordKey]record) 
 		if row.Kind == "http_request" {
 			wantProto := "HTTP/2.0"
 			if meta.TLSMode == "system_roots_namespace" {
-				wantProto, wantLane = "HTTP/1.1", "openssl"
+				wantProto = "HTTP/1.1"
+				if !meta.isRustGateway() {
+					wantLane = "openssl"
+				}
 			}
 			if row.Proto != wantProto {
 				return fmt.Errorf("core request %d uses %s in %s", row.Seq, row.Proto, meta.TLSMode)

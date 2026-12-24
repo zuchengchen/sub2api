@@ -94,14 +94,27 @@ func gatewayMain(args []string) int {
 		}
 		return 0
 	}
-	for _, name := range []string{"CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+	// Never inherit the host's transport socket or rollout, including in
+	// historical replays. Only the pinned release starts an attested worker.
+	for _, name := range []string{"CODEX_CA_CERTIFICATE", "SSL_CERT_FILE", "SSL_CERT_DIR", rustSocketEnv, "SUB2API_CODEX_RUST_ROLLOUT_FILE"} {
 		if err := os.Unsetenv(name); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 2
 		}
 	}
 	gin.SetMode(gin.TestMode)
-	nativeTLS, err := recordGatewayNativeTLS()
+	var nativeTLS []map[string]any
+	var probe rustProof
+	var workerBin, workerSHA string
+	var err error
+	if *version == "0.177.3" {
+		workerBin, workerSHA, err = rustTestArtifact()
+		if err == nil {
+			nativeTLS, probe, err = captureRustProbe(workerBin, workerSHA, *out, *ingressMode)
+		}
+	} else {
+		nativeTLS, err = recordGatewayNativeTLS(nil)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
@@ -164,7 +177,7 @@ func gatewayMain(args []string) int {
 		if *single != "" && *single != sc.Name {
 			continue
 		}
-		recs, tlsRows, provenance, err := recordGatewayScenario(*bin, sc, serverTLS, caPath, int64(100+i), *out, *ingressMode)
+		recs, tlsRows, provenance, err := recordGatewayScenario(*bin, sc, serverTLS, caPath, int64(100+i), *out, *ingressMode, actualVersion, workerBin, workerSHA)
 		writeJSONL(filepath.Join(*out, sc.Name+".jsonl"), recs)
 		writeJSON(filepath.Join(*out, sc.Name+"-provenance.json"), provenance)
 		if err != nil {
@@ -191,6 +204,16 @@ func gatewayMain(args []string) int {
 		"models_sha256": fmt.Sprintf("%x", sha256.Sum256(modelsJSON)), "recorded_at": time.Now().UTC().Format(time.RFC3339),
 		"recorder": "backend/tools/codexgolden gateway", "tls_mode": recorderTLSMode(), "model": fixtureModel, "reasoning_effort": "xhigh", "scenarios": names, "native_tls_pending": false, "candidate_ingress_mode": *ingressMode, "gateway_config_sha256": gatewayHash,
 	}
+	if actualVersion == rustReleaseCLI {
+		hashes, e := rustProofHashes(*out, names)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			return 2
+		}
+		meta["rust_binary_sha256"] = workerSHA
+		meta["rust_build"] = probe.Before.Build
+		meta["rust_evidence_sha256"] = hashes
+	}
 	if hash, ok := buildMeta["source_build_receipt_sha256"]; ok {
 		meta["source_build_receipt_sha256"] = hash
 	}
@@ -202,7 +225,24 @@ func gatewayMain(args []string) int {
 	return 0
 }
 
-func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPath string, id int64, out string, ingressMode string) ([]record, []map[string]any, map[string]any, error) {
+func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPath string, id int64, out string, ingressMode string, actualVersion, workerBin, workerSHA string) ([]record, []map[string]any, map[string]any, error) {
+	var worker *rustProcess
+	var peer func(int, net.Conn, string) error
+	var witness func(string, net.Conn, net.Conn) error
+	if actualVersion == rustReleaseCLI {
+		trust := ""
+		if customCARecording() {
+			trust = caPath
+		}
+		var err error
+		worker, err = launchRustProcess(workerBin, workerSHA, trust)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		defer worker.stop()
+		peer = worker.witness.accept
+		witness = worker.witness.connect
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	var mu sync.Mutex
@@ -216,7 +256,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	localTransport := &http.Transport{Proxy: nil, DisableCompression: true}
 	defer localTransport.CloseIdleConnections()
 	hellos := newHelloSet()
-	up, err := newFakeUpstream(sc, upstreamOptions{TLS: serverTLS, ModelsJSON: modelsJSON, ModelsBarrier: true, OnHello: func(h *clientHello) {
+	up, err := newFakeUpstream(sc, upstreamOptions{TLS: serverTLS, ModelsJSON: modelsJSON, ModelsBarrier: true, ProductPeer: peer, OnHello: func(h *clientHello) {
 		if h.ServerName != "localhost" {
 			hellos.add(h)
 		}
@@ -257,8 +297,13 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if customCARecording() {
 		sb.extraEnv = append(sb.extraEnv, "CODEX_CA_CERTIFICATE="+caPath)
 	}
-	proxy := newGatewayConnectProxy(fmt.Sprintf("127.0.0.1:%d", up.port()))
+	proxy := newObservedGatewayConnectProxy(fmt.Sprintf("127.0.0.1:%d", up.port()), witness)
 	defer proxy.close()
+	if worker != nil {
+		if err = worker.observe(proxy.server.URL); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	proxyURL, _ := url.Parse(proxy.server.URL)
 	port, _ := strconv.Atoi(proxyURL.Port())
 	p := &service.Proxy{ID: id, Protocol: "http", Host: "127.0.0.1", Port: port, Status: service.StatusActive}
@@ -278,11 +323,20 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		return nil, nil, nil, err
 	}
 	configHash := gatewayConfigFingerprint(cfg, account)
+	if worker != nil {
+		configHash = fixtureSHA(mustJSON([]string{configHash, "rust_worker_v1", workerSHA, worker.before.Build, worker.before.Version, worker.before.Mode}))
+	}
 	upstream := gatewayObservedHTTPUpstream{HTTPUpstream: repository.NewHTTPUpstream(cfg)}
+	if worker != nil {
+		upstream.report = recordError
+	}
 	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
 	svc.StopOpenAICodexTicketHarvester()
 	defer svc.CloseOpenAIWSPool()
+	var handlers sync.WaitGroup
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Add(1)
+		defer handlers.Done()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = r
 		c.Set("api_key", &service.APIKey{ID: 1, UserID: 1, User: &service.User{ID: 1}})
@@ -441,8 +495,32 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := os.CopyFS(filepath.Join(out, "driver", sc.Name), os.DirFS(sb.root)); err != nil {
 		return nil, nil, nil, fmt.Errorf("save synthetic driver evidence: %w", err)
 	}
+	var drainErr error
+	if worker != nil {
+		// CLI exit can precede the product's final usage drain. Stop accepting
+		// requests before Wait. Server.Close alone does not join handlers
+		// that already hijacked the downstream socket for WebSocket.
+		done := make(chan struct{})
+		go func() {
+			server.Close()
+			handlers.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			drainErr = fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
+		}
+	}
 	svc.CloseOpenAIWSPool()
 	localTransport.CloseIdleConnections()
+	var exchanges []rustIPCExchange
+	if worker != nil && drainErr == nil {
+		// Keep CONNECT and the upstream alive until the worker has observed
+		// the gateway's IPC EOF. A proxy-induced EOF would create a real E
+		// on an otherwise successful WS. Never suppress worker errors.
+		exchanges, drainErr = worker.drainIPC()
+	}
 	proxy.close()
 	recs := up.close()
 	closed = true
@@ -454,6 +532,14 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-tls-connections.json"), up.tlsConnections())
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-h2-connection-ends.json"), up.h2ConnectionEnds())
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-ws-connections.json"), up.wsConnections())
+	if worker != nil {
+		if drainErr != nil {
+			return nil, nil, nil, drainErr
+		}
+		if err = worker.complete(out, sc.Name, ingressMode, recs, exchanges); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	if err := up.validateModelsBarrier(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -480,7 +566,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
-	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" {
+	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" || actualVersion == "codex-cli 0.177.3" {
 		if err := validateGatewaySourcePreconnect(sc.Name, ingressObservations, routes, recs); err != nil {
 			return recs, hellos.export(), provenance, err
 		}

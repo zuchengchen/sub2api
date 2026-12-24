@@ -33,6 +33,7 @@ type CodexCatalogModel struct {
 	IncludePluginUsageInstructions    bool     `json:"include_plugin_usage_instructions"`
 	IncludeAppsUsageInstructions      bool     `json:"include_apps_usage_instructions"`
 	SupportsParallelToolCalls         bool     `json:"supports_parallel_tool_calls"`
+	SupportsReasoningEffortUpdates    bool     `json:"supports_reasoning_effort_updates"`
 	SupportsReasoningSummaryParameter bool     `json:"supports_reasoning_summary_parameter"`
 	DefaultReasoningSummary           string   `json:"default_reasoning_summary"`
 	DefaultReasoningLevel             *string  `json:"default_reasoning_level"`

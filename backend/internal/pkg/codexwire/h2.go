@@ -575,6 +575,9 @@ func (c *h2Conn) writeHeaders(st *h2Stream, method, scheme, authority, path stri
 		if maxFrame <= 0 {
 			maxFrame = 16384
 		}
+		if err := beginOAuthWrite(st.ctx); err != nil {
+			return err
+		}
 		if len(block) <= maxFrame {
 			return fr.WriteHeaders(http2.HeadersFrameParam{
 				StreamID:      st.id,

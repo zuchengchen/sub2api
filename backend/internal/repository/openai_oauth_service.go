@@ -74,6 +74,7 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 		"&code_verifier=" + formValue(codeVerifier)
 
 	var tokenResp openai.TokenResponse
+	ctx, attempt := trackCodexOAuthDelivery(ctx)
 
 	resp, err := client.R().
 		SetContext(ctx).
@@ -83,6 +84,9 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 		Post(s.tokenURL)
 
 	if err != nil {
+		if attempt.Load() {
+			return nil, service.ErrCodexOAuthDeliveryUnknown
+		}
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
 			return nil, newOpenAINoProxyHintError(err)
 		}
@@ -90,9 +94,15 @@ func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifie
 	}
 
 	if !resp.IsSuccessState() {
+		if attempt.Load() {
+			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED", "token exchange failed: status %d", resp.StatusCode)
+		}
 		return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_OAUTH_TOKEN_EXCHANGE_FAILED", "token exchange failed: status %d, body: %s", resp.StatusCode, resp.String())
 	}
 
+	if attempt.Load() && strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, service.ErrCodexOAuthDeliveryUnknown
+	}
 	return &tokenResp, nil
 }
 
@@ -143,6 +153,7 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 	}
 
 	var tokenResp openai.TokenResponse
+	ctx, attempt := trackCodexOAuthDelivery(ctx)
 
 	authUA, authOriginator := service.CodexAuthIdentityForContext(ctx)
 	resp, err := client.R().
@@ -155,6 +166,9 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 		Post(s.tokenURL)
 
 	if err != nil {
+		if attempt.Load() {
+			return nil, service.ErrCodexOAuthDeliveryUnknown
+		}
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
 			return nil, newOpenAINoProxyHintError(err)
 		}
@@ -163,6 +177,9 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 
 	if !resp.IsSuccessState() {
 		return nil, openai.NewRefreshTokenError(resp.StatusCode, resp.Bytes())
+	}
+	if attempt.Load() && strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return nil, service.ErrCodexOAuthDeliveryUnknown
 	}
 	return &tokenResp, nil
 }

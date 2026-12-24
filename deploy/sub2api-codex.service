@@ -1,0 +1,54 @@
+[Unit]
+Description=Sub2API private Codex Rust transport
+After=network.target
+Before=sub2api.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=sub2api
+Group=sub2api
+UMask=0077
+RuntimeDirectory=sub2api-codex
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+Environment=SUB2API_CODEX_RUST_SOCKET=/run/sub2api-codex/transport.sock
+UnsetEnvironment=SUB2API_CODEX_RUST_LOOPBACK_ONLY SUB2API_CODEX_RUST_TEST_BIN
+ExecStart=/usr/local/libexec/sub2api-codex-transport
+Restart=on-failure
+RestartSec=3s
+KillSignal=SIGTERM
+TimeoutStopSec=40s
+LimitCORE=0
+LimitNOFILE=32768
+
+# The only shared write location is the private IPC directory.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/opt/sub2api -/etc/sub2api -/etc/sub2api-codex -/run/postgresql -/run/redis
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=~@mount @privileged @resources @obsolete @cpu-emulation @debug
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

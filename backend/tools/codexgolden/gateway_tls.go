@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -24,8 +25,14 @@ import (
 // Capture the default TLS lanes through real Forward/WS ingress. The local
 // listener records ClientHello then closes, just like recordTLS for the CLI.
 // No trust bypass or external connection is needed to observe this boundary.
-func recordGatewayNativeTLS() ([]map[string]any, error) {
+func recordGatewayNativeTLS(witness *rustTunnelWitness) ([]map[string]any, error) {
 	hellos := newHelloSet()
+	var captured atomic.Int32
+	var failure atomic.Bool
+	ua := "codex_cli_rs/0.166.0"
+	if witness != nil {
+		ua = "codex_cli_rs/0.177.3"
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -46,12 +53,23 @@ func recordGatewayNativeTLS() ([]map[string]any, error) {
 				}
 				hello, err := parseClientHello(raw)
 				if err == nil {
+					if witness != nil {
+						id := int(captured.Add(1))
+						if id > 2 || hello.Lane != "rustls" || witness.accept(id, conn, hello.ServerName) != nil {
+							failure.Store(true)
+							return
+						}
+					}
 					hellos.add(hello)
 				}
 			}()
 		}
 	}()
-	proxy := newGatewayConnectProxy(ln.Addr().String())
+	var observe func(string, net.Conn, net.Conn) error
+	if witness != nil {
+		observe = witness.connect
+	}
+	proxy := newObservedGatewayConnectProxy(ln.Addr().String(), observe)
 	defer proxy.close()
 	proxyURL, _ := url.Parse(proxy.server.URL)
 	port, _ := strconv.Atoi(proxyURL.Port())
@@ -79,9 +97,9 @@ func recordGatewayNativeTLS() ([]map[string]any, error) {
 		if !websocket {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body))).WithContext(ctx)
-			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.166.0")
+			c.Request.Header.Set("User-Agent", ua)
 			_, forwardErr := svc.Forward(ctx, c, account, body)
-			if !hellos.hasLanes("openssl") {
+			if (witness == nil && !hellos.hasLanes("openssl")) || (witness != nil && (failure.Load() || captured.Load() != 1 || !hellos.hasLanes("rustls"))) {
 				cancel()
 				svc.CloseOpenAIWSPool()
 				return nil, fmt.Errorf("native HTTP did not reach TLS capture: %v", forwardErr)
@@ -103,7 +121,7 @@ func recordGatewayNativeTLS() ([]map[string]any, error) {
 				c.Request = r
 				_ = svc.ProxyResponsesWebSocketFromClient(ctx, c, conn, account, "synthetic-native-tls", first, nil)
 			}))
-			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &coderws.DialOptions{HTTPHeader: http.Header{"User-Agent": {"codex_cli_rs/0.166.0"}}})
+			conn, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), &coderws.DialOptions{HTTPHeader: http.Header{"User-Agent": {ua}}})
 			if err == nil {
 				err = conn.Write(ctx, coderws.MessageText, append([]byte(`{"type":"response.create",`), body[1:]...))
 				if err == nil {
@@ -124,7 +142,7 @@ func recordGatewayNativeTLS() ([]map[string]any, error) {
 		cancel()
 		svc.CloseOpenAIWSPool()
 	}
-	if !hellos.hasLanes("rustls", "openssl") {
+	if (witness == nil && !hellos.hasLanes("rustls", "openssl")) || (witness != nil && (failure.Load() || captured.Load() != 2)) {
 		return nil, fmt.Errorf("gateway native TLS capture missing HTTP or WS lane")
 	}
 	rows := hellos.export()

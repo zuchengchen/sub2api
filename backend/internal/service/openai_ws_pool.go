@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"math"
 	"net/http"
 	"sort"
@@ -83,6 +84,8 @@ type openAIWSUnauthorizedAttemptCapture struct {
 }
 
 type openAIWSAcquireRequest struct {
+	rustFresh       bool
+	rustTarget      bool // checkout snapshot only; actual transport is bound after a successful dial
 	fillEligibility openAIWSFillEligibility
 	fillRoute       string
 	// Local request metadata. Never sent on the wire.
@@ -121,6 +124,7 @@ type openAIWSAcquireRequest struct {
 }
 
 type openAIWSHandshakeCompatibilityKey struct {
+	rust                bool
 	sessionGeneration   uint64
 	oauthReuseScope     string
 	oauthOwner          openAIOAuthOwner
@@ -1330,6 +1334,9 @@ type openAIWSAcquireQueueWait struct {
 	// Carries a pending admission across a soft-hint rescan, including
 	// health-check retries that reenter acquire with the same checkout.
 	pendingHTTP *openAIWSEdgeWait
+	// Observations only. HTTP protection replaces this cause with a stop
+	// error that must never grant the caller permission to fall back.
+	maskedCause error
 	miss        string
 	queued      bool
 	rewoken     bool
@@ -1359,8 +1366,8 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 			// The HTTP confirmation path can mask cancellation with a safe
 			// stop error. Keep that error for the caller, classify locally.
 			outcome := err
-			if err != nil && ctx != nil && ctx.Err() != nil {
-				outcome = ctx.Err()
+			if err != nil && queueWait.maskedCause != nil {
+				outcome = queueWait.maskedCause
 			}
 			processOpenAIWSPool.checkout(lease, outcome, queueWait.total+queueWait.extraWait)
 		}()
@@ -1372,6 +1379,7 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 	// A canceled, closed or otherwise interrupted rescan cannot turn an
 	// unresolved HTTP confirmation into a fallback-eligible pool error.
 	if wait := queueWait.pendingHTTP; wait != nil && err != nil {
+		queueWait.maskedCause = err
 		if ctx.Err() != nil {
 			return nil, wait.exhausted()
 		}
@@ -1383,6 +1391,7 @@ func (p *openAIWSConnPool) Acquire(ctx context.Context, req openAIWSAcquireReque
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			lease.Release()
 			if wait := queueWait.pendingHTTP; wait != nil {
+				queueWait.maskedCause = ctxErr
 				return nil, wait.exhausted()
 			}
 			return nil, ctxErr
@@ -1437,7 +1446,14 @@ func (p *openAIWSConnPool) acquire(ctx context.Context, req openAIWSAcquireReque
 	}
 retryAcquire:
 	accountID := req.Account.ID
-	compatibility := req.handshakeCompatibility()
+	if RustCodexEligible(req.Account) {
+		target, err := codextransport.LookupTarget(accountID, req.Headers)
+		if err != nil {
+			return nil, err
+		}
+		req.rustTarget = target
+	}
+	compatibility := req.localHandshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
 	effectiveMaxConns := p.effectiveMaxConnsByAccount(req.Account)
 	if effectiveMaxConns <= 0 {
@@ -1518,9 +1534,7 @@ retryAcquire:
 					connPick:  connPick,
 					reused:    true,
 				}
-				p.metrics.acquireReuseTotal.Add(1)
-				p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-				return lease, nil
+				return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 			}
 
 			if p.dropDeadConnLocked(ap, preferredConn, &evicted) {
@@ -1578,9 +1592,7 @@ retryAcquire:
 				connPick:  connPick,
 				reused:    true,
 			}
-			p.metrics.acquireReuseTotal.Add(1)
-			p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-			return lease, nil
+			return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 		}
 
 		if preferredConnID != "" {
@@ -1600,9 +1612,7 @@ retryAcquire:
 					}
 				}
 				lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick, reused: true}
-				p.metrics.acquireReuseTotal.Add(1)
-				p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-				return lease, nil
+				return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 			} else if conn, ok := ap.conns[preferredConnID]; ok {
 				p.dropDeadConnLocked(ap, conn, &evicted)
 			}
@@ -1628,9 +1638,7 @@ retryAcquire:
 				}
 			}
 			lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: best, connPick: connPick, reused: true}
-			p.metrics.acquireReuseTotal.Add(1)
-			p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-			return lease, nil
+			return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 		} else if best != nil {
 			p.dropDeadConnLocked(ap, best, &evicted)
 		}
@@ -1665,9 +1673,7 @@ retryAcquire:
 						}
 					}
 					lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick, reused: true}
-					p.metrics.acquireReuseTotal.Add(1)
-					p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-					return lease, nil
+					return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 				}
 				p.dropDeadConnLocked(ap, conn, &evicted)
 			}
@@ -1696,7 +1702,7 @@ retryAcquire:
 			return nil, localDeferral
 		}
 		queueWait.pendingHTTP = nil
-		if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+		if err := queueWait.resumeOpenAIWSCheckout(ctx, wait); err != nil {
 			return nil, err
 		}
 		localDeferral = nil
@@ -1878,7 +1884,7 @@ retryAcquire:
 					return nil, dialErr
 				}
 				queueWait.pendingHTTP = nil
-				if err := resumeOpenAIWSCheckout(ctx, wait); err != nil {
+				if err := queueWait.resumeOpenAIWSCheckout(ctx, wait); err != nil {
 					return nil, err
 				}
 				goto retryAcquire
@@ -1904,8 +1910,7 @@ retryAcquire:
 		ap.mu.Unlock()
 		p.metrics.acquireCreateTotal.Add(1)
 		lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: conn, connPick: connPick}
-		p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-		return lease, nil
+		return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 	}
 
 	if req.ForceNewConn {
@@ -1976,9 +1981,7 @@ acquireAtCapacity:
 	}
 
 	lease := &openAIWSConnLease{pool: p, accountID: accountID, conn: target, connPick: connPick, reused: true}
-	p.metrics.acquireReuseTotal.Add(1)
-	p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
-	return lease, nil
+	return p.afterOpenAIWSCheckout(accountID, acquireGeneration, req, lease)
 }
 
 func (p *openAIWSConnPool) recordConnPickDuration(duration time.Duration) {
@@ -2005,7 +2008,7 @@ func (p *openAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 		ap.mu.Unlock()
 		return
 	}
-	key := req.handshakeCompatibility()
+	key := req.localHandshakeCompatibility()
 	if cookieGeneration := key.cookieGeneration; cookieGeneration != "" && (key.cookieProbe || cookieGeneration != ap.cookieGenerations[key.cookieSlot]) {
 		if _, retired := ap.retiredCookieGenerations[cookieGeneration]; !retired {
 			ap.candidateAcquires[key.cookieSlot] = cloneOpenAIWSPersistentAcquireRequest(&req)
@@ -2874,6 +2877,9 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 	accountID := req.Account.ID
 	evict := func() { p.evictConn(accountID, id) }
 	pooledConn.onPeerClosed.Store(&evict)
+	// A proven unsent Rust attempt may have fallen back to Go. Only the
+	// authenticated connection, never the requested route, identifies it.
+	dialCompatibility.rust = RustCodexEligible(req.Account) && rustCodexWS(conn)
 	pooledConn.handshakeCompatibility = dialCompatibility
 	pooledConn.reuseScope = req.oauthReuseScope
 	pooledConn.fillTarget = req.openAIWSFillTarget(dialCompatibility)
@@ -3070,7 +3076,7 @@ func cloneOpenAIWSPersistentAcquireRequest(req *openAIWSAcquireRequest) *openAIW
 	}
 	// No auth headers, session identifiers, target URL or foreground
 	// closures. A live checkout supplies the transient dial inputs.
-	copied := &openAIWSAcquireRequest{fillTarget: req.fillTarget}
+	copied := &openAIWSAcquireRequest{fillTarget: req.fillTarget, rustTarget: req.rustTarget}
 	if a := req.Account; a != nil {
 		copied.Account = &Account{ID: a.ID, Type: a.Type, Platform: a.Platform, Concurrency: a.Concurrency}
 	}
@@ -3091,7 +3097,7 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 	}
 	return stringsTrim(a.WSURL) == stringsTrim(b.WSURL) &&
 		stringsTrim(a.ProxyURL) == stringsTrim(b.ProxyURL) &&
-		a.handshakeCompatibility() == b.handshakeCompatibility()
+		a.localHandshakeCompatibility() == b.localHandshakeCompatibility()
 }
 
 // Bind the exact credentials before handing control to a network dial.
@@ -3124,7 +3130,14 @@ func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers ht
 // An in-flight dial or prewarm from before recovery cannot provide a socket,
 // cached response ID or delta checkpoint to the new generation.
 func (req openAIWSAcquireRequest) handshakeCompatibility() openAIWSHandshakeCompatibilityKey {
+	req.rustTarget = rustCodexTarget(req.Account, req.Headers)
+	return req.localHandshakeCompatibility()
+}
+
+// Never read rollout files or Redis while holding the account pool mutex.
+func (req openAIWSAcquireRequest) localHandshakeCompatibility() openAIWSHandshakeCompatibilityKey {
 	key := normalizeOpenAIWSHandshakeCompatibility(req.Account, req.Headers)
+	key.rust = req.rustTarget
 	key.sessionGeneration = req.sessionGeneration
 	if req.oauthReuseScope != "" {
 		// A new refresh token or token version can leave both the bearer

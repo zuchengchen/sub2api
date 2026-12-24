@@ -208,6 +208,7 @@ func (l *openAIWSConnLease) writeRequest(ctx context.Context, value any, timeout
 		}
 	}
 	if business && err == nil {
+		observeCodexWSWrite(l.conn.ws)
 		recordOpenAIWSBusinessWrite(&l.conn.businessWrites, origin)
 	}
 	return err

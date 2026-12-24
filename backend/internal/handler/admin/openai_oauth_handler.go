@@ -238,7 +238,8 @@ func (h *OpenAIOAuthHandler) RefreshToken(c *gin.Context) {
 		clientID, _ = openai.OAuthClientConfigByPlatform(platform)
 	}
 
-	tokenInfo, err := h.openaiOAuthService.RefreshTokenWithClientID(c.Request.Context(), refreshToken, proxyURL, clientID)
+	ctx := service.WithCodexRefreshImport(c.Request.Context(), clientID)
+	tokenInfo, err := h.openaiOAuthService.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
 	if err != nil {
 		if scoped {
 			response.Error(c, 502, "调用方令牌刷新失败")
