@@ -758,13 +758,14 @@ const loadInitialAccountFilterValues = (): AccountFilterValues => {
     const values = parsed as Record<string, unknown>
     const platform = typeof values.platform === 'string' && CONCRETE_PLATFORM_OPTIONS.some(option => option.value === values.platform)
       ? values.platform : ''
-    const planType = typeof values.plan_type === 'string' ? openAIPlanTypeKey(values.plan_type) : ''
+    const planKey = typeof values.plan_type === 'string' ? openAIPlanTypeKey(values.plan_type) : ''
     return {
       platform,
       status: typeof values.status === 'string' && ['active', 'inactive', 'error', 'rate_limited', 'temp_unschedulable', 'unschedulable'].includes(values.status)
         ? values.status : '',
-      plan_type: (!platform || platform === 'openai') && openAIPlanFilterTypes.some(plan => plan === planType)
-        ? planType : ''
+      plan_type: !platform || platform === 'openai'
+        ? openAIPlanFilterTypes.find(plan => openAIPlanTypeKey(plan) === planKey) ?? ''
+        : ''
     }
   } catch {
     return fallback

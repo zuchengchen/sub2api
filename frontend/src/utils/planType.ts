@@ -15,7 +15,9 @@ export function openAIPlanTypeKey(value?: string | null): string {
   }
 }
 
-export const openAIPlanFilterTypes = ['plus', 'prolite', 'pro', 'promax', 'free'] as const
+export const openAIPlanFilterTypes = [
+  'plus', 'prolite', 'pro', 'promax', 'self_serve_business_prolite', 'free'
+] as const
 
 // Wire names from openai/codex b1e72963, protocol/src/account.rs.
 export const openAIPlanTypes = [

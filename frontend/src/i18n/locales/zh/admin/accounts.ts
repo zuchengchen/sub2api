@@ -122,12 +122,12 @@ export default {
       notesPlaceholder: '请输入备注',
       notesHint: '备注可选',
       // Filter options
-      allPlatforms: '全部平台',
-      allTypes: '全部类型',
-      allSubscriptionTypes: '全部订阅类型',
+      allPlatforms: '平台',
+      allTypes: '类型',
+      allSubscriptionTypes: '订阅类型',
       openaiSubscriptionType: 'GPT 订阅类型',
-      allStatus: '全部状态',
-      allGroups: '全部分组',
+      allStatus: '状态',
+      allGroups: '分组',
       ungroupedGroup: '未分配分组',
       oauthType: 'OAuth',
       // Schedulable toggle
@@ -285,7 +285,7 @@ export default {
         batchCompleted: '已完成 {count} 个账号的倍率探测',
         batchPartial: '倍率探测部分完成：成功 {success} 个，失败 {failed} 个'
       },
-      allPrivacyModes: '全部Privacy状态',
+      allPrivacyModes: 'Privacy 状态',
       privacyUnset: '未设置',
       privacyTrainingOff: '已关闭训练数据共享',
       privacyCfBlocked: '被 Cloudflare 拦截，训练可能仍开启',
