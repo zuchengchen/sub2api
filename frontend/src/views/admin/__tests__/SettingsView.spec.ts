@@ -723,35 +723,58 @@ describe("admin SettingsView payment visible method controls", () => {
     adminSettingsFetch.mockResolvedValue(undefined);
   });
 
-  it("loads the Rust version only on the monitored gateway tab and keeps it out of saved Go settings", async () => {
+  it("separates the OAuth release pin, the Rust probe and the saved settings", async () => {
     ops.enabled = true;
     ops.getWorkerRuntimeStatus.mockResolvedValue({
       codex_transport: {
         mode: "all", healthy: true, degraded: false,
-        target_version: "0.177.3", protocol_version: "0.177.3", build: "test-build",
+        target_version: "0.180.0", protocol_version: "0.177.3", build: "test-build",
       },
     });
-    getSettings.mockResolvedValue({ ...baseSettingsResponse, openai_codex_client_version: "0.166.0" });
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      openai_codex_client_version: "0.166.0",
+      openai_codex_oauth_pinned_version: "0.180.0",
+    });
     const wrapper = mountView();
     await flushPromises();
     expect(ops.getWorkerRuntimeStatus).not.toHaveBeenCalled();
     await openGatewayTab(wrapper);
     expect(ops.getWorkerRuntimeStatus).toHaveBeenCalledTimes(1);
     expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexVersionScope");
+    expect(wrapper.text()).toContain("0.180.0");
     expect(wrapper.text()).toContain("0.177.3");
+    expect(wrapper.text()).toContain("admin.ops.codexTransport.mismatch");
     expect(wrapper.text()).toContain("test-build");
     expect(wrapper.text()).not.toContain("admin.ops.codexTransport.metrics");
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
     expect(updateSettings.mock.calls[0][0]).toMatchObject({ openai_codex_client_version: "0.166.0" });
     expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("codex_transport");
+    expect(updateSettings.mock.calls[0][0]).not.toHaveProperty("openai_codex_oauth_pinned_version");
   });
 
-  it("skips operations requests when monitoring is disabled", async () => {
+  it("shows the OAuth release pin even when monitoring is disabled", async () => {
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      openai_codex_oauth_pinned_version: "0.180.0",
+    });
     const wrapper = mountView();
     await flushPromises();
     await openGatewayTab(wrapper);
     expect(ops.getWorkerRuntimeStatus).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexOAuthVersion");
+    expect(wrapper.text()).toContain("0.180.0");
+    expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexStatusUnavailable");
+  });
+
+  it("does not infer a release pin from an older settings response", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    expect(ops.getWorkerRuntimeStatus).not.toHaveBeenCalled();
+    expect(wrapper.text()).not.toContain("admin.settings.gatewayForwarding.codexOAuthVersion");
+    expect(wrapper.text()).not.toContain("admin.settings.gatewayForwarding.codexVersionScope");
     expect(wrapper.text()).toContain("admin.settings.gatewayForwarding.codexStatusUnavailable");
   });
 

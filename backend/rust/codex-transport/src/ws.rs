@@ -154,7 +154,7 @@ pub async fn relay(
     }
 }
 
-// Match the 0.177.3 WS upload boundary. Split bytes, not Unicode scalar
+// Match the 0.180.0 WS upload boundary. Split bytes, not Unicode scalar
 // values: UTF-8 validity is checked once, at the message level. Tungstenite
 // applies negotiated extensions to the message across fragments.
 async fn send_message<S: Sink<Message> + Unpin>(

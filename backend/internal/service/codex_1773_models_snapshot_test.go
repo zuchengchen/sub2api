@@ -59,13 +59,13 @@ func TestCodex1773ModelCacheAndTransportShareSnapshot(t *testing.T) {
 	// Simulate a change between construction and repository admission.
 	rollout("off")
 	fetch("0.0.0")
-	old := next("0.0.0")
+	old := next("0.180.0")
 	rollout("all")
 	oldDecision, _, ok := CodexHTTPDecision(old)
 	require.True(t, ok)
 	require.False(t, oldDecision.Rust)
 	fetch("0.0.0")
-	current := next("0.177.3")
+	current := next("0.180.0")
 	require.NotContains(t, current.Header.Get("User-Agent"), "0.0.0")
 	fetch("0.163.0")
 	require.Empty(t, sink.requests, "the requested source version cannot fragment the new catalog")
@@ -77,13 +77,13 @@ func TestCodex1773ModelCacheAndTransportShareSnapshot(t *testing.T) {
 	require.Empty(t, sink.requests, "the original catalog remains usable on rollback")
 
 	// Same account, identity and wire version, different transport. Route
-	// separation must not depend on whether the administrator chose 0.177.3.
-	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.177.3") })
-	fetch("0.177.3")
-	same := next("0.177.3")
-	require.Equal(t, current.URL.String(), same.URL.String())
-	require.Equal(t, current.Header, same.Header)
+	// separation must not depend on whether the administrator chose 0.180.0.
+	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.180.0") })
+	fetch("0.180.0")
+	require.Empty(t, sink.requests, "admin pin cannot invalidate the same release bucket")
+	require.Equal(t, current.URL.String(), old.URL.String())
+	require.Equal(t, current.Header, old.Header)
 	rollout("all")
-	fetch("0.177.3")
+	fetch("0.180.0")
 	require.Empty(t, sink.requests)
 }

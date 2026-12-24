@@ -140,6 +140,9 @@ func main() {
 	if err := bindSourceBuildReceipt(meta, *outDir, binPath); err != nil {
 		fatal(err)
 	}
+	if err := bindMatrixPackage(meta, binPath); err != nil {
+		fatal(err)
+	}
 	var leaks []string
 
 	hellos, tlsLeaks, err := recordTLS(*codexBin, tracer, *timeout)

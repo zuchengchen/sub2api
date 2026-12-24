@@ -41,12 +41,8 @@ func fixtureFileSHA(path string) (string, error) {
 // verification, and OAuth rules are exercised unchanged. Its only destination
 // is the synthetic upstream. Refuse any host with a non-loopback interface.
 func rustTestArtifact() (string, string, error) {
-	links, err := net.Interfaces()
-	if err != nil {
+	if err := checkMatrixIsolation(); err != nil {
 		return "", "", err
-	}
-	if len(links) != 1 || links[0].Name != "lo" || links[0].Flags&net.FlagLoopback == 0 || links[0].Flags&net.FlagUp == 0 {
-		return "", "", errors.New("Rust acceptance requires an isolated lo-only namespace")
 	}
 	bin := os.Getenv(rustTestBinEnv)
 	if !filepath.IsAbs(bin) || filepath.Clean(bin) != bin {
@@ -209,7 +205,7 @@ func captureRustProbe(bin, expected, out, mode string) ([]map[string]any, rustPr
 		return nil, rustProof{}, err
 	}
 	defer p.stop()
-	hellos, err := recordGatewayNativeTLS(p.witness)
+	hellos, err := recordGatewayNativeTLS(p.witness, codextransport.Version, true)
 	if err != nil {
 		return nil, rustProof{}, err
 	}

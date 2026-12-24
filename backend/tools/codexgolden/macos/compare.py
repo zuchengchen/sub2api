@@ -18,7 +18,15 @@ CAPTURE = runpy.run_path(HERE / "capture.py")
 BUNDLES, COMMIT, MODELS, TAG, CASES, MODES = (
     CAPTURE[k] for k in ("BUNDLES", "COMMIT", "MODELS", "TAG", "CASES", "MODES"))
 check = CAPTURE["check"]
-VERSION = "0.177.3"
+VERSION = "0.180.0"
+# These pins belong to the offline verifier, independently of the branch
+# supplying capture.py and the direct-only Go projection.
+RELEASE_SOURCE = "cc8ab2ea5654c15673ca3095fee461c88429a0c3"
+RELEASE_MODELS = "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb"
+MAC_BUNDLES = "45ee2ee5d90521e384855a5199729ba58ddc0fb86b34ce0851e152537e9d1e94"
+LINUX_BINARY = "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b"
+# SHA-256 of canonical JSON for the six path/digest pairs in matrixPackage.
+LINUX_PACKAGE = "56d8f9a4d7735050a38fb52d07de0b4467bf8f43efb34681bf2fbe899c42c5be"
 MODELS_PATH = "/backend-api/codex/models"
 RESPONSES = "/backend-api/codex/responses"
 TOKEN = "/oauth/token"
@@ -81,6 +89,11 @@ def check_mode(report, mode, os_name, arch):
 
 
 def check_mac(raw, expected, now_ns):
+    check(TAG == "rust-v" + VERSION and COMMIT == RELEASE_SOURCE and MODELS == RELEASE_MODELS
+          and CAPTURE["ANNOTATION"] == "3faccb326e929ab5f813ba00237b1b598b3fc618"
+          and sha(canonical(BUNDLES)) == MAC_BUNDLES, "unverified recording release")
+    check(CASES == list(STATES) and MODES == ["custom_ca_rustls_h2", "system_roots_namespace"],
+          "unexpected recording matrix")
     check(sha(raw) == expected.sha256, "artifact digest")
     report = read_json(raw)
     arch = report["os_arch"]
@@ -95,7 +108,8 @@ def check_mac(raw, expected, now_ns):
         check(report[key] == getattr(expected, key) and re.fullmatch(pattern, report[key]),
               "wrong CI revision, run or attempt")
     hashed(report["recorder_sha256"])
-    check(positive(expected.not_before_ns) and
+    check(positive(expected.not_before_ns) and positive(report["started_ns"])
+          and positive(report["finished_ns"]) and
           expected.not_before_ns <= report["started_ns"] < report["finished_ns"] <= now_ns,
           "outside the expected capture window")
     check(len(report["modes"]) == len(MODES), "wrong number of trust environments")
@@ -165,6 +179,26 @@ def lifecycle(case):
     return requests
 
 
+def check_product_headers(row, mac):
+    names = row["header_names"]
+    check(type(names) is list and all(type(n) is str and n == n.lower() for n in names),
+          "invalid header list")
+    # Token exchange need not send either field. If present, validate it just
+    # as strictly. Every other HTTP request and WS handshake needs both.
+    optional = row["path"] == TOKEN
+    ua, version = names.count("user-agent"), names.count("version")
+    check(ua <= 1 and version <= 1 and (optional or ua == version == 1),
+          "product headers")
+    check(all((k in row) == bool(ua) for k in ("client_version", "client_ua_sha256", "macos_client"))
+          and ("version" in row) == bool(version), "incomplete or unbound identity")
+    if ua:
+        check(row["client_version"] == VERSION and row.pop("macos_client") is mac,
+              "client platform or version")
+        hashed(row.pop("client_ua_sha256"))
+    if version:
+        check(row["version"] == VERSION, "protocol version")
+
+
 def transport(case, mode, mac):
     requests = lifecycle(case)
     tls = {t["connection"]: t["client_hello"] for t in case["tls"]}
@@ -185,13 +219,7 @@ def transport(case, mode, mac):
         row["connection"] = aliases[conn]
         hashed(row["headers_sha256"])
         if row["kind"] != "ws_message":
-            names = row["header_names"]
-            if row["path"] != TOKEN:
-                check(names.count("version") == names.count("user-agent") == 1 and
-                      row["version"] == row["client_version"] == VERSION, "product headers")
-            if "client_ua_sha256" in row:
-                hashed(row.pop("client_ua_sha256"))
-                check(row.pop("macos_client") is mac, "client platform")
+            check_product_headers(row, mac)
             if row["kind"] == "http_request" and mode == MODES[0]:
                 check(row["protocol"] == "HTTP/2.0" and "h2" in hello.get("alpn", []),
                       "missing HTTP/2")
@@ -217,7 +245,7 @@ CORE = {("http_request", "GET", MODELS_PATH): "models",
         ("ws_handshake", "GET", RESPONSES): "ws_upgrade",
         ("ws_message", "", ""): "ws_frame"}
 DRIVER = {"account_check", "user_settings", "plugins_installed", "plugins_suggested",
-          "plugins_featured", "analytics", "mcp_initialize"}
+          "plugins_featured", "analytics", "mcp_initialize", "statsig_bootstrap"}
 
 
 def record_order(case):
@@ -229,6 +257,15 @@ def record_order(case):
           "unclassified direct operation")
     expected = [CORE.get((r["kind"], r["method"], r["path"])) for r in case["requests"]]
     check([v for v in trace if v not in DRIVER] == expected, "unbound core request")
+    refresh = case["scenario"] in ("http_unauthorized_refresh", "ws_unauthorized_refresh")
+    positions = [i for i, v in enumerate(trace) if v == "statsig_bootstrap"]
+    check(len(positions) == 1 + int(refresh) and trace.count("refresh") == int(refresh),
+          "Statsig count or refresh ownership")
+    check(any(v in ("ws_upgrade", "responses") for v in trace) and
+          positions[0] < next(i for i, v in enumerate(trace) if v in ("ws_upgrade", "responses")),
+          "late Statsig startup")
+    if refresh:
+        check(positions[0] < trace.index("refresh") < positions[1], "Statsig refresh order")
     return trace
 
 
@@ -275,10 +312,30 @@ def compare_case(mac, linux, mode):
                 macos_records_sha256=mac["records_sha256"], linux_records_sha256=linux["records_sha256"])
 
 
+def check_linux_metadata(meta, mode):
+    # The independent Go recorder predates the two-transport matrix and its
+    # JSON decoder ignores new fields. Bind these before running that binary.
+    check(meta["recorder"] == "backend/tools/codexgolden" and meta["tls_mode"] == mode
+          and meta["codex_version"] == "codex-cli " + VERSION
+          and meta["source_commit"] == RELEASE_SOURCE and meta["models_sha256"] == RELEASE_MODELS
+          and meta["binary_sha256"] == LINUX_BINARY and meta["package_files_sha256"] == LINUX_PACKAGE,
+          "wrong Linux reference or package")
+    check(meta["strace_guard"] is True and meta["outbound_leaks"] in (None, [])
+          and meta["scenarios"] == CASES, "Linux network guard or scenario receipt")
+    check(not any(k.startswith(("candidate_", "gateway_", "rust_"))
+                  or k in ("go_evidence_sha256", "source_build_receipt_sha256") for k in meta),
+          "gateway or source-build evidence in direct capture")
+
+
 def linux_report(recorder, directory, mode, work, start):
     output = work / (mode + ".json")
     metadata = (directory / "meta.json").read_bytes()
-    timestamp = read_json(metadata)["recorded_at"]
+    meta = read_json(metadata)
+    check_linux_metadata(meta, mode)
+    check(sha((directory / "models.json").read_bytes()) == RELEASE_MODELS, "changed model catalog")
+    check(sorted(p.name for p in directory.glob("*.jsonl")) == sorted(n + ".jsonl" for n in CASES),
+          "unexpected Linux scenario files")
+    timestamp = meta["recorded_at"]
     recorded = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     check(recorded.tzinfo is not None and start <= int(recorded.timestamp()*1e9) <= time.time_ns(),
           "stale Linux direct reference")

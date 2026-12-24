@@ -104,7 +104,7 @@ func auxiliaryTestPeer(t *testing.T, outcome string) <-chan auxiliaryCall {
 				case "disconnect":
 					return
 				}
-				write('H', `{"v":1,"version":"0.177.3","status":200,"headers":[["content-type","application/json"]],"protocol":"HTTP/1.1","build":"codex-transport/0.1.0"}`)
+				write('H', `{"v":1,"version":"0.180.0","status":200,"headers":[["content-type","application/json"]],"protocol":"HTTP/1.1","build":"codex-transport/0.1.0"}`)
 				if outcome == "empty" {
 					write('D', `{}`)
 				} else {
@@ -154,7 +154,7 @@ func TestRustCodexAuxiliaryRefreshAndLogin(t *testing.T) {
 	require.Contains(t, call.body, `"grant_type":"refresh_token"`)
 	h := auxiliaryHeaders(call.query)
 	require.NotEmpty(t, h.Get("Originator"))
-	require.Contains(t, h.Get("User-Agent"), "0.177.3")
+	require.Contains(t, h.Get("User-Agent"), "0.180.0")
 	require.NotContains(t, h.Get("User-Agent"), "0.0.0")
 	require.Empty(t, h.Get("Version"))
 	require.Equal(t, []string{"zstd,gzip"}, h.Values("Accept-Encoding"))
@@ -165,9 +165,10 @@ func TestRustCodexAuxiliaryRefreshAndLogin(t *testing.T) {
 	login := takeAuxiliaryCall(t, calls)
 	require.NotEqual(t, call.query.Scope, login.query.Scope)
 	require.True(t, strings.HasPrefix(login.body, "grant_type=authorization_code&client_id="))
+	require.Empty(t, auxiliaryHeaders(login.query).Values("Version"))
 	require.Empty(t, auxiliaryHeaders(login.query).Get("Originator"))
 	require.Empty(t, auxiliaryHeaders(login.query).Get("User-Agent"))
-	require.Empty(t, auxiliaryHeaders(login.query).Values("Accept-Encoding"))
+	require.Equal(t, []string{"zstd,gzip"}, auxiliaryHeaders(login.query).Values("Accept-Encoding"))
 	require.Empty(t, calls)
 }
 
@@ -194,13 +195,17 @@ func TestRustCodexAuxiliaryQuotaAndScope(t *testing.T) {
 			call := takeAuxiliaryCall(t, calls)
 			h := auxiliaryHeaders(call.query)
 			require.Equal(t, "Bearer mock", h.Get("Authorization"))
-			require.Empty(t, h.Values("Accept-Encoding"))
-			require.Equal(t, "codex-tui/0.177.3 (Linux; x86_64)", h.Get("User-Agent"))
+			require.Empty(t, h.Values("Version"))
+			require.Empty(t, h.Values("Originator"))
+			require.Equal(t, []string{"zstd,gzip"}, h.Values("Accept-Encoding"))
+			require.Equal(t, "codex-tui/0.180.0 (Linux; x86_64)", h.Get("User-Agent"))
 			require.Equal(t, "codex-tui/0.0.0 (Linux; x86_64)", r.Header.Get("User-Agent"))
 			for _, field := range call.query.Headers {
 				require.NotEqual(t, "forbidden", field[1])
 			}
-			expected := sha256.Sum256([]byte(codexQuotaPoolKey(ctx, r.Header)))
+			effective := r.Header.Clone()
+			effective.Set("User-Agent", "codex-tui/0.180.0 (Linux; x86_64)")
+			expected := sha256.Sum256([]byte(codexQuotaPoolKey(ctx, effective)))
 			require.Equal(t, hex.EncodeToString(expected[:]), call.query.Scope)
 			if endpoint == "usage" {
 				require.NotEqual(t, previous, call.query.Scope)
@@ -218,8 +223,11 @@ func TestRustCodexAuxiliaryOAuthNoReplay(t *testing.T) {
 					auxiliaryTestRollout(t, `{"mode":"all"}`)
 					calls := auxiliaryTestPeer(t, mode)
 					var goCalls atomic.Int32
-					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-						goCalls.Add(1)
+					goHeaders := make(chan http.Header, 1)
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if goCalls.Add(1) == 1 {
+							goHeaders <- r.Header.Clone()
+						}
 						w.Header().Set("Content-Type", "application/json")
 						_, _ = io.WriteString(w, `{"access_token":"fallback"}`)
 					}))
@@ -232,12 +240,16 @@ func TestRustCodexAuxiliaryOAuthNoReplay(t *testing.T) {
 					} else {
 						token, err = svc.RefreshToken(auxiliaryTestContext(t, 101), "mock", "")
 					}
-					_ = takeAuxiliaryCall(t, calls)
+					rustHeaders := auxiliaryHeaders(takeAuxiliaryCall(t, calls).query)
 					require.Empty(t, calls)
 					if mode == "unsent" {
 						require.NoError(t, err)
 						require.Equal(t, "fallback", token.AccessToken)
 						require.EqualValues(t, 1, goCalls.Load())
+						got := <-goHeaders
+						for _, name := range []string{"User-Agent", "Originator", "Version"} {
+							require.Equal(t, rustHeaders.Values(name), got.Values(name), name)
+						}
 					} else {
 						require.ErrorIs(t, err, service.ErrCodexOAuthDeliveryUnknown)
 						require.Zero(t, goCalls.Load())
@@ -252,8 +264,11 @@ func TestRustCodexAuxiliaryExclusions(t *testing.T) {
 	auxiliaryTestRollout(t, `{"mode":"selected","accounts":[11]}`)
 	calls := auxiliaryTestPeer(t, "ok")
 	var goCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		goCalls.Add(1)
+	seen := make(chan http.Header, 6)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if goCalls.Add(1) <= 6 {
+			seen <- r.Header.Clone()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"access_token":"old"}`)
 	}))
@@ -261,20 +276,38 @@ func TestRustCodexAuxiliaryExclusions(t *testing.T) {
 	svc := &openaiOAuthService{tokenURL: upstream.URL + "/oauth/token"}
 	_, err := svc.ExchangeCode(t.Context(), "test-code", "test-verifier", "", "", "")
 	require.NoError(t, err)
-	_, err = svc.RefreshToken(auxiliaryTestContext(t, 12), "mock", "")
+	const legacy = "codex_exec/0.166.0 (Mac OS X 14.0; arm64) iTerm (codex_exec; 0.166.0)"
+	const pinned = "codex_exec/0.180.0 (Mac OS X 14.0; arm64) iTerm (codex_exec; 0.180.0)"
+	device := func(ctx context.Context) context.Context { return openai.WithCodexClientUserAgent(ctx, legacy) }
+	// Ordinary OAuth is pinned even outside the Rust rollout. An account
+	// ID alone or a different OAuth client must retain the original UA.
+	_, err = svc.RefreshToken(device(auxiliaryTestContext(t, 12)), "mock", "")
 	require.NoError(t, err)
-	_, err = svc.RefreshToken(openai.WithCodexAuthAccount(t.Context(), 11), "mock", "")
+	_, err = svc.RefreshToken(device(openai.WithCodexAuthAccount(t.Context(), 11)), "mock", "")
 	require.NoError(t, err)
-	_, err = svc.RefreshTokenWithClientID(auxiliaryTestContext(t, 11), "mock", "", "unrelated")
+	_, err = svc.RefreshTokenWithClientID(device(auxiliaryTestContext(t, 11)), "mock", "", "unrelated")
 	require.NoError(t, err)
 	client, err := newCodexDeviceReqClient("", 3*time.Second)
 	require.NoError(t, err)
 	_, err = client.R().SetContext(auxiliaryTestContext(t, 11)).Post(upstream.URL + "/backend-api/wham/rate-limit-reset-credits/consume")
 	require.NoError(t, err)
-	_, err = client.R().SetContext(auxiliaryTestContext(t, 11)).Get(upstream.URL + "/backend-api/accounts/check")
+	_, err = client.R().SetContext(auxiliaryTestContext(t, 11)).SetHeader("User-Agent", legacy).Get(upstream.URL + "/backend-api/accounts/check")
 	require.NoError(t, err)
 	require.Empty(t, calls)
 	require.EqualValues(t, 6, goCalls.Load())
+	require.Len(t, seen, 6)
+	login := <-seen
+	for _, name := range []string{"User-Agent", "Originator", "Version"} {
+		require.Empty(t, login.Values(name), name)
+	}
+	for _, want := range []string{pinned, legacy, legacy} {
+		h := <-seen
+		require.Equal(t, []string{want}, h.Values("User-Agent"))
+		require.Equal(t, []string{"codex_exec"}, h.Values("Originator"))
+		require.Empty(t, h.Values("Version"))
+	}
+	require.Empty(t, (<-seen).Values("Version"), "redemption omits the version header")
+	require.Equal(t, []string{legacy}, (<-seen).Values("User-Agent"), "web calls retain their own identity")
 }
 
 func TestRustCodexAuxiliaryAdminRefreshImport(t *testing.T) {
@@ -292,8 +325,11 @@ func TestRustCodexAuxiliaryAdminRefreshImport(t *testing.T) {
 			auxiliaryTestRollout(t, tc.policy)
 			calls := auxiliaryTestPeer(t, "ok")
 			var goCalls atomic.Int32
+			seen := make(chan http.Header, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				goCalls.Add(1)
+				if goCalls.Add(1) == 1 {
+					seen <- r.Header.Clone()
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"access_token":"go"}`)
 			}))
@@ -306,8 +342,10 @@ func TestRustCodexAuxiliaryAdminRefreshImport(t *testing.T) {
 			svc := &openaiOAuthService{tokenURL: server.URL + "/oauth/token"}
 			token, err := svc.RefreshTokenWithClientID(ctx, "synthetic", "", tc.client)
 			require.NoError(t, err)
+			var headers http.Header
 			if tc.rust {
 				call := takeAuxiliaryCall(t, calls)
+				headers = auxiliaryHeaders(call.query)
 				require.Equal(t, "synthetic", token.AccessToken)
 				require.Equal(t, []string{"zstd,gzip"}, auxiliaryHeaders(call.query).Values("Accept-Encoding"))
 				require.Equal(t, [2]string{"accept-encoding", "zstd,gzip"}, call.query.Headers[len(call.query.Headers)-1])
@@ -315,7 +353,15 @@ func TestRustCodexAuxiliaryAdminRefreshImport(t *testing.T) {
 			} else {
 				require.Equal(t, "go", token.AccessToken)
 				require.EqualValues(t, 1, goCalls.Load())
+				headers = <-seen
 			}
+			wantUA, origin := service.CodexCanonicalAuthIdentity()
+			if tc.marked && tc.client == openai.ClientID {
+				wantUA = openai.SetCodexUserAgentVersion(wantUA, "0.180.0")
+			}
+			require.Equal(t, []string{wantUA}, headers.Values("User-Agent"))
+			require.Equal(t, []string{origin}, headers.Values("Originator"))
+			require.Empty(t, headers.Values("Version"))
 			require.Empty(t, calls)
 		})
 	}

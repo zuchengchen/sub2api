@@ -7,6 +7,53 @@ It does not exercise deployed authentication middleware, scheduling, database
 persistence, or real model answers. The checked-in 0.164.0 fixtures remain
 historical verifier regression data; they are not a current acceptance baseline.
 
+## Linux 0.180.0 verification
+
+The release matrix requires the official Linux x86_64 musl package for
+`rust-v0.180.0` at `cc8ab2ea5654c15673ca3095fee461c88429a0c3`.
+Verify the release archive and package contents independently before recording.
+The recorder also checks the CLI, companion tools, package manifest and model
+catalog against the release digests. Use a private environment with only
+loopback networking and the trust configuration described below. For each
+trust environment create one new six-scenario Linux direct reference and run
+the following four candidates from `backend/`. The existing system root and
+custom CA requirements apply separately. The Mac direct captures run elsewhere.
+
+```bash
+set -euo pipefail
+export REF_CODEX_VERSION=0.180.0
+export REF_CODEX_COMMIT=cc8ab2ea5654c15673ca3095fee461c88429a0c3
+export CODEX_TRAFFIC_REFERENCE_BIN="$REF_CODEX_BIN"
+export CODEX_TRAFFIC_REFERENCE_DIR="$EGRESS_RUN_DIR/$EGRESS_PROFILE/reference"
+go run ./tools/codexgolden -codex "$REF_CODEX_BIN" \
+  -out "$CODEX_TRAFFIC_REFERENCE_DIR" -expect-version "$REF_CODEX_VERSION" \
+  -source-commit "$REF_CODEX_COMMIT" -models-json "$REF_CODEX_MODELS"
+export SUB2API_CODEX_RUST_TEST_BIN="$VERIFIED_RUST_BIN"
+export SUB2API_CODEX_RUST_TEST_SHA256="$VERIFIED_RUST_SHA256"
+for transport in go rust; do
+  for mode in passthrough ctx_pool; do
+    export CODEX_TRAFFIC_TRANSPORT="$transport" CODEX_TRAFFIC_INGRESS_MODE="$mode"
+    export CODEX_TRAFFIC_CANDIDATE_DIR="$EGRESS_RUN_DIR/$EGRESS_PROFILE/$transport-$mode"
+    go test -json -count=1 -p 2 -tags=embed -timeout=20m \
+      -run '^TestCodexOAuthTrafficAcceptance$' ./internal/service
+    go run ./tools/codexgolden compare -golden "$CODEX_TRAFFIC_REFERENCE_DIR" \
+      -candidate "$CODEX_TRAFFIC_CANDIDATE_DIR" -v
+  done
+done
+```
+
+Use a new candidate directory per combination. Save the commands, outputs,
+statuses and `acceptance.json` for each run. Check the exact transport,
+ingress, trust setting, six scenarios and candidate/reference metadata
+digests. The Go proof binds the running gateway executable to each observed
+CONNECT socket and raw trace, with Go request counters and Rust disabled.
+The Rust proof checks a separate worker executable, private IPC, actual
+connections and request accounting. A different transport cannot stand in
+for a missing result. Keep the historical reference instructions below
+for verifier regression only. Unset the test variables before other suites.
+
+## Historical recordings
+
 Acquire and verify one official stable release, or build one fixed official source
 commit with its locked toolchain, before recording. Keep the exact
 release tag, dereferenced source commit, downloaded package SHA-256, executable

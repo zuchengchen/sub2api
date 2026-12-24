@@ -1,38 +1,59 @@
-# 官方 Codex 0.177.3 跨平台直连对照
+# Codex CLI 0.180.0 官方 macOS 与 Linux 直连对照
 
-本目录只在合成回环测试环境使用。它检查官方客户端之间的兼容性。Linux 网关两种入口、Rust 请求证据、故障注入、性能和生产观察分别验收。
+本目录用于本次两种信任环境、六个场景的 12 对直连比较。Mac 和 Linux 各产生 12 个独立场景结果。另按[网关验收说明](../README.md)完成 Go 和 Rust 各两种入口共 48 个候选场景。三组结果合计 72 项，直连对照不能替代候选、性能、计费、生产或回滚验收。只在隔离的回环模拟服务上使用合成输入和合成授权，不向真实账号发请求。
 
-## 测试分支与产物
+## 发行来源
 
-专用测试分支 `feature/codex-01773-macos-reference` 以 `47df5bcb86691022a143cdfffa45ecbec289ac59` 为基线。以下六个文件是相对基线的完整差异。其中 `fakeupstream.go` 还检查 HTTP/1.1 的最后一个空分块是否完整写出，避免把截断的 SSE 计为成功。其余录制器源码、`backend/go.mod` 和 `backend/go.sum` 保持基线版本。
+固定[官方 0.180.0 发行版](https://github.com/openai/codex/releases/tag/rust-v0.180.0)。独立核实 Git 标签对象、指向的提交、发行 API 中的资产摘要和实际下载的文件。保留对应提交的 `codex-rs/models-manager/models.json`，使用完整平台包，避免只核对 CLI 主程序而遗漏伴随工具。
 
-- `.github/workflows/codex-macos-01773.yml`
-- `backend/tools/codexgolden/fakeupstream.go`
+| 输入 | 固定标识或 SHA-256 |
+| --- | --- |
+| `rust-v0.180.0` 标签对象 | `3faccb326e929ab5f813ba00237b1b598b3fc618` |
+| 源码提交 | `cc8ab2ea5654c15673ca3095fee461c88429a0c3` |
+| 模型目录 | `46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb` |
+| `codex-package-aarch64-apple-darwin.tar.gz` | `5f97f7d00c22de7823bfd2da5561a0f76c444749b7b0917fd6ffaa33831934b1` |
+| `codex-package-x86_64-apple-darwin.tar.gz` | `e3f772f590c2faf3bfee44c96b3c24f6491cc5b142356a32a567110afede27de` |
+| `codex-package-x86_64-unknown-linux-musl.tar.zst` | `dcc97abc0a36f577c9705f9906e3fdfb041561389dacf1e1ed18e3f09f0128a1` |
+
+Mac 使用实际运行器架构对应的包。录制器核验包内全部常规文件、版本、目标、入口和伴随工具，记录器和比较器分别核对摘要。Linux 直连要求产品录制器生成的 `package_files_sha256`，绑定 `transport_matrix.go` 中六个运行文件的有序清单，包括 `bin/codex-exec-server`。该字段和整个压缩包的摘要分别核验。归档包、伴随程序、源码构建和旧样本不能混用。
+
+## 专用测试分支
+
+专用分支为 `origin/feature/codex-01800-macos-reference`，基线为 `335f7e2b3d119dd49b9ffc089469a129eba0153c`。初始录制提交为 `f8ab0bdc8d36bedc75ea1489919cca5af3de0299`。该提交相对基线仅增加五个文件。
+
+- `.github/workflows/codex-macos-01800.yml`
 - `backend/tools/codexgolden/mac_record_test.go`
 - `backend/tools/codexgolden/macos/build.sh`
 - `backend/tools/codexgolden/macos/capture.py`
 - `backend/tools/codexgolden/macos/preflight.py`
 
-工作流只接收指定仓库及分支的 push，要求 GitHub 托管的 macos-15 非 root 运行器，仓库令牌只读，checkout 不持久化令牌。下载阶段以官方 rust-v0.177.3 的 tag 对象、提交、发行包摘要、包内完整常规文件清单及 models.json 摘要校核来源，按实际运行架构选包。录制器显式选择公共模拟服务和合法性检查，单独编译，不加载网关。macOS 上没有 strace 验收。
+工作流只接受指定仓库和分支的 push。要求 GitHub 托管的 macOS 15 临时非 root 运行器、仓库令牌只读、checkout 不持久化凭据。下载和录制分离。直接构建独立录制器，不加载网关。隔离 HOME 和合成身份。macOS 端通过 sandbox-exec 限定 CLI 只能访问本次回环模拟服务与本地拒绝代理，检查允许端口、拒绝端口和嵌套工具沙箱。
 
-录制阶段使用隔离 HOME 和合成授权。官方 CLI 进程受到 sandbox-exec 约束，IP 出站只允许当次临时模拟服务和本地拒绝代理的回环端口。启动前检查允许端口、拒绝端口和工具嵌套沙箱。自定义 CA 模式只把证书交给测试 CLI，系统信任模式只在临时运行器的用户域加入临时钥匙串和短期 CA。核对显式链、添加前的拒绝、添加后的通过以及清理后的拒绝，恢复临时运行器的用户钥匙串搜索列表。任何一步失败即停止，不提权、不改系统钥匙串、不切换信任方式，不改生产主机。
+自定义 CA 仅传给测试 CLI。系统信任使用临时运行器的用户级临时钥匙串，验证显式证书链、添加前拒绝、添加后通过、清理后拒绝及搜索列表恢复。禁止修改主机或系统信任库、提权或切换验证方式绕开失败。
 
-每种信任环境各跑六个场景。只有两组都完成，包括对应 Go 测试的完整退出记录，才生成单份 `macos-reference.json`。文件包含来源和版本、选用架构和系统、时间与任务身份、包内各文件摘要、两份测试回执及按请求的脱敏结构。不会上传原始请求、授权、响应内容、私钥、CA、环境文件、日志或者原始 ClientHello。CI 产物名为 `codex-macos-reference-<run>-<attempt>`，保留七天。原始样本随运行器销毁。
+采样 ID 校验补充提交为 `040b5b10ff1fb98d142b2e468d70b242d2789679`，只修改 `normalize.go` 和 `normalize_semantics_test.go`。采样 ID 仅在 0.180.0 生成请求的内嵌元数据中按合法 UUIDv4 映射，保留重试关联、来源与用户内容。
 
-从 GitHub 成功运行记录独立核对仓库、分支、提交、任务 ID、尝试号、系统与架构、产物 ID 和归档摘要。解包后以任务日志中的 `Reference SHA-256` 核对 JSON 文件。归档与 JSON 是两个不同的摘要。无运行记录、运行失败、证据过期、权限不符或任一条件缺失均不能通过。
+启动请求校验提交为 `c2b16f6654268a1b296409df725867487abc89a9`。下方校准锁定此提交的树。官方 CLI 在启动时向模拟上游读取一次 Statsig 配置，直接处理 401 的两个场景在刷新后各再读取一次。保留原始顺序并按发起者核验，网关不得代发。
 
-## 本地离线校准
+在 [GitHub Actions](https://github.com/zuchengchen/sub2api/actions) 独立核对实际运行记录。仓库通用权限显示启用也可能存在 fork 暂停提示。推送成功、零运行、排队中、交叉编译成功都无法证明真实 Mac 已执行。没有成功运行和完整样本时暂停合入。
 
-在独立目录还原推送给 GitHub 的录制器，并仅复制离线校对代码。录制器与网关源码分别固定，防止候选实现影响官方参考。使用固定 Go 1.27.5、已经准备好的依赖和 Python 3。指定私有临时目录，路径使用绝对路径。以下 `CALIBRATION` 是包括 `ws_initial.jsonl` 及 `raw/ws_initial-ws-connections.json` 的本次 Linux 系统根合成样本目录，`PACKAGE_REPORT` 是本次独立核验的两个 macOS 包清单。
+核实仓库、工作流文件、事件、分支、提交、运行 ID、尝试号、运行器系统与架构、所有步骤的完成状态以及产物 ID 和有效期。产物名为 `codex-macos-reference-<run>-<attempt>`，保留七天。独立校验下载归档摘要。只允许解出本次唯一的脱敏 `macos-reference.json`，再以同一成功尝试日志的 `Reference SHA-256` 校验 JSON。不要用文件自行计算的摘要充当预期值。禁止公开原始请求、令牌、日志、证书、私钥或原始 ClientHello。
+
+## 在独立目录还原与校准
+
+从产品工作树根目录执行。使用已验证的 Go 1.27.5、对应离线依赖、Python 3.10 以上版本和绝对路径。下列 `REVISION` 取自已核实的成功运行。没有真实运行时也可用启动请求校验提交做本地校准，结果仅供诊断。若重试提交改变了录制源码或工作流，须复核并更新独立基准，不能直接放宽树校验。
+
+`PACKAGE_REPORT` 是本次独立下载核验的 Mac 包清单 JSON。其 `verified_without_execution` 数组首项包含 `metadata`、`sha256` 和 `files`，分别为包内 codex-package.json 对象、压缩包 SHA-256 和相对文件名到 SHA-256 的完整映射。两个 Linux 目录分别取本次系统信任和自定义 CA 的官方直连结果，均应包含原始 WS 侧录、模型目录、六个场景、完整网络跟踪和元数据。
 
 ```bash
 set -euo pipefail
 umask 077
 export GOPROXY=off GOTOOLCHAIN=local GOTELEMETRY=off
 tools=backend/tools/codexgolden/macos
-REVISION=30f2097355f20ada4839e29d3227684a14132a61
-git fetch origin refs/heads/feature/codex-01773-macos-reference
-test "$(git rev-parse FETCH_HEAD)" = "$REVISION"
+PRIVATE_TMP=$(mktemp -d)
+git fetch origin refs/heads/feature/codex-01800-macos-reference
+git merge-base --is-ancestor "$REVISION" FETCH_HEAD
+test "$(git rev-parse "$REVISION^{tree}")" = 7d0da37f39c9dd20ca6d5be486890cf7e1661e5f
 mkdir "$PRIVATE_TMP/direct"
 git archive "$REVISION" backend/go.mod backend/go.sum backend/tools/codexgolden |
   tar -xf - -C "$PRIVATE_TMP/direct"
@@ -40,16 +61,20 @@ cp "$tools/compare.py" "$tools/test_compare.py" "$PRIVATE_TMP/direct/$tools/"
 cd "$PRIVATE_TMP/direct"
 bash "$tools/build.sh" "$PRIVATE_TMP/recorder"
 python3 -I -B "$tools/test_compare.py" \
-  --recorder "$PRIVATE_TMP/recorder" \
-  --reference "$CALIBRATION" \
-  --packages "$PACKAGE_REPORT"
+  --recorder "$PRIVATE_TMP/recorder" --packages "$PACKAGE_REPORT" \
+  --reference "$LINUX_SYSTEM_REFERENCE" --mode system_roots_namespace
+python3 -I -B "$tools/test_compare.py" \
+  --recorder "$PRIVATE_TMP/recorder" --packages "$PACKAGE_REPORT" \
+  --reference "$LINUX_CUSTOM_REFERENCE" --mode custom_ca_rustls_h2
 ```
 
-用自定义 CA 的独立样本作为 CALIBRATION 并加上参数 `--mode custom_ca_rustls_h2` 再校准一次。校准按真实合成样本建立正例，并在私有副本上注入 403、删帧、版本漂移、重复字段、侧录截断和异常终态。另检验多行、转义键、续行、重复测试结果、伪运行身份、日历与权限变化、模型读取顺序和压缩体长度。测试中构造的内存对象和单场景投影均无验收效力。
+产品树只提供离线校对代码。测试分支的 `capture.py`、`preflight.py`、Go 源码和构建脚本均取自上面核实的录制提交。不要在产品源码目录直接加载缺少对应文件的比较器，也不要混用测试分支自带的旧版比较器。
+
+两轮校准均须真实执行全部用例。用同版直连数据校准版本漂移、错误身份、403、删帧、重复字段、截断、错序、日历与权限变化、伪 CI 身份、压缩帧长度和来源不符。校准过程的内存对象及单场景投影不能作为验收样本。
 
 ## 两种信任环境的跨平台比较
 
-从首次正式录制之前的本次任务 UTC 时间记录取得 `NOT_BEFORE_NS`。分别完成同版 Linux 直连与完整网关测试，保存两份独立的 Linux 官方直连参考目录。检查 linux/amd64、官方二进制、源码、模型、六场景、CLI 版本、原始 WS 侧录摘要、网络跟踪和完整响应证据。保留原始证据以供本地复核。
+沿用上面的独立目录。将 `NOT_BEFORE_NS` 设为首次正式录制前记录的本次 UTC 纳秒时间，勿从产物倒推。Linux 录制时间为整秒，记录时间边界后应在下一完整秒或之后开始录制。核实 `RUN_ID` 为工作流运行 ID，`RUN_ATTEMPT` 为实际成功尝试号。比较器只接受未使用的输出路径。
 
 ```bash
 python3 -I -B "$tools/compare.py" \
@@ -61,10 +86,8 @@ python3 -I -B "$tools/compare.py" \
   --output "$PRIVATE_TMP/cross-platform.json"
 ```
 
-比较器按信任模式和场景一一对应。它要求模型读取次数、请求方法和目标、客户端和协议版本、报头顺序及归一化后的值、连接复用和请求索引、HTTP 版本及 H2 参数、WS 握手和帧顺序、输入和工具回传、续接、压缩、授权恢复及响应事件和终态相同。WS 401 可观察到成功升级后先预热或直接首轮两种路径，两侧必须匹配。其余 WS 场景均要求预热。
+核实退出码为零，报告属于本次运行，两种信任环境各有六个完整且一一匹配的场景。检查客户端和版本头、报头顺序、模型读取、HTTP 版本和 H2 参数、WS 握手及帧顺序、工具输入与返回、授权恢复、压缩、续接、终态和关闭。WS 401 成功升级后可能预热或直接进入首轮，两端必须匹配。其他 WS 场景仍须预热。授权令牌端点允许按实测省略版本和 UA，各字段出现时均须有一致证据。
 
-已限定的变量包括独立冷启动模型请求的到达先后、真实 UA 中的平台及架构、固定合成提示之前由 CLI 生成的环境日期及时区、连接绝对编号、已有规范化器按具体字段识别的时钟与动态标识、压缩帧字节长度。权限文本、工具内容和普通输入保持逐项校核。任何无法解释的协议差异均会停止比较。只有全部 12 对通过才以独占创建写入结果。
+仅允许独立冷启动模型请求的先后、UA 中的平台及架构、固定合成提示前 CLI 生成的日期及时区、连接绝对编号、按字段识别的时钟与动态标识、压缩帧字节长度等已限定变化。权限文本、工具内容和用户输入逐项核查。对辅助请求数量和顺序差异逐项复核。未知请求、缺失或矛盾证据均不能通过。
 
-TLS 参数按实际连接另列差异字段与双方摘要，差异需要结合官方源码、真实平台、协商记录以及 Linux 候选证据逐项复核。结果中的 `transport_review_required` 始终为真。该结果只说明两组官方客户端的业务协议对照，不能代替 TLS 复核、Linux 候选验收或发布审批。
-
-比较器逐行检查原始 JSONL 的行尾、序号和请求类型。报告里的 `record_order` 包含驱动程序的辅助请求。两侧非核心请求数量或顺序有差异时，必须核查原因。未知请求、丢帧、重复行、调换顺序和文件截断均阻止通过。
+报告始终保留 `transport_review_required`。核实每条连接的 TLS 与 ALPN 观察、差异字段及摘要，再结合官方源码、两条网关实际连接和 HTTP/2 帧证据记录影响。直连结果只证明本次比较范围。任何未解释差异都应暂停合入。

@@ -171,12 +171,25 @@ func readGatewayModeEvidence(dir, scenario string, meta captureMetadata) error {
 	for _, row := range rows {
 		records = append(records, row)
 	}
-	if meta.Version == rustReleaseCLI {
+	if meta.Version == matrixCLI {
+		var requested struct {
+			Transport string `json:"candidate_transport"`
+		}
+		if err := json.Unmarshal(data, &requested); err != nil || requested.Transport != meta.GatewayTransport {
+			return errors.New("candidate transport mismatch")
+		}
+		if meta.GatewayTransport == "go" {
+			if err := validateRecordedGo(dir, scenario, meta); err != nil {
+				return err
+			}
+		}
+	}
+	if meta.isRustGateway() {
 		if err := validateRecordedRust(dir, scenario, meta); err != nil {
 			return err
 		}
 	}
-	if meta.SourceBuildReceiptHash != "" || meta.Version == rustReleaseCLI {
+	if meta.requiresReleaseChecks() {
 		if err := validateGatewaySourcePreconnect(scenario, provenance.Observations, provenance.Routes, records); err != nil {
 			return err
 		}

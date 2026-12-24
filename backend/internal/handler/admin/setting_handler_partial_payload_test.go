@@ -3,13 +3,16 @@
 package admin
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +79,39 @@ func TestUpdateSettingsWritesClaudeCodeVersionSettingsWhenSent(t *testing.T) {
 
 	require.Equal(t, claude.CLICurrentVersion, repo.values[service.SettingKeyClaudeCodeClientVersion])
 	require.Equal(t, "false", repo.values[service.SettingKeyClaudeCodeVersionAutoSyncEnabled])
+}
+
+func TestCodexOAuthPinnedVersionIsReadOnlyWithoutMonitoring(t *testing.T) {
+	h, repo := newStepUpSwitchTestHandler(t, map[string]string{
+		service.SettingKeyOpenAICodexClientVersion:          "0.177.3",
+		service.SettingKeyOpenAICodexClientVersionSynced:    "0.166.0",
+		service.SettingKeyOpenAICodexVersionAutoSyncEnabled: "true",
+	})
+	check := func(rec *httptest.ResponseRecorder, configured string) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, rec.Code)
+		var body struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+		require.Equal(t, "0.180.0", body.Data["openai_codex_oauth_pinned_version"])
+		require.Equal(t, configured, body.Data["openai_codex_client_version"])
+		require.Equal(t, "0.166.0", body.Data["openai_codex_client_version_synced"])
+		require.Equal(t, true, body.Data["openai_codex_version_auto_sync_enabled"])
+		require.NotContains(t, body.Data, "codex_transport")
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/admin/settings", nil)
+	h.GetSettings(c)
+	check(rec, "0.177.3")
+	check(doUpdateSettings(t, h, map[string]any{
+		"openai_codex_client_version":       "0.164.0",
+		"openai_codex_oauth_pinned_version": "9.9.9",
+	}, nil), "0.164.0")
+	require.NotContains(t, repo.values, "openai_codex_oauth_pinned_version")
+	require.Equal(t, "0.164.0", repo.values[service.SettingKeyOpenAICodexClientVersion])
+	require.Equal(t, "0.166.0", repo.values[service.SettingKeyOpenAICodexClientVersionSynced])
 }
 
 // A full payload keeps whole-document semantics: fields explicitly set to their

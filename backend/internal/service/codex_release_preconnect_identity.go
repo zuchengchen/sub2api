@@ -8,10 +8,10 @@ import (
 // Scope this speculative handshake hint to the pinned official exec shape.
 // Do not reuse this predicate for authorization, generic identity preservation,
 // the source-build version exception, authentication or minimum-version policy.
-var codex1773ExecUA = regexp.MustCompile(`^codex_exec/0[.]177[.]3 \([^();]+; [a-zA-Z0-9_+-]+\) xterm-256color \(codex_exec; 0[.]177[.]3\)$`)
+var codexPreconnectExecUA = regexp.MustCompile(`^codex_exec/(0[.]177[.]3|0[.]180[.]0) \([^();]+; [a-zA-Z0-9_+-]+\) xterm-256color \(codex_exec; (0[.]177[.]3|0[.]180[.]0)\)$`)
 
-func codex1773PreconnectIdentity(h http.Header) bool {
-	if len(h.Values("Version")) != 1 || h.Get("Version") != "0.177.3" ||
+func codexReleasePreconnectIdentity(h http.Header) bool {
+	if len(h.Values("Version")) != 1 ||
 		len(h.Values("Originator")) != 1 || h.Get("Originator") != "codex_exec" ||
 		len(h.Values("User-Agent")) != 1 {
 		return false
@@ -25,5 +25,6 @@ func codex1773PreconnectIdentity(h http.Header) bool {
 			return false
 		}
 	}
-	return codex1773ExecUA.MatchString(ua)
+	parts := codexPreconnectExecUA.FindStringSubmatch(ua)
+	return len(parts) == 3 && parts[1] == h.Get("Version") && parts[1] == parts[2]
 }

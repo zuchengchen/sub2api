@@ -314,6 +314,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 	applyCodexAlphaSearchWireProfile(c, account, req.Header, alphaBody)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	if s.usesPinnedCodexProfile(account) {
+		PinCodexVersion(req.Header)
+	}
 	return req, nil
 }
 
@@ -456,6 +459,9 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	stripOpenAIAlphaSearchResponsesHeaders(req.Header)
+	if s.usesPinnedCodexProfile(account) {
+		PinCodexVersion(req.Header)
+	}
 	return req, nil
 }
 

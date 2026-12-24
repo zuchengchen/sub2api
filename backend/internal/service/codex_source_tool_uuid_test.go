@@ -71,24 +71,36 @@ func TestCodexSourceToolUUIDsScope(t *testing.T) {
 }
 
 func TestCodexSourceToolUUIDsHTTP(t *testing.T) {
+	codexSourceTestState(t)
 	for _, pass := range []bool{false, true} {
 		for _, source := range []bool{false, true} {
 			t.Run(fmt.Sprintf("passthrough=%t/source=%t", pass, source), func(t *testing.T) {
-				upstream := &httpUpstreamRecorder{resp: diagnosticContinuationSSE("resp_tools", "[]")}
-				svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, tiboRouteDisabled: true}
-				account := newOpenAIOAuthNamespaceTestAccount()
-				account.Extra["openai_passthrough"] = pass
-				version, want := "0.0.0", sourceDeclarationID
-				if !source {
-					version, want = "0.166.0", strings.ReplaceAll(want, "-", "")
+				version := "0.166.0"
+				if source {
+					version = "0.0.0"
 				}
-				c := codexSourceTestContext(strings.ReplaceAll(codexSourceTestUA, "0.0.0", version), "codex_cli_rs", version)
-				body := []byte(`{"model":"gpt-6.1-sol","instructions":"test","stream":true,"store":false,` + sourceDeclarationInput + `}`)
-				_, err := svc.Forward(context.Background(), c, account, body)
-				require.NoError(t, err)
-				require.Len(t, upstream.requests, 1)
-				requireSourceDeclaration(t, upstream.lastBody, want)
-				requireSourceDeclaration(t, body, sourceDeclarationID)
+				check := func(account *Account, want, wireVersion string) {
+					t.Helper()
+					upstream := &httpUpstreamRecorder{resp: diagnosticContinuationSSE("resp_tools", "[]")}
+					svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, tiboRouteDisabled: true}
+					account.Extra["openai_passthrough"] = pass
+					c := codexSourceTestContext(strings.ReplaceAll(codexSourceTestUA, "0.0.0", version), "codex_cli_rs", version)
+					body := []byte(`{"model":"gpt-6.1-sol","instructions":"test","stream":true,"store":false,` + sourceDeclarationInput + `}`)
+					_, err := svc.Forward(context.Background(), c, account, body)
+					require.NoError(t, err)
+					require.Len(t, upstream.requests, 1)
+					requireSourceDeclaration(t, upstream.lastBody, want)
+					requireSourceDeclaration(t, body, sourceDeclarationID)
+					require.Equal(t, wireVersion, upstream.lastReq.Header.Get("Version"))
+				}
+				legacy := newOpenAIOAuthNamespaceTestAccount()
+				useCodexTestCustomRegistration(t, legacy)
+				want := sourceDeclarationID
+				if !source {
+					want = strings.ReplaceAll(want, "-", "")
+				}
+				check(legacy, want, version)
+				check(newOpenAIOAuthNamespaceTestAccount(), sourceDeclarationID, "0.180.0")
 			})
 		}
 	}

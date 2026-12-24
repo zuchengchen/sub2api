@@ -15,7 +15,7 @@ pub const BUILD: &str = match option_env!("SUB2API_CODEX_RUST_BUILD") {
     Some(value) => value,
     None => concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")),
 };
-pub const VERSION: &str = "0.177.3";
+pub const VERSION: &str = "0.180.0";
 const IPC_VERSION: u8 = 1;
 pub const MAX_REQUEST: usize = 128 << 20;
 pub const MAX_RESPONSE_WS: usize = 16 << 20;

@@ -1722,6 +1722,28 @@ func (d *decompressedBody) Close() error {
 	return d.closer.Close()
 }
 
+const codexReleaseAcceptEncoding = "zstd,gzip"
+
+// The 0.180.0 HTTP client enables zstd and gzip. Its locked tower-http
+// 0.6.8 inserts the field only if absent, including for Range requests.
+// Append to wire headers so Live snapshots and WS upgrades stay untouched.
+func appendCodexReleaseEncoding(ordered []codexwire.HeaderKV) []codexwire.HeaderKV {
+	for _, field := range ordered {
+		if strings.EqualFold(field.Name, "accept-encoding") {
+			return ordered
+		}
+	}
+	return append(ordered, codexwire.HeaderKV{Name: "accept-encoding", Value: codexReleaseAcceptEncoding})
+}
+
+func codexBusinessHTTPHeaders(req *http.Request) []codexwire.HeaderKV {
+	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
+	if service.CodexHTTPReleaseEligible(req) {
+		return appendCodexReleaseEncoding(ordered)
+	}
+	return appendCodexResponseEncoding(req, ordered)
+}
+
 // The 90404dfbbc reqwest client advertises its response decoders after
 // application headers, before hyper adds framing. Both raw HTTP transports
 // and the OAuth device transport decode these codings in decompressResponseBody.
@@ -1755,10 +1777,7 @@ func (s *httpUpstreamService) doRustCodexHTTP(req *http.Request, proxy string, d
 		return nil, err
 	}
 	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
-	headers := service.CodexTransportHeaders(ordered)
-	if req.Header.Get("Range") == "" && req.Header.Get("Accept-Encoding") == "" {
-		headers = append(headers, [2]string{"accept-encoding", "zstd,gzip"})
-	}
+	headers := service.CodexTransportHeaders(appendCodexReleaseEncoding(ordered))
 	timeout := defaultResponseHeaderTimeout
 	if service.HTTPUpstreamProfileFromContext(req.Context()) == service.HTTPUpstreamProfileOpenAI {
 		timeout = 0
@@ -1806,8 +1825,7 @@ func (s *httpUpstreamService) doCodexH1Uncontrolled(req *http.Request, proxyURL 
 	if err != nil {
 		return nil, err
 	}
-	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
-	ordered = appendCodexResponseEncoding(req, ordered)
+	ordered := codexBusinessHTTPHeaders(req)
 	filtered := ordered[:0]
 	for _, kv := range ordered {
 		// Framing headers are written by the transport after the user headers.
@@ -1894,8 +1912,7 @@ func (s *httpUpstreamService) doCodexH2Uncontrolled(req *http.Request, proxyURL 
 			req.Body = io.NopCloser(bytes.NewReader(body))
 		}
 	}
-	ordered := codexwire.OrderCodexHTTPHeadersForPath(req.URL.Path, req.Header)
-	ordered = appendCodexResponseEncoding(req, ordered)
+	ordered := codexBusinessHTTPHeaders(req)
 	// Framing headers are owned by the transport; content-length is emitted
 	// from the actual body length (skip_value_index → literal-not-indexed).
 	filtered := ordered[:0]

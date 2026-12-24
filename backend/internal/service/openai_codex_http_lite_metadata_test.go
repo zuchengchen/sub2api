@@ -35,7 +35,7 @@ func TestCodexHTTPMetadataMovesOnlyWSLiteDeclarationToHeader(t *testing.T) {
 				req.Header.Set(responsesLiteHeader, header)
 			}
 			account := liteTestAccount(nil)
-			next, err := applyCodexHTTPWireMetadata(req, original, account)
+			next, err := (&OpenAIGatewayService{}).applyCodexHTTPWireMetadata(req, original, account)
 			require.NoError(t, err)
 			require.False(t, gjson.GetBytes(next, "client_metadata."+responsesLiteWSMetadataKey).Exists(), "HTTP carries this capability in a header, not the WS metadata namespace")
 			want := header
@@ -66,7 +66,7 @@ func TestCodexHTTPMetadataMovesOnlyWSLiteDeclarationToHeader(t *testing.T) {
 func TestCodexHTTPMetadataDoesNotInventLiteFromAllTurns(t *testing.T) {
 	original := codexHTTPLiteBody(false)
 	req := httptest.NewRequest(http.MethodPost, "https://chatgpt.com/backend-api/codex/responses", bytes.NewReader(original))
-	next, err := applyCodexHTTPWireMetadata(req, original, liteTestAccount(nil))
+	next, err := (&OpenAIGatewayService{}).applyCodexHTTPWireMetadata(req, original, liteTestAccount(nil))
 	require.NoError(t, err)
 	require.Empty(t, req.Header.Get(responsesLiteHeader))
 	require.False(t, isOpenAIResponsesLiteWebSocketPayload(next))
@@ -77,13 +77,13 @@ func TestCodexHTTPMetadataLeavesAPIKeyAndNativeWSProjectionUnchanged(t *testing.
 	original := codexHTTPLiteBody(true)
 	req := httptest.NewRequest(http.MethodPost, "https://api.openai.com/v1/responses", bytes.NewReader(original))
 	account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
-	next, err := applyCodexHTTPWireMetadata(req, original, account)
+	next, err := (&OpenAIGatewayService{}).applyCodexHTTPWireMetadata(req, original, account)
 	require.NoError(t, err)
 	require.Equal(t, original, next)
 	require.Empty(t, req.Header.Get(responsesLiteHeader))
 	var frame map[string]any
 	require.NoError(t, decodeOpenAIJSONUseNumber(original, &frame))
-	applyCodexWireLaneMetadata(frame, nil, liteTestAccount(nil), "turn", false)
+	(&OpenAIGatewayService{}).applyCodexWireLaneMetadata(frame, nil, liteTestAccount(nil), "turn", false)
 	require.True(t, liteMarkerValue(t, frame))
 	raw, err := json.Marshal(frame)
 	require.NoError(t, err)

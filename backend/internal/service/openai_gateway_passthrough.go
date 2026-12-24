@@ -867,12 +867,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http_passthrough", req.Header, body, "not_applicable")
 
 	legacyCompactRequest := isOpenAIResponsesCompactPath(c) && !isOpenAINativeCompactionV2(c)
-	body, err = applyCodexRequestMetadata(req, body, account, legacyCompactRequest)
+	body, err = s.applyCodexRequestMetadata(req, body, account, legacyCompactRequest)
 	if err != nil {
 		return nil, err
 	}
 	if !legacyCompactRequest {
-		body, err = applyCodexHTTPWireMetadata(req, body, account)
+		body, err = s.applyCodexHTTPWireMetadata(req, body, account)
 		if err != nil {
 			return nil, err
 		}

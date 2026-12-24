@@ -213,7 +213,7 @@ func applyCodexOAuthTransform(reqBody map[string]any, isCodexCLI bool, isCompact
 
 func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuthTransformOptions) codexTransformResult {
 	result := codexTransformResult{}
-	if opts.WireProfile != nil && *opts.WireProfile == codexWireRelease1773 && !opts.IsCompact && omitCodex1773RedundantUpdates(reqBody) {
+	if opts.WireProfile != nil && *opts.WireProfile == codexPinnedWireProfile && !opts.IsCompact && omitCodexRedundantUpdates(reqBody) {
 		result.Modified = true
 	}
 	keepContentMetadata := opts.ResponsesLite || (opts.WireProfile != nil && !opts.WireProfile.ClearContentItemMetadata)
@@ -415,11 +415,11 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	return result
 }
 
-// Codex 0.177.3 core/src/client.rs filters configuration_update in the
+// Codex 0.180.0 core/src/client.rs filters configuration_update in the
 // outbound copy if a model cannot use it. Gateway inputs may carry other
 // policy data or a different effort. Only remove updates fully represented
 // by the top-level parameter; never guess an override or mutate saved items.
-func omitCodex1773RedundantUpdates(body map[string]any) bool {
+func omitCodexRedundantUpdates(body map[string]any) bool {
 	if _, prev := body["previous_response_id"]; prev || body["generate"] == false || body["type"] == "response.create" {
 		return false
 	}

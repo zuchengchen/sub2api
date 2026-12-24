@@ -491,6 +491,28 @@ mod tests {
     }
 
     #[test]
+    fn live_sideband_cannot_override_the_worker_version() {
+        for url in [
+            "wss://api.openai.com/v1/live/rtc_a-19",
+            "wss://chatgpt.com/backend-api/codex/live/rtc_a-19",
+        ] {
+            for version in ["0.166.0", "0.177.3", VERSION] {
+                let mut q = query(url, "ws", "GET");
+                q.headers = Some(vec![
+                    ("version".into(), version.into()),
+                    ("user-agent".into(), format!("codex_exec/{version}")),
+                    ("originator".into(), "codex_exec".into()),
+                    ("authorization".into(), "Bearer synthetic".into()),
+                    ("x-oai-attestation".into(), "synthetic".into()),
+                    ("session-id".into(), "synthetic".into()),
+                    ("x-session-id".into(), "synthetic".into()),
+                ]);
+                assert_eq!(Request::validate(&q, false).is_ok(), version == VERSION);
+            }
+        }
+    }
+
+    #[test]
     fn approved_production_routes_do_not_expand_to_open_relay() {
         for (url, op, method) in [
             (

@@ -124,7 +124,7 @@ impl Test {
         let scheme = if ws { "wss" } else { "https" };
         json!({"v":1,"op":if ws{"ws"}else{"http"},"method":"GET",
           "url":format!("{scheme}://{host}/a?arg=x"),"timeout_ms":5000,
-          "headers":[["version","0.177.3"]],"compress":ws,"scope":"opaque"})
+          "headers":[["version","0.180.0"]],"compress":ws,"scope":"opaque"})
     }
     async fn tls(&self) -> TlsStream<TcpStream> {
         timeout(LIMIT, async {
@@ -202,7 +202,7 @@ async fn private_socket_version_and_limits() {
     let health = meta(&mut stream, b'H').await;
     assert_eq!(health["v"], 1);
     assert_eq!(health["status"], 200);
-    assert_eq!(health["version"], "0.177.3");
+    assert_eq!(health["version"], "0.180.0");
     assert!(!health["build"].as_str().unwrap().is_empty());
     let mut stream = fixture.start(json!({"op":"health","v":2}), &[]).await;
     assert_eq!(meta(&mut stream, b'E').await["code"], "unsupported_ipc");
@@ -221,7 +221,7 @@ async fn http_stream_first_chunk_arrives_before_end() {
     let mut peer = fixture.tls().await;
     let head = read_head(&mut peer).await;
     assert!(head.starts_with("POST /a?arg=x HTTP/1.1\r\n"));
-    assert!(head.contains("version: 0.177.3\r\n"));
+    assert!(head.contains("version: 0.180.0\r\n"));
     assert_eq!(peer.read_u32().await.unwrap(), u32::from_be_bytes(*b"data"));
     peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n").await.unwrap();
     assert_eq!(meta(&mut stream, b'H').await["status"], 200);

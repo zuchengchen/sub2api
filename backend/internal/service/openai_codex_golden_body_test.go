@@ -86,6 +86,11 @@ func TestCodexOfficial164HTTPReplayThroughGateway(t *testing.T) {
 	codexCanonicalUAMu.RUnlock()
 	t.Cleanup(func() { SetCodexCanonicalUserAgentResolver(previous) })
 	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.164.0") })
+	require.Equal(t, "0.164.0", CodexCanonicalClientVersion())
+	checkCodexOAuthRegistrations(t, checkCodexOfficial164HTTPReplay)
+}
+
+func checkCodexOfficial164HTTPReplay(t *testing.T, tc codexRegistrationCase) {
 	for _, scenario := range []string{"http_fallback_tool_loop", "http_unauthorized_refresh"} {
 		data, err := os.ReadFile(filepath.Join("..", "pkg", "codexwire", "testdata", "golden", "0.164.0", scenario+".jsonl"))
 		require.NoError(t, err)
@@ -126,13 +131,21 @@ func TestCodexOfficial164HTTPReplayThroughGateway(t *testing.T) {
 					account := &Account{ID: 90164, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 1,
 						Credentials: map[string]any{"access_token": "fixture-test-token", "chatgpt_account_id": "acct-golden"},
 						Extra:       astraHealthyTestExtra(map[string]any{"openai_passthrough": passthrough, codexClientFamilyExtraKey: "exec", codexFingerprintSeedExtraKey: testCodexFingerprintSeed})}
+					tc.configure(t, account)
+					wantUA := strings.ReplaceAll(c.Request.UserAgent(), "0.164.0", tc.version)
 					svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, tiboRouteDisabled: true}
 					_, err := svc.Forward(context.Background(), c, account, record.Body)
 					require.NoError(t, err)
 					request := upstream.lastReq
 					require.NotNil(t, request)
 					body := decodeCodexProbeTestBody(t, request)
-					require.Equal(t, "0.164.0", request.Header.Get("version"))
+					require.Equal(t, tc.version, request.Header.Get("version"))
+					require.Equal(t, wantUA, request.UserAgent())
+					if tc.ordinary {
+						require.Equal(t, "codex_exec", gjson.GetBytes(body, "client_metadata.originator").String())
+					} else {
+						require.False(t, gjson.GetBytes(body, "client_metadata.originator").Exists())
+					}
 					require.Equal(t, "codex_exec", request.Header.Get("originator"))
 					require.Equal(t, "zstd", request.Header.Get("Content-Encoding"))
 					require.False(t, gjson.GetBytes(body, "instructions").Exists())
@@ -165,7 +178,11 @@ func TestCodexOfficial164HTTPReplayThroughGateway(t *testing.T) {
 					require.Equal(t, request.Header.Get("session-id"), gjson.Get(metadata, "session_id").String())
 					require.Equal(t, request.Header.Get("thread-id"), gjson.Get(metadata, "thread_id").String())
 				}
-				require.Positive(t, checked)
+				wantCount := 2
+				if scenario == "http_unauthorized_refresh" {
+					wantCount = 3
+				}
+				require.Equal(t, wantCount, checked)
 			})
 		}
 	}

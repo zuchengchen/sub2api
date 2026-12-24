@@ -37,7 +37,7 @@ func (s *OpenAIGatewayService) CodexSourcePreconnectModel(c *gin.Context) string
 		len(h.Values("Upgrade")) != 1 || !strings.EqualFold(h.Get("Upgrade"), "websocket") ||
 		len(h.Values("Sec-WebSocket-Version")) != 1 || h.Get("Sec-WebSocket-Version") != "13" ||
 		len(h.Values("Sec-WebSocket-Key")) != 1 ||
-		(!IsCodexSourceBuildHTTPIdentity(h) && !codex1773PreconnectIdentity(h)) {
+		(!IsCodexSourceBuildHTTPIdentity(h) && !codexReleasePreconnectIdentity(h)) {
 		return ""
 	}
 	key, err := base64.StdEncoding.DecodeString(h.Get("Sec-WebSocket-Key"))
@@ -86,6 +86,9 @@ func (s *OpenAIGatewayService) CodexSourcePreconnectModel(c *gin.Context) string
 		return ""
 	}
 	model := meta.Get("model").Str
+	if h.Get("Version") == "0.180.0" && (meta.Get("sampling_request_id").Exists() || meta.Get("predecessor_response_ids").Exists()) {
+		return ""
+	}
 	if strings.TrimSpace(model) != model {
 		return ""
 	}
@@ -186,13 +189,23 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if _, ok := c.Get(sourcePreconnectionKey); ok {
 		return nil, nil
 	}
-	if codextransport.SessionStoreEnabled() && s.deferLegacyCodexPreconnect(ctx, c, account, codextransport.HasStoredSession) {
-		return nil, nil
+	// Only the exact 0.180.0 exec handshake may use either transport.
+	// Keep 0.177.3 restricted to its existing Rust route. The header tuple
+	// is a hint only, after the handler's authorization and capacity checks.
+	switch c.GetHeader("Version") {
+	case "0.180.0":
+		if !s.usesPinnedCodexProfile(account) {
+			return nil, nil
+		}
+	case "0.177.3":
+		if !rustCodexTarget(account, http.Header{"Session-Id": {codexTransportSession(c, account, extractClientSessionID(c.Request.Header))}}) {
+			return nil, nil
+		}
 	}
-	// A real release handshake may opt into early dialing only for an
-	// eligible Rust-selected credential owner. All other release clients
-	// keep first-frame admission. Never treat the UA as authorization.
-	if codex1773PreconnectIdentity(c.Request.Header) && !rustCodexTarget(account, http.Header{"Session-Id": {codexTransportSession(c, account, extractClientSessionID(c.Request.Header))}}) {
+	// Sticky admission is also mandatory for the Go-only deployment.
+	// Redis route ownership is an additional check when rollout is configured.
+	if (c.GetHeader("Version") == "0.180.0" || codextransport.SessionStoreEnabled()) &&
+		s.deferLegacyCodexPreconnect(ctx, c, account, codextransport.HasStoredSession) {
 		return nil, nil
 	}
 	decision := s.getOpenAIWSProtocolResolver().Resolve(account)

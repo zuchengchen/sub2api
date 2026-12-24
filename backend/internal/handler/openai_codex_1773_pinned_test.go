@@ -45,11 +45,11 @@ func TestCodex1773PinnedCatalogRetainsBootstrapStage(t *testing.T) {
 	defer gateway.StopOpenAICodexTicketHarvester()
 	h := &OpenAIGatewayHandler{gatewayService: gateway}
 	group := &service.Group{ID: 77, Platform: service.PlatformOpenAI, CodexModelsManifestConfig: service.GroupCodexModelsManifestConfig{Enabled: true, AccountIDs: []int64{11}}}
-	for _, suffix := range []string{"", " (codex_exec; 0.177.3)", " (codex_exec; 0.177.3)"} {
+	for _, suffix := range []string{"", " (codex_exec; 0.180.0)", " (codex_exec; 0.180.0)"} {
 		rec := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(rec)
-		c.Request = httptest.NewRequestWithContext(t.Context(), "GET", "/v1/models?client_version=0.177.3", nil)
-		c.Request.Header.Set("User-Agent", "codex_exec/0.177.3 (Linux; x86_64) xterm"+suffix)
+		c.Request = httptest.NewRequestWithContext(t.Context(), "GET", "/v1/models?client_version=0.180.0", nil)
+		c.Request.Header.Set("User-Agent", "codex_exec/0.180.0 (Linux; x86_64) xterm"+suffix)
 		c.Request.Header.Set("Originator", "codex_exec")
 		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{GroupID: &group.ID, Group: group})
 		h.CodexModels(c)
@@ -60,10 +60,10 @@ func TestCodex1773PinnedCatalogRetainsBootstrapStage(t *testing.T) {
 	for _, r := range []*http.Request{initial, ready} {
 		d, _, eligible := service.CodexHTTPDecision(r)
 		require.True(t, eligible && d.Rust)
-		require.Equal(t, "0.177.3", r.URL.Query().Get("client_version"))
-		require.Equal(t, "0.177.3", r.Header.Get("Version"))
+		require.Equal(t, "0.180.0", r.URL.Query().Get("client_version"))
+		require.Equal(t, "0.180.0", r.Header.Get("Version"))
 		require.Contains(t, r.UserAgent(), "(Mac OS 15; arm64)")
 	}
-	require.True(t, strings.HasSuffix(ready.UserAgent(), " (codex_exec; 0.177.3)"))
-	require.Equal(t, initial.UserAgent()+" (codex_exec; 0.177.3)", ready.UserAgent())
+	require.True(t, strings.HasSuffix(ready.UserAgent(), " (codex_exec; 0.180.0)"))
+	require.Equal(t, initial.UserAgent()+" (codex_exec; 0.180.0)", ready.UserAgent())
 }

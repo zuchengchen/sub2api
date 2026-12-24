@@ -97,9 +97,9 @@ func TestCodexRustFullGateway(t *testing.T) {
 			require.Positive(t, tunnels)
 			for _, r := range observed {
 				require.Equal(t, mode != "http", r.websocket)
-				require.Contains(t, r.header.Get("User-Agent"), "0.177.3")
+				require.Contains(t, r.header.Get("User-Agent"), "0.180.0")
 				if version := r.header.Get("Version"); version != "" {
-					require.Equal(t, "0.177.3", version)
+					require.Equal(t, "0.180.0", version)
 				}
 				require.Contains(t, []int64{f.accounts[0].ID, f.accounts[1].ID}, r.accountID)
 			}
@@ -131,7 +131,7 @@ func rustGatewayHealthy(t *testing.T) codextransport.Status {
 	require.True(t, s.Healthy)
 	require.False(t, s.Degraded)
 	require.Equal(t, "all", s.Mode)
-	require.Equal(t, "0.177.3", s.Version)
+	require.Equal(t, "0.180.0", s.Version)
 	require.Equal(t, s.Version, s.Protocol)
 	require.NotEmpty(t, s.Build)
 	return s

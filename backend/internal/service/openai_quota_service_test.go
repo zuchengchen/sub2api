@@ -170,6 +170,8 @@ func TestResetCreditTargetedSendsStableCreditAndRedeemIDs(t *testing.T) {
 	var body map[string]string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/backend-api/wham/rate-limit-reset-credits/consume", r.URL.Path)
+		require.Contains(t, r.UserAgent(), "/0.180.0 ")
+		require.Empty(t, r.Header.Get("Version"))
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 		w.Header().Set("content-type", "application/json")
 		_, _ = w.Write([]byte(`{"code":"ok","windows_reset":1}`))
@@ -647,7 +649,7 @@ func TestQueryUsageIncludesResetCreditExpirations_EndToEnd(t *testing.T) {
 	// Codex backend-client headers: no OpenAI-Beta/originator, canonical Codex UA.
 	require.Empty(t, capturedBeta)
 	require.Empty(t, capturedOriginator)
-	require.Equal(t, CodexCanonicalUserAgent(), capturedUA)
+	require.Equal(t, buildCodexCLIUserAgent("0.180.0"), capturedUA)
 	require.Equal(t, []OpenAIRateLimitResetCreditDetail{
 		{ExpiresAt: "2026-07-03T04:05:06Z"},
 		{ExpiresAt: "2026-07-04T04:05:06Z"},

@@ -49,10 +49,10 @@ func saveRustProof(out string, p rustProof) error {
 	return errors.Join(err, f.Close())
 }
 
-func rustProofHashes(out string, names []string) (map[string]string, error) {
+func transportProofHashes(out string, names []string, transport string) (map[string]string, error) {
 	result := map[string]string{}
 	for _, key := range append([]string{"native"}, names...) {
-		sum, err := fixtureFileSHA(filepath.Join(out, key+"-rust.json"))
+		sum, err := fixtureFileSHA(filepath.Join(out, key+"-"+transport+".json"))
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +73,7 @@ func readRustProof(dir, name string, meta captureMetadata) (rustProof, error) {
 	// The recorder's schema is closed. Reject absent zero-valued fields,
 	// aliases, nulls, and alternate encodings even where encoding/json accepts them.
 	if !bytes.Equal(data, append(mustJSON(p), '\n')) || p.Scenario != name || p.Mode != meta.GatewayMode || p.Trust != meta.TLSMode ||
-		p.Executable != meta.RustBinaryHash || p.Before.Build != meta.RustBuild {
+		p.Executable != meta.RustBinaryHash || p.Before.Build != meta.RustBuild || "codex-cli "+p.Before.Version != meta.Version {
 		return p, errors.New("wrong Rust proof identity")
 	}
 	return p, nil
@@ -124,8 +124,12 @@ func (p rustProof) validateBase() error {
 		validateGatewayIngressMode(p.Mode) != nil || p.Trust != "custom_ca_rustls_h2" && p.Trust != "system_roots_namespace" {
 		return errors.New("invalid Rust provenance")
 	}
+	version := p.Before.Version
+	if version != codextransport.Version && "codex-cli "+version != rustReleaseCLI {
+		return errors.New("unknown Rust proof version")
+	}
 	for _, s := range []codextransport.Status{p.Before, p.After} {
-		if s.Mode != "all" || !s.Healthy || s.Build == "" || s.Protocol != codextransport.Version || s.Version != codextransport.Version || s.Degraded ||
+		if s.Mode != "all" || !s.Healthy || s.Build == "" || s.Protocol != version || s.Version != version || s.Degraded ||
 			s.InFlight != 0 || s.ActiveHTTP == nil || *s.ActiveHTTP != 0 || s.ActiveWS == nil || *s.ActiveWS != 0 || s.Queued == nil || *s.Queued != 0 {
 			return errors.New("incomplete worker health or drain")
 		}
@@ -135,12 +139,16 @@ func (p rustProof) validateBase() error {
 		a.HTTP.GoAttempts != b.HTTP.GoAttempts || a.WS.GoAttempts != b.WS.GoAttempts || a.WS.GoWrites != b.WS.GoWrites {
 		return errors.New("candidate used Go, fell back, or failed during transfer")
 	}
+	return validateTunnelOwners(p.Sockets, p.Worker, p.Executable)
+}
+
+func validateTunnelOwners(tunnels []rustSocketEvidence, pid int, digest string) error {
 	seen := map[int]bool{}
 	inodes := map[string]bool{}
 	endpoints := map[string]bool{}
-	for _, s := range p.Sockets {
+	for _, s := range tunnels {
 		inode, err := strconv.ParseUint(s.Socket, 10, 64)
-		if err != nil || inode == 0 || strconv.FormatUint(inode, 10) != s.Socket || s.WorkerPID != p.Worker || s.Executable != p.Executable || s.Connection <= 0 ||
+		if err != nil || inode == 0 || strconv.FormatUint(inode, 10) != s.Socket || s.WorkerPID != pid || s.Executable != digest || s.Connection <= 0 ||
 			seen[s.Connection] || inodes[s.Socket] || endpoints[s.UpstreamSource] ||
 			!loopbackProofEndpoint(s.Proxy) || !loopbackProofEndpoint(s.ProxySource) || !loopbackProofEndpoint(s.UpstreamSource) || !loopbackProofEndpoint(s.Upstream) ||
 			s.Authority != "chatgpt.com:443" && s.Authority != "auth.openai.com:443" {

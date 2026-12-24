@@ -40,8 +40,12 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 	if c != nil && c.Request != nil {
 		headers = c.Request.Header
 	}
+	eligible := s.usesPinnedCodexProfile(account)
 	sourceIdentity, sourceBuild := codexSourceBuildIdentityFromHeaders(headers, account)
-	if sourceBuild {
+	if eligible {
+		sourceBuild = false
+		namespace += ":release:" + codextransport.Version
+	} else if sourceBuild {
 		// A source-build claim must not pin an ordinary client's same session to
 		// 0.0.0, nor inherit an earlier canonical identity from that session.
 		namespace += fmt.Sprintf(":source-build:%x", sha256.Sum256([]byte(sourceIdentity.userAgent)))
@@ -51,7 +55,6 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 	// ChatGPT identity. The deployment selects those rows independently.
 	// Scope only this per-attempt lookup. Shared device/session identities
 	// and the upstream namespace must never contain a local row ID.
-	eligible := RustCodexEligible(account) && (s == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(account))
 	if account != nil {
 		contextKey += fmt.Sprintf(":route:%d:%t", account.ID, eligible)
 	}
@@ -79,17 +82,12 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 	}
 	key := ""
 	anonymous := c != nil && c.GetString("codex_anonymous_http_session") != "" && c.GetString("codex_anonymous_http_session") == session
-	release := false
 	if eligible {
+		// Reserve the route exactly once, including legacy Go pins. A policy
+		// change can change transport ownership but never the wire contract.
 		scoped := codexTransportSession(c, account, session)
-		if v, ok := reservedCodexProfile(c, account.ID, scoped); ok {
-			release = v
-		} else {
-			release = codextransport.ReleaseProfile(account.ID, scoped)
-		}
-		if release {
-			sourceBuild = false
-			namespace += ":rust-01773"
+		if _, reserved := reservedCodexProfile(c, account.ID, scoped); !reserved {
+			codextransport.ReleaseProfile(account.ID, scoped)
 		}
 	}
 	if session != "" && !anonymous {
@@ -119,9 +117,9 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 		// 0.0.0 says nothing about release feature ordering. Keep the configured
 		// wire profile while preserving the observed source-build identity.
 		profile, _ := resolveCodexWireProfile(profileVersion, mode)
-		if release {
+		if eligible {
 			identity = releaseCodexIdentity(identity)
-			profile = codexWireRelease1773
+			profile = codexPinnedWireProfile
 		}
 		snapshot = codexSessionIdentitySnapshot{identity: identity, profile: profile}
 		codexSessionIdentities.Lock()
@@ -169,7 +167,7 @@ func (s *OpenAIGatewayService) applyCodexSessionIdentity(c *gin.Context, account
 	if headers == nil || !isCodexOAuthAccount(account) {
 		return
 	}
-	if !codexIdentityEnforcement.Load() && (!RustCodexEligible(account) || s.codexSessionIdentity(c, account, rawBody).profile.Name != codexWireRelease1773.Name) {
+	if !codexIdentityEnforcement.Load() && (!RustCodexEligible(account) || s.codexSessionIdentity(c, account, rawBody).profile.Name != codexPinnedWireProfile.Name) {
 		if c == nil || c.Request == nil {
 			return
 		}

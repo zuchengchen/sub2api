@@ -53,6 +53,10 @@ func compareMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "compare: candidate:", err)
 		return 2
 	}
+	if err := candidateMeta.checkComparisonTarget(); err != nil {
+		fmt.Fprintln(os.Stderr, "compare:", err)
+		return 2
+	}
 	if err := compatibleCaptureMetadata(baseMeta, candidateMeta); err != nil {
 		fmt.Fprintln(os.Stderr, "compare:", err)
 		return 2
@@ -94,13 +98,13 @@ func compareMain(args []string) int {
 	for _, basePath := range files {
 		name := filepath.Base(basePath)
 		candPath := filepath.Join(*candidate, name)
-		baseRecords, err := readRecordMap(basePath)
+		baseRecords, err := readScenarioMap(basePath, baseMeta.Version == matrixCLI)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "compare: %s: %v\n", name, err)
 			invalid++
 			continue
 		}
-		candRecords, err := readRecordMap(candPath)
+		candRecords, err := readScenarioMap(candPath, candidateMeta.Version == matrixCLI)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "compare: %s: candidate missing/unreadable: %v\n", name, err)
 			invalid++
@@ -130,6 +134,16 @@ func compareMain(args []string) int {
 				invalid++
 				continue
 			}
+			if baseMeta.Version == matrixCLI {
+				var positions [2][]int
+				baseRecords, candRecords, positions, err = matrixStatsigInputs(name, baseMeta, candidateMeta, baseRecords, candRecords)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "compare: %s: invalid CLI Statsig inventory: %v\n", name, err)
+					invalid++
+					continue
+				}
+				fmt.Printf("%s: statsig_bootstrap reference count=%d seq=%v cli_bootstrap count=%d seq=%v gateway_upstream count=0\n", name, len(positions[0]), positions[0], len(positions[1]), positions[1])
+			}
 			baseRecords, candRecords, err = gatewayComparisonInputs(baseRecords, candRecords)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "compare: %s: invalid gateway provenance: %v\n", name, err)
@@ -147,7 +161,7 @@ func compareMain(args []string) int {
 			invalid++
 			continue
 		}
-		if baseMeta.SourceBuildReceiptHash != "" || candidateMeta.SourceBuildReceiptHash != "" || baseMeta.Version == "codex-cli 0.177.3" {
+		if baseMeta.requiresReleaseChecks() || candidateMeta.requiresReleaseChecks() {
 			for side, group := range []map[recordKey]record{baseRecords, candRecords} {
 				rows := make([]record, 0, len(group))
 				for _, row := range group {
@@ -252,6 +266,42 @@ func gatewayCoreTarget(target string) bool {
 	return path == "/backend-api/codex/models" || path == "/backend-api/codex/responses" || path == "/oauth/token"
 }
 
+// Keep the general driver allowlist unchanged. Only the validated 0.180.0
+// release pair can project Statsig, with an explicit inventory on both sides.
+func matrixStatsigInputs(scene string, base, candidate captureMetadata, direct, gateway map[recordKey]record) (map[recordKey]record, map[recordKey]record, [2][]int, error) {
+	var positions [2][]int
+	var result [2]map[recordKey]record
+	if base.Version != matrixCLI || candidate.Version != matrixCLI || base.Commit != matrixCommit || candidate.Commit != matrixCommit ||
+		base.Recorder != "backend/tools/codexgolden" || candidate.Recorder != "backend/tools/codexgolden gateway" || base.TLSMode != candidate.TLSMode {
+		return nil, nil, positions, errors.New("wrong Statsig comparison target")
+	}
+	refresh := scene == "http_unauthorized_refresh.jsonl" || scene == wsRefreshRecording
+	for i, records := range []map[recordKey]record{direct, gateway} {
+		rows := make([]record, len(records))
+		for key, r := range records {
+			if key.Seq != r.Seq || key.Conn != r.Conn || r.Seq <= 0 || r.Seq > len(rows) || rows[r.Seq-1].Seq != 0 {
+				return nil, nil, positions, errors.New("invalid Statsig request order")
+			}
+			rows[r.Seq-1] = r
+		}
+		ids, err := statsigInventory(rows, "linux", base.TLSMode, i == 1, refresh)
+		if err != nil {
+			return nil, nil, positions, fmt.Errorf("side %d: %w", i, err)
+		}
+		positions[i] = ids
+		result[i] = make(map[recordKey]record, len(records)-len(ids))
+		for key, r := range records {
+			if r.Target != statsigPath {
+				result[i][key] = r
+			}
+		}
+		if len(result[i])+len(ids) != len(records) {
+			return nil, nil, positions, errors.New("unaccounted Statsig record")
+		}
+	}
+	return result[0], result[1], positions, nil
+}
+
 func gatewayDriverTarget(target string) bool {
 	path, _, _ := strings.Cut(target, "?")
 	return strings.HasPrefix(path, "/backend-api/ps/") || path == "/backend-api/plugins/featured" || path == "/backend-api/wham/accounts/check" || path == "/backend-api/wham/settings/user" || path == "/backend-api/codex/analytics-events/events"
@@ -300,6 +350,10 @@ type recordKey struct {
 }
 
 func readRecordMap(path string) (map[recordKey]record, error) {
+	return readScenarioMap(path, false)
+}
+
+func readScenarioMap(path string, ordered bool) (map[recordKey]record, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -309,9 +363,17 @@ func readRecordMap(path string) (map[recordKey]record, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 1<<20), 16<<20)
 	for scanner.Scan() {
+		if ordered {
+			if _, err := nativeJSON(scanner.Bytes()); err != nil {
+				return nil, errors.New("invalid matrix JSONL record")
+			}
+		}
 		var rec record
 		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
 			return nil, err
+		}
+		if ordered && rec.Seq != len(out)+1 {
+			return nil, errors.New("matrix record sequence does not match JSONL order")
 		}
 		if err := validateRecord(rec); err != nil {
 			return nil, fmt.Errorf("record %d: %w", len(out)+1, err)

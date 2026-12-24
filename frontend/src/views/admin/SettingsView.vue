@@ -5684,6 +5684,15 @@
               </div>
 
               <div v-if="activeTab === 'gateway'" class="space-y-2">
+                <div v-if="form.openai_codex_oauth_pinned_version" class="space-y-1">
+                  <p class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.gatewayForwarding.codexOAuthVersion") }}
+                    <span class="ml-1 font-mono">{{ form.openai_codex_oauth_pinned_version }}</span>
+                  </p>
+                  <p class="text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.gatewayForwarding.codexVersionScope") }}
+                  </p>
+                </div>
                 <OpsCodexTransport
                   v-if="codexTransport"
                   :status="codexTransport"
@@ -5691,9 +5700,6 @@
                 />
                 <p v-else class="text-xs text-gray-500 dark:text-gray-400">
                   {{ t(codexTransportLoading ? "common.loading" : "admin.settings.gatewayForwarding.codexStatusUnavailable") }}
-                </p>
-                <p class="text-sm text-gray-700 dark:text-gray-300">
-                  {{ t("admin.settings.gatewayForwarding.codexVersionScope") }}
                 </p>
               </div>
 

@@ -27,7 +27,7 @@ import (
 )
 
 const (
-	Version       = "0.177.3"
+	Version       = "0.180.0"
 	ipcVersion    = 1
 	maxHeaders    = 128 << 10
 	maxBody       = 128 << 20

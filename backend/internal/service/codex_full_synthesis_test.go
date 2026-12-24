@@ -647,13 +647,19 @@ func TestCodexFingerprintMultiUserIsolation(t *testing.T) {
 func TestCodexDeviceProfileDrivesOutboundHeaders(t *testing.T) {
 	pinCodexTestVersion(t, "0.163.0")
 	svc := &OpenAIGatewayService{cfg: codexSynthEnabledConfig()}
-	account := newCodexSynthTestAccount(7401, AccountTypeOAuth)
-	account.Extra[codexClientFamilyExtraKey] = "exec"
-	body := []byte(`{"model":"gpt-5.5","stream":true,"input":[{"type":"message","role":"user","content":"hello"}]}`)
-	upstream := runCodexSynthForward(t, svc, account, body, map[string]string{"User-Agent": "curl/8.0"})
-	require.True(t, strings.HasPrefix(upstream.lastReq.Header.Get("User-Agent"), "codex_exec/0.163.0 "), upstream.lastReq.Header.Get("User-Agent"))
-	require.Equal(t, "codex_exec", upstream.lastReq.Header.Get("originator"))
-	require.Equal(t, "0.163.0", upstream.lastReq.Header.Get("version"))
+	check := func(account *Account, version string) {
+		t.Helper()
+		account.Extra[codexClientFamilyExtraKey] = "exec"
+		body := []byte(`{"model":"gpt-5.5","stream":true,"input":[{"type":"message","role":"user","content":"hello"}]}`)
+		upstream := runCodexSynthForward(t, svc, account, body, map[string]string{"User-Agent": "curl/8.0"})
+		require.True(t, strings.HasPrefix(upstream.lastReq.Header.Get("User-Agent"), "codex_exec/"+version+" "), upstream.lastReq.Header.Get("User-Agent"))
+		require.Equal(t, "codex_exec", upstream.lastReq.Header.Get("originator"))
+		require.Equal(t, version, upstream.lastReq.Header.Get("version"))
+	}
+	legacy := newCodexSynthTestAccount(7401, AccountTypeOAuth)
+	useCodexTestCustomRegistration(t, legacy)
+	check(legacy, "0.163.0")
+	check(newCodexSynthTestAccount(7402, AccountTypeOAuth), "0.180.0")
 }
 
 func TestCodexOAuthExtraClientHeadersAreScoped(t *testing.T) {

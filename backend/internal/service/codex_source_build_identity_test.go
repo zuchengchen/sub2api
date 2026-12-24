@@ -19,6 +19,15 @@ import (
 const codexSourceTestBootstrapUA = "codex_cli_rs/0.0.0 (Ubuntu 26.4.0; x86_64) xterm-256color"
 const codexSourceTestUA = codexSourceTestBootstrapUA + " (codex_cli_rs; 0.0.0)"
 
+// A custom client registration still uses OpenAI OAuth and the legacy
+// identity rules. API keys and setup tokens would bypass those rules.
+func useCodexTestCustomRegistration(t *testing.T, account *Account) {
+	t.Helper()
+	account.Credentials["client_id"] = "synthetic-custom-client"
+	require.True(t, isCodexOAuthAccount(account))
+	require.False(t, RustCodexEligible(account))
+}
+
 func codexSourceTestState(t *testing.T) {
 	t.Helper()
 	codexCanonicalUAMu.RLock()
@@ -104,6 +113,7 @@ func TestCodexSourceBuildSessionDoesNotChangeCanonicalOrStablePolicy(t *testing.
 	codexSourceTestState(t)
 	svc := &OpenAIGatewayService{}
 	account := &Account{ID: 678, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "synthetic-source-account"}}
+	useCodexTestCustomRegistration(t, account)
 	ordinary := codexSourceTestContext("codex_cli_rs/0.137.0 (Ubuntu 26.4.0; x86_64) xterm-256color", "codex_cli_rs", "0.137.0")
 	require.Equal(t, "0.166.0", svc.codexSessionClientVersion(ordinary, account, nil))
 	source := codexSourceTestContext(codexSourceTestUA, "codex_cli_rs", "0.0.0")
@@ -113,6 +123,16 @@ func TestCodexSourceBuildSessionDoesNotChangeCanonicalOrStablePolicy(t *testing.
 	require.Equal(t, wantProfile.Name, profile.Name, "source version must not silently downgrade the configured wire profile")
 	require.Equal(t, "0.166.0", svc.codexSessionClientVersion(codexSourceTestContext("curl/0.0.0", "codex_cli_rs", "0.0.0"), account, nil))
 	require.Equal(t, "0.166.0", svc.codexSessionClientVersion(codexSourceTestContext("codex_cli_rs/0.137.0 (Ubuntu 26.4.0; x86_64) xterm-256color", "codex_cli_rs", "0.137.0"), account, nil))
+	// Both rows address the same ChatGPT identity. Neither an inbound source
+	// build nor an existing legacy snapshot can override the ordinary row.
+	pinned := &Account{ID: 679, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"chatgpt_account_id": "synthetic-source-account"}}
+	for _, c := range []*gin.Context{ordinary, source, codexSourceTestContext("curl/0.0.0", "codex_cli_rs", "0.0.0")} {
+		require.Equal(t, "0.180.0", svc.codexSessionClientVersion(c, pinned, nil))
+		profile, ok := svc.codexWireProfileForRequest(c, pinned, nil)
+		require.True(t, ok)
+		require.Equal(t, "0.180.0", profile.Name)
+	}
+	require.Equal(t, "0.0.0", svc.codexSessionClientVersion(source, account, nil))
 	require.Equal(t, "0.166.0", CodexCanonicalClientVersion())
 	require.Equal(t, codexCLIVersion, codexClientVersionFromUA(codexSourceTestUA), "global minimum still treats unbound zero version as invalid")
 	SetCodexCanonicalUserAgentResolver(func() string { return codexSourceTestUA })
@@ -120,6 +140,11 @@ func TestCodexSourceBuildSessionDoesNotChangeCanonicalOrStablePolicy(t *testing.
 }
 
 func TestCodexSourceBuildModelsHTTPAndWSKeepActualIdentity(t *testing.T) {
+	t.Run("custom_registration", func(t *testing.T) { checkCodexSourceBuildIdentityOnWire(t, false) })
+	t.Run("ordinary_oauth", func(t *testing.T) { checkCodexSourceBuildIdentityOnWire(t, true) })
+}
+
+func checkCodexSourceBuildIdentityOnWire(t *testing.T, pinned bool) {
 	codexSourceTestState(t)
 	type observed struct {
 		path, query, method string
@@ -144,15 +169,29 @@ func TestCodexSourceBuildModelsHTTPAndWSKeepActualIdentity(t *testing.T) {
 	t.Cleanup(func() { chatgptCodexModelsURL = previousURL })
 	svc := &OpenAIGatewayService{cfg: codexProbeConfig(nil), tiboRouteDisabled: true}
 	account := &Account{ID: 679, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "synthetic-access", "chatgpt_account_id": "synthetic-account"}}
+	wantOrigin, wantVersion := "codex_cli_rs", "0.0.0"
+	if pinned {
+		account.Credentials["user_agent"] = "codex-tui/0.166.0 (Mac OS X 14.0; arm64) iTerm (codex-tui; 0.166.0)"
+		wantOrigin, wantVersion = "codex-tui", "0.180.0"
+	} else {
+		useCodexTestCustomRegistration(t, account)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	check := func(wantUA string) observed {
 		t.Helper()
 		select {
 		case value := <-observedRequests:
+			if pinned {
+				bootstrap := wantUA == codexSourceTestBootstrapUA
+				wantUA = "codex-tui/0.180.0 (Mac OS X 14.0; arm64) iTerm"
+				if !bootstrap {
+					wantUA += " (codex-tui; 0.180.0)"
+				}
+			}
 			require.Equal(t, wantUA, value.headers.Get("User-Agent"))
-			require.Equal(t, "codex_cli_rs", value.headers.Get("Originator"))
-			require.Equal(t, "0.0.0", value.headers.Get("Version"))
+			require.Equal(t, wantOrigin, value.headers.Get("Originator"))
+			require.Equal(t, wantVersion, value.headers.Get("Version"))
 			return value
 		case <-ctx.Done():
 			t.Fatal("synthetic local request was not observed")
@@ -164,7 +203,7 @@ func TestCodexSourceBuildModelsHTTPAndWSKeepActualIdentity(t *testing.T) {
 		_, err := svc.FetchCodexModelsManifest(modelsCtx, account, "0.0.0", "")
 		require.NoError(t, err)
 		value := check(ua)
-		require.Equal(t, "client_version=0.0.0", value.query)
+		require.Equal(t, "client_version="+wantVersion, value.query)
 	}
 	baseURL, err := url.Parse(server.URL)
 	require.NoError(t, err)
@@ -211,13 +250,21 @@ func TestCodexSourceBuildModelsRejectUnboundZeroAndKeepStableMinimum(t *testing.
 		{"old_stable", strings.ReplaceAll(codexSourceTestUA, "0.0.0", "0.137.0"), "codex_cli_rs", "0.137.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`))}}
-			svc := &OpenAIGatewayService{cfg: codexProbeConfig(nil), httpUpstream: upstream}
-			_, err := svc.FetchCodexModelsManifest(WithCodexModelsClientContext(context.Background(), tc.ua, tc.origin), directImagesTestAccount(), tc.query, "")
-			require.NoError(t, err)
-			require.Equal(t, "0.166.0", upstream.lastReq.Header.Get("Version"))
-			require.NotContains(t, upstream.lastReq.Header.Get("User-Agent"), "/0.0.0")
-			require.Equal(t, tc.query, upstream.lastReq.URL.Query().Get("client_version"), "content negotiation is still passed through")
+			check := func(account *Account, version, query string) {
+				t.Helper()
+				upstream := &httpUpstreamRecorder{resp: &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`))}}
+				svc := &OpenAIGatewayService{cfg: codexProbeConfig(nil), httpUpstream: upstream}
+				_, err := svc.FetchCodexModelsManifest(WithCodexModelsClientContext(context.Background(), tc.ua, tc.origin), account, tc.query, "")
+				require.NoError(t, err)
+				require.Equal(t, version, upstream.lastReq.Header.Get("Version"))
+				require.Contains(t, upstream.lastReq.Header.Get("User-Agent"), "/"+version+" ")
+				require.NotContains(t, upstream.lastReq.Header.Get("User-Agent"), "/0.0.0")
+				require.Equal(t, query, upstream.lastReq.URL.Query().Get("client_version"))
+			}
+			legacy := directImagesTestAccount()
+			useCodexTestCustomRegistration(t, legacy)
+			check(legacy, "0.166.0", tc.query)
+			check(directImagesTestAccount(), "0.180.0", "0.180.0")
 		})
 	}
 }

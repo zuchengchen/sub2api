@@ -208,6 +208,7 @@ type SystemSettings struct {
 	EnableClientDatelineNormalization       bool   `json:"enable_client_dateline_normalization"`
 	OpenAICodexUserAgent                    string `json:"openai_codex_user_agent"`
 	OpenAICodexClientVersion                string `json:"openai_codex_client_version"`
+	OpenAICodexOAuthPinnedVersion           string `json:"openai_codex_oauth_pinned_version"`
 	OpenAICodexClientVersionSynced          string `json:"openai_codex_client_version_synced"`
 	OpenAICodexVersionAutoSyncEnabled       bool   `json:"openai_codex_version_auto_sync_enabled"`
 	ClaudeCodeClientVersion                 string `json:"claude_code_client_version"`

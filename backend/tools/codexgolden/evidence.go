@@ -50,6 +50,10 @@ var fullScenarioNames = []string{"ws_initial", "ws_tool_loop", "http_fallback_to
 var traceOutputDir string
 
 type captureMetadata struct {
+	GatewayTransport         string            `json:"candidate_transport,omitempty"`
+	GatewayBinaryHash        string            `json:"gateway_binary_sha256,omitempty"`
+	GoEvidenceHashes         map[string]string `json:"go_evidence_sha256,omitempty"`
+	PackageFilesHash         string            `json:"package_files_sha256,omitempty"`
 	RustBinaryHash           string            `json:"rust_binary_sha256,omitempty"`
 	RustBuild                string            `json:"rust_build,omitempty"`
 	RustEvidenceHashes       map[string]string `json:"rust_evidence_sha256,omitempty"`
@@ -169,7 +173,10 @@ func readCaptureMetadata(dir string) (captureMetadata, error) {
 		return meta, fmt.Errorf("invalid recording metadata: %s", reason)
 	}
 	hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
-	if meta.Version == "codex-cli 0.177.3" {
+	if err := meta.validateMatrix(); err != nil {
+		return invalid(err.Error())
+	}
+	if meta.Version == rustReleaseCLI {
 		if meta.Commit != "58a34cdec07973026e933ce8ee6d436df11d22b9" || meta.BinaryHash != "09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e" ||
 			meta.ModelsHash != "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb" || meta.SourceBuildReceiptHash != "" {
 			return invalid("unexpected 0.177.3 release inputs")
@@ -277,7 +284,7 @@ func validateScenarioFiles(dir string) error {
 }
 
 func (meta captureMetadata) isRustGateway() bool {
-	return meta.Recorder == "backend/tools/codexgolden gateway" && meta.Version == "codex-cli 0.177.3"
+	return meta.Recorder == "backend/tools/codexgolden gateway" && (meta.Version == rustReleaseCLI || (meta.Version == matrixCLI && meta.GatewayTransport == "rust"))
 }
 
 func validateCoreTransports(meta captureMetadata, records map[recordKey]record) error {

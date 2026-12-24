@@ -20,17 +20,19 @@ func RustCodexEligible(a *Account) bool {
 	return (id == "" || id == openai.ClientID) && strings.TrimSpace(a.GetCredential("oauth_client_registration")) == ""
 }
 
-func rustCodexEnabled(a *Account) bool {
-	return RustCodexEligible(a) && codextransport.Enabled(a.ID)
+// The protocol is pinned for ordinary Codex OAuth regardless of the transport
+// chosen for this session. Delegated requests keep their provider's contract.
+func (s *OpenAIGatewayService) usesPinnedCodexProfile(a *Account) bool {
+	return RustCodexEligible(a) && (s == nil || !s.pluginManager.ShouldRouteOpenAIOAuth(a))
 }
 
 func rustCodexTarget(a *Account, h http.Header) bool {
 	return RustCodexEligible(a) && codextransport.Target(a.ID, h)
 }
 
-// The 0.177.3 release uses models-manager's catalog and core/src/client.rs
-// request rules. Keep this opt-in contract out of the Go auto-update list.
-var codexWireRelease1773 = codexWireProfile{
+// The 0.180.0 release uses models-manager's catalog and core/src/client.rs
+// request rules. Do not promote this version in the legacy sync allowlist.
+var codexPinnedWireProfile = codexWireProfile{
 	Name:                       codextransport.Version,
 	BaseInstructionsInInput:    true,
 	ClearContentItemMetadata:   true,
@@ -44,6 +46,17 @@ func releaseCodexIdentity(id codexOutboundIdentity) codexOutboundIdentity {
 	id.version = codextransport.Version
 	id.userAgent = openai.SetCodexUserAgentVersion(id.userAgent, id.version)
 	return id
+}
+
+// PinCodexVersion updates only fields present on an eligible endpoint. OAuth
+// exchange omits both fields and some auxiliary calls only send a user agent.
+func PinCodexVersion(h http.Header) {
+	if h.Get("Version") != "" {
+		h.Set("Version", codextransport.Version)
+	}
+	if updated := openai.SetCodexUserAgentVersion(h.Get("User-Agent"), codextransport.Version); updated != "" {
+		h.Set("User-Agent", updated)
+	}
 }
 
 // Final transport guard for auxiliary clients that bypass the session builder.
@@ -102,6 +115,17 @@ func withCodexHTTPPlan(req *http.Request, a *Account, models *codextransport.Dec
 		v.owner = a.ID
 	}
 	return req.WithContext(context.WithValue(req.Context(), codexHTTPTransportKey{}, v))
+}
+
+// CodexHTTPReleaseEligible reads the credential owner's admission snapshot.
+// HTTP headers, a shared TLS profile and the business marker alone cannot
+// enable the release. Do not re-plan the transport during a Go fallback.
+func CodexHTTPReleaseEligible(req *http.Request) bool {
+	if req == nil || !CodexBusinessHTTPFromContext(req.Context()) {
+		return false
+	}
+	v, _ := req.Context().Value(codexHTTPTransportKey{}).(codexHTTPTransport)
+	return v.eligible
 }
 
 // CodexHTTPDecision is resolved after destination validation. The recovery

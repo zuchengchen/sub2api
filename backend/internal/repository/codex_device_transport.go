@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/proxyurl"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/tlsfingerprint"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/imroc/req/v3"
 )
 
@@ -161,6 +162,13 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 		}
 		body = b
 	}
+	owner, eligible := t.rustAuxiliaryOwner(r, body)
+	release := eligible
+	// Credit redemption uses the same verified quota owner, but remains
+	// Go-only. Never grant it a Rust attempt or a second delivery.
+	if !t.authCode && !t.refresh && r.Method == http.MethodPost && isCodexQuotaRequest(r) {
+		release = service.CodexAuxiliaryAccountFromContext(r.Context()) > 0
+	}
 	headers := r.Header
 	if t.authCode {
 		// A login client is built without the AuthManager's product headers.
@@ -171,12 +179,19 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 				delete(headers, name)
 			}
 		}
+	} else if release {
+		// Decide eligibility using the endpoint, credential owner and grant.
+		// Bind both pool keys to the same version without mutating the caller.
+		headers = headers.Clone()
+		service.PinCodexVersion(headers)
 	}
 	ordered := codexDeviceOrderedHeaders(r.URL.String(), headers)
-	if !t.authCode {
+	if release {
+		ordered = appendCodexReleaseEncoding(ordered)
+	} else if !t.authCode {
 		ordered = appendCodexResponseEncoding(r, ordered)
 	}
-	resp, goAttempt, err := t.tryRustAuxiliary(r, headers, ordered, body)
+	resp, goAttempt, err := t.tryRustAuxiliary(r, headers, ordered, body, owner, eligible)
 	if resp != nil || err != nil {
 		return resp, err
 	}
@@ -193,9 +208,9 @@ func (t *codexDeviceRoundTripper) RoundTrip(r *http.Request) (*http.Response, er
 		}
 	} else if t.authH2 {
 		pool = codexAuthH2Pool
-		identity = codexAuthPoolKey(r.Context(), r.URL.String(), r.Header, body)
+		identity = codexAuthPoolKey(r.Context(), r.URL.String(), headers, body)
 	} else if isCodexQuotaRequest(r) {
-		identity = codexQuotaPoolKey(r.Context(), r.Header)
+		identity = codexQuotaPoolKey(r.Context(), headers)
 		if codexwire.CodexCustomCAConfigured() {
 			var err error
 			profile, err = codexwire.WithCodexCustomCA(tlsfingerprint.BuiltinProfile("rustls-h2"))

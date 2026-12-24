@@ -251,6 +251,15 @@ func (s *OpenAIGatewayService) buildOpenAIWSHeaders(
 	// x-codex-installation-id 写回来（legacy compact 依赖它们，源头不能删），
 	// 所以那些通道在归一化之后必须再执行一次同一收口——终态线序以最后一步为准。
 	if account != nil && account.UsesOpenAICodexProtocol() {
+		// Native passthrough and pooled dials share this final handshake
+		// projection. Keep lineage in each create frame, never in the upgrade.
+		if raw := headers.Get(openAIWSTurnMetadataHeader); raw != "" && s.pinnedCodexMetadata(account, headers) {
+			projected, err := codexTurnMetadataHeaderJSON([]byte(raw), true)
+			if err != nil {
+				return nil, sessionResolution, fmt.Errorf("project Codex WS turn metadata: %w", err)
+			}
+			headers.Set(openAIWSTurnMetadataHeader, string(projected))
+		}
 		projectCodexOutboundHeaders(headers, true)
 	}
 

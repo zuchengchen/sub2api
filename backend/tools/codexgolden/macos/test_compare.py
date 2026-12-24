@@ -18,6 +18,57 @@ digest = "d" * 64
 bad = (ValueError, RuntimeError, TypeError, KeyError)
 
 
+class EvidenceTests(unittest.TestCase):
+    def test_product_header_correspondence(self):
+        verify = C["check_product_headers"]
+        for mac in (False, True):
+            base = dict(header_names=["version", "user-agent", "x-extra"], path=C["RESPONSES"],
+                        client_version=C["VERSION"], version=C["VERSION"], macos_client=mac,
+                        client_ua_sha256=digest)
+            row = dict(base)
+            verify(row, mac)
+            self.assertNotIn("client_ua_sha256", row)
+            self.assertNotIn("macos_client", row)
+            verify(dict(path=C["TOKEN"], header_names=["content-type"]), mac)
+            verify(dict(base, path=C["TOKEN"]), mac)
+            for key in ("version", "client_version", "macos_client", "client_ua_sha256"):
+                row = dict(base)
+                del row[key]
+                with self.subTest(missing=key, mac=mac), self.assertRaises(bad):
+                    verify(row, mac)
+            for extra in (dict(macos_client=not mac), dict(client_ua_sha256=""),
+                          dict(path=C["TOKEN"], header_names=["content-type"]),
+                          dict(path=C["TOKEN"], version="0.177.3"),
+                          dict(header_names=["user-agent", "version", "user-agent"])):
+                with self.assertRaises(bad):
+                    verify(dict(base, **extra), mac)
+
+    def test_linux_release_and_recorder(self):
+        verify = C["check_linux_metadata"]
+        for mode in C["MODES"]:
+            meta = dict(recorder="backend/tools/codexgolden", tls_mode=mode,
+                        codex_version="codex-cli 0.180.0", source_commit=C["COMMIT"],
+                        binary_sha256=C["LINUX_BINARY"], models_sha256=C["MODELS"],
+                        package_files_sha256=C["LINUX_PACKAGE"], scenarios=C["CASES"],
+                        strace_guard=True, outbound_leaks=None)
+            verify(meta, mode)
+            verify(dict(meta, outbound_leaks=[]), mode)
+            for key in ("package_files_sha256", "source_commit", "binary_sha256", "outbound_leaks"):
+                row = dict(meta)
+                del row[key]
+                with self.assertRaises(bad):
+                    verify(row, mode)
+            for extra in (dict(package_files_sha256=digest), dict(source_commit="b"*40),
+                          dict(models_sha256=digest), dict(binary_sha256=digest),
+                          dict(recorder="backend/tools/codexgolden gateway"), dict(candidate_transport="go"),
+                          dict(gateway_binary_sha256=digest), dict(rust_build="wrong"),
+                          dict(go_evidence_sha256={}), dict(source_build_receipt_sha256=digest),
+                          dict(codex_version="codex-cli 0.177.3"), dict(strace_guard=False),
+                          dict(outbound_leaks=["unexpected"]), dict(scenarios=C["CASES"][:-1])):
+                with self.assertRaises(bad):
+                    verify(dict(meta, **extra), mode)
+
+
 class Tests(unittest.TestCase):
     @classmethod
     def invoke(cls, root):
@@ -95,7 +146,7 @@ class Tests(unittest.TestCase):
             # query is guaranteed to carry the version in the core projection.
             i = next(i for i, line in enumerate(lines)
                      if json.loads(line).get("target", "").split("?", 1)[0] == C["MODELS_PATH"])
-            stale = lines[i].replace(b"0.177.3", b"0.166.0")
+            stale = lines[i].replace(b"0.180.0", b"0.166.0")
             self.assertNotEqual(stale, lines[i])
             lines[i] = stale
 
@@ -103,8 +154,15 @@ class Tests(unittest.TestCase):
             lines[0], lines[1] = lines[1], lines[0]
 
         def unknown_route(lines):
-            i = next(i for i, line in enumerate(lines) if b"/backend-api/ps/mcp" in line)
-            lines[i] = lines[i].replace(b"/backend-api/ps/mcp", b"/backend-api/ps/unknown")
+            # MCP startup traffic is optional. Always mutate an actual HTTP
+            # route and require the projection to reject it.
+            i = next((i for i, line in enumerate(lines)
+                      if json.loads(line).get("target") == "/backend-api/ps/mcp"), None)
+            if i is None:
+                i = next(i for i, line in enumerate(lines) if json.loads(line)["kind"] == "http_request")
+            row = json.loads(lines[i])
+            row["target"] = "/backend-api/ps/unknown"
+            lines[i] = json.dumps(row).encode()
 
         with self.assertRaises(RuntimeError):
             self.sample(terminator=b"")
@@ -116,6 +174,49 @@ class Tests(unittest.TestCase):
         for fn in (lambda raw: raw[:-8], lambda raw: b"{}", lambda raw: raw + raw):
             with self.assertRaises(RuntimeError):
                 self.sample(change_sidecar=fn)
+
+    def test_statsig_shape_and_inventory(self):
+        route = "/backend-api/wham/statsig/bootstrap"
+        self.assertEqual(self.linux["record_order"].count("statsig_bootstrap"), 1)
+
+        def mutate(fn):
+            def apply(lines):
+                i = next(i for i, raw in enumerate(lines) if json.loads(raw).get("target") == route)
+                row = json.loads(lines[i])
+                fn(row)
+                body = json.dumps(row["body_json"], separators=(",", ":"), ensure_ascii=False)
+                row["body_wire_len"] = len(body.encode())
+                for h in row["headers"]:
+                    if h["name"].lower() == "content-length":
+                        h["value"] = str(row["body_wire_len"])
+                lines[i] = json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode()
+            return apply
+
+        # Re-encoding alone must leave a valid control. Negative bodies have
+        # matching lengths so a framing error cannot mask a classifier defect.
+        self.assertEqual(self.sample(mutate(lambda r: None))["record_order"], self.linux["record_order"])
+        for mutate_row in (
+            lambda r: r.update(method="GET"), lambda r: r.update(target=route + "?s=1"),
+            lambda r: r.update(hop="gateway_upstream"),
+            lambda r: r["tls"].update(server_name="unexpected.invalid"),
+            lambda r: next(h for h in r["headers"] if h["name"].lower() in ("host", ":authority")).update(value="unexpected.invalid"),
+            lambda r: r["body_json"].update(app_version="0.177.3"),
+            lambda r: r["body_json"].update(system_name="macos"),
+            lambda r: r["body_json"].update(stable_id=""),
+            lambda r: r["body_json"].pop("locale"),
+            lambda r: r["body_json"].update(window_type="cli"),
+            lambda r: r["body_json"].update(unclassified={}),
+        ):
+            with self.subTest(mutation=mutate_row), self.assertRaises(RuntimeError):
+                self.sample(mutate(mutate_row))
+        for count in (0, 2):
+            peer = self.peer()
+            trace = peer["record_order"]
+            i = trace.index("statsig_bootstrap")
+            trace[i:i+1] = ["statsig_bootstrap"] * count
+            peer["record_count"] = len(trace)
+            with self.assertRaises(bad):
+                compare_case(peer, self.linux, self.mode)
 
     def peer(self):
         # An in-memory comparison unit test only. It has neither a package,
@@ -197,8 +298,9 @@ class Tests(unittest.TestCase):
             cases = [dict(scenario=name, policy_sha256=digest, records_sha256=fingerprint,
                           ws_lifecycle_sha256=digest, ws_evidence_sha256=digest)
                      for name in C["CASES"]]
-            skeleton["modes"].append(dict(trust=mode, cases=cases, os="darwin", arch="arm64",
-                                          models_sha256=C["MODELS"], version="0.177.3",
+            skeleton["modes"].append(dict(trust=mode, cases=cases, os="darwin",
+                                          arch={"arm64": "arm64", "x86_64": "amd64"}[arch],
+                                          models_sha256=C["MODELS"], version="0.180.0",
                                           local_ca_sha256=fingerprint, recorder_stdout_sha256=digest,
                                           recorder_stderr_sha256=digest))
         def verify(item):
@@ -208,6 +310,10 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(verify(skeleton), skeleton)
         for mutate in (lambda d: d.update(started_ns=9), lambda d: d.update(attempt="2"),
+                       lambda d: d.update(started_ns=10.5), lambda d: d.update(finished_ns=21),
+                       lambda d: d.update(source="f"*40), lambda d: d.update(tag="rust-v0.177.3"),
+                       lambda d: d.update(release_sha256=digest),
+                       lambda d: d["modes"][0].update(version="0.177.3"),
                        lambda d: d.update(revision="f" * 40), lambda d: d.update(run="2"),
                        lambda d: d["modes"].pop(), lambda d: d["modes"][0]["cases"].pop(),
                        lambda d: d["modes"][0]["cases"].append(d["modes"][0]["cases"][0]),

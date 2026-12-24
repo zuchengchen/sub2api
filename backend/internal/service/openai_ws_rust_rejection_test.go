@@ -84,7 +84,7 @@ func TestOpenAIWSRustRejectionRequiresCompleteBody(t *testing.T) {
 						t.Error(err)
 					}
 				}
-				write('H', fmt.Sprintf(`{"status":%d,"headers":[["cf-mitigated","challenge"]],"v":1,"protocol":"HTTP/1.1","version":"0.177.3","build":"codex-transport/0.1.0"}`, tc.status))
+				write('H', fmt.Sprintf(`{"status":%d,"headers":[["cf-mitigated","challenge"]],"v":1,"protocol":"HTTP/1.1","version":"0.180.0","build":"codex-transport/0.1.0"}`, tc.status))
 				if tc.prefix != "" {
 					write('D', tc.prefix)
 				}

@@ -101,6 +101,9 @@ func SessionStoreEnabled() bool {
 // Never create a binding during a speculative lookup.
 func HasStoredSession(account int64, scoped string) (bool, error) {
 	s := sharedStore.Load()
+	if path := os.Getenv(RolloutEnv); path != "" && (s == nil || s.path != path) {
+		return false, errUnavailable
+	}
 	if s == nil || s.path != os.Getenv(RolloutEnv) || account <= 0 || scoped == "" {
 		return false, nil
 	}
