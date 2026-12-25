@@ -46,7 +46,7 @@ func TestCodexSourceBuildAuthIdentityIsRequestAndAccountBound(t *testing.T) {
 	for _, id := range []int64{account.ID, account.ID + 1} {
 		ua, origin := CodexAuthIdentityForContext(openai.WithCodexAuthAccount(bound, id))
 		if id == account.ID {
-			require.Equal(t, codexSourceTestUA, ua)
+			require.Equal(t, codexSourceMacTestUA, ua)
 			require.Equal(t, "codex_cli_rs", origin)
 		} else {
 			require.Contains(t, ua, "/0.166.0")
@@ -117,10 +117,10 @@ func TestCodexSourceBuildUnauthorizedRecoveryKeepsIdentityWithoutPersistingIt(t 
 			authHeaders := <-observedAuth
 			require.Equal(t, int32(1), executor.calls.Load())
 			if sourceBuild {
-				require.Equal(t, codexSourceTestUA, authHeaders.Get("User-Agent"))
+				require.Equal(t, codexSourceMacTestUA, authHeaders.Get("User-Agent"))
 				require.Equal(t, "codex_cli_rs", authHeaders.Get("Originator"))
 			} else {
-				require.Contains(t, authHeaders.Get("User-Agent"), "codex_exec/0.166.0")
+				require.Equal(t, "codex_exec/0.166.0 (Mac OS 15.1.0; arm64) unknown (codex_exec; 0.166.0)", authHeaders.Get("User-Agent"))
 				require.Equal(t, "codex_exec", authHeaders.Get("Originator"))
 			}
 			require.Empty(t, authHeaders.Get("Version"), "credential plane has no version header")
@@ -136,7 +136,7 @@ func TestCodexSourceBuildWSRecoveryCarriesOnlyCurrentHeaderIdentity(t *testing.T
 	account, repo, executor, provider := newOpenAIRecoveryFixture()
 	executor.refresh = func(ctx context.Context, latest *Account) (map[string]any, error) {
 		ua, origin := CodexAuthIdentityForContext(openai.WithCodexAuthAccount(ctx, latest.ID))
-		require.Equal(t, codexSourceTestUA, ua)
+		require.Equal(t, codexSourceMacTestUA, ua)
 		require.Equal(t, "codex_cli_rs", origin)
 		credentials := shallowCopyMap(latest.Credentials)
 		credentials["access_token"] = "repaired-access"

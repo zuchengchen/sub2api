@@ -373,7 +373,7 @@ func (s *RateLimitService) probeOpenAI429RecoveryHTTP(ctx context.Context, accou
 	req.Header.Set("Originator", canonical.originator)
 	req.Header.Set("Version", canonical.version)
 	req.Header.Set("User-Agent", canonical.userAgent)
-	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
+	enforceAccountCodexIdentityHeaders(req.Header, account.GetOpenAIUserAgent(), account)
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
 	proxyURL := ""

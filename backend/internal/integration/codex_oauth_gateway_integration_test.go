@@ -712,8 +712,18 @@ func (f *codexIntegrationGateway) testHTTPMissingReasoning(t *testing.T) {
 func (f *codexIntegrationGateway) testHTTPComplete(t *testing.T) {
 	f.completedHTTP(t, f.keys[0], "http-complete", "/v1/responses")
 	f.completedHTTP(t, f.keys[0], "http-duplicate-terminal", "/backend-api/codex/responses")
-	require.Len(t, f.upstream.requestsFor("http-complete"), 1)
-	require.Len(t, f.upstream.requestsFor("http-duplicate-terminal"), 1)
+	for _, marker := range []string{"http-complete", "http-duplicate-terminal"} {
+		records := f.upstream.requestsFor(marker)
+		require.Len(t, records, 1)
+		requireMacOSCodexIntegrationIdentity(t, records[0].header)
+	}
+}
+
+func requireMacOSCodexIntegrationIdentity(t *testing.T, headers http.Header) {
+	t.Helper()
+	require.Equal(t, "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)", headers.Get("User-Agent"))
+	require.Equal(t, "codex-tui", headers.Get("originator"))
+	require.Equal(t, "0.180.0", headers.Get("version"))
 }
 
 // Only the token endpoint refusal is simulated here. The access check must
@@ -893,6 +903,7 @@ func (f *codexIntegrationGateway) testWSComplete(t *testing.T) {
 	records := f.upstream.requestsFor(marker)
 	require.Len(t, records, 1)
 	require.True(t, records[0].websocket)
+	requireMacOSCodexIntegrationIdentity(t, records[0].header)
 	after := f.gateway.SnapshotOpenAIWSPoolMetrics()
 	if f.mode == "ctx_pool" {
 		require.Greater(t, after.AcquireTotal, before.AcquireTotal)

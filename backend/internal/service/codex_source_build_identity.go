@@ -40,6 +40,9 @@ func withCodexSourceBuildAuthIdentity(ctx context.Context, account *Account, hea
 		}
 		return ctx
 	}
+	if usesMacOSCodexIdentity(account) {
+		identity = identity.withMacOSPlatform()
+	}
 	return context.WithValue(ctx, codexSourceBuildAuthKey{}, codexSourceBuildAuthSnapshot{accountID: account.ID, identity: identity})
 }
 

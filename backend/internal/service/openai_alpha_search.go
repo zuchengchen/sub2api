@@ -311,7 +311,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchResponsesWebSearchRequest(c
 	}
 	applyCodexAccountIdentityHeaders(req.Header, codexAccountIdentitySource(c, account), apiKeyID)
 	applyCodexFingerprintConvergenceHeaders(c, codexAccountIdentitySource(c, account), req.Header)
-	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+	enforceAccountCodexIdentityHeaders(req.Header, s.codexIdentityOverrideUA(account), account)
 	applyCodexAlphaSearchWireProfile(c, account, req.Header, alphaBody)
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 	if s.usesPinnedCodexProfile(account) {
@@ -454,7 +454,7 @@ func (s *OpenAIGatewayService) buildOpenAIAlphaSearchRequest(ctx context.Context
 		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
 			req.Header.Set("User-Agent", canonical.userAgent)
 		}
-		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		enforceAccountCodexIdentityHeaders(req.Header, s.codexIdentityOverrideUA(account), account)
 	}
 
 	account.ApplyHeaderOverrides(req.Context(), req.Header)

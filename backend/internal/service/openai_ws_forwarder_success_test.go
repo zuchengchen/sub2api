@@ -975,7 +975,7 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthOriginatorCompatibility(t *testi
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Equal(t, openai.CodexDefaultOriginator, captureDialer.lastHeaders.Get("originator"))
-			require.Equal(t, buildCodexCLIUserAgent("0.180.0"), captureDialer.lastHeaders.Get("user-agent"))
+			require.Equal(t, testCodexMacOS180TUIUserAgent, captureDialer.lastHeaders.Get("user-agent"))
 			require.Equal(t, "0.180.0", captureDialer.lastHeaders.Get("version"))
 		})
 	}
@@ -1031,7 +1031,7 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthHonorsAccountUserAgent(t *testin
 		Concurrency: 1,
 		Credentials: map[string]any{
 			"access_token": "oauth-token-1",
-			// 填写于某个历史版本的账号级 UA：指纹要保留，版本段不能被逐字沿用。
+			// 账号级 UA 省略了客户端后缀。出站时保留这一形态，并使用统一平台和版本。
 			"user_agent": "codex-tui/0.125.0 (Mac OS X 15.1.0; arm64) iTerm.app",
 		},
 		Extra: astraHealthyTestExtra(map[string]any{
@@ -1045,7 +1045,7 @@ func TestOpenAIGatewayService_Forward_WSv2_OAuthHonorsAccountUserAgent(t *testin
 	require.NotNil(t, result)
 	require.Equal(t, "codex-tui", captureDialer.lastHeaders.Get("originator"))
 	require.Equal(t,
-		"codex-tui/0.180.0 (Mac OS X 15.1.0; arm64) iTerm.app",
+		"codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown",
 		captureDialer.lastHeaders.Get("user-agent"),
 	)
 	require.Equal(t, "0.180.0", captureDialer.lastHeaders.Get("version"))

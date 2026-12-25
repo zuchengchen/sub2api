@@ -213,7 +213,7 @@ func TestRustIntegrationWorkerCrashRecovery(t *testing.T) {
 
 	publish(`{"mode":"off"}`)
 	reconnectStore()
-	launchRustIntegration(t, filepath.Dir(path), ca)
+	launchRustIntegration(t, filepath.Dir(path), ca, false)
 	require.Equal(t, path, socketPath())
 	expectRustActive(t, 0, 0)
 	for id := range calls {

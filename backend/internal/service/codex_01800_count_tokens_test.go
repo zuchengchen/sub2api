@@ -15,7 +15,7 @@ import (
 func TestCodex01800InputTokensUsesAccountUAOnly(t *testing.T) {
 	pinCodexTestVersion(t, "0.166.0")
 	const old = "codex_exec/0.166.0 (Linux; x86_64) terminal (codex_exec; 0.166.0)"
-	const want = "codex_exec/0.180.0 (Linux; x86_64) terminal (codex_exec; 0.180.0)"
+	const want = "codex_exec/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex_exec; 0.180.0)"
 	for _, path := range []string{"/v1/responses/input_tokens", "/v1/messages/count_tokens"} {
 		t.Run(path, func(t *testing.T) {
 			account := newCodexModelsTestAccount()

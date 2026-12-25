@@ -132,7 +132,8 @@ func checkCodexOfficial164HTTPReplay(t *testing.T, tc codexRegistrationCase) {
 						Credentials: map[string]any{"access_token": "fixture-test-token", "chatgpt_account_id": "acct-golden"},
 						Extra:       astraHealthyTestExtra(map[string]any{"openai_passthrough": passthrough, codexClientFamilyExtraKey: "exec", codexFingerprintSeedExtraKey: testCodexFingerprintSeed})}
 					tc.configure(t, account)
-					wantUA := strings.ReplaceAll(c.Request.UserAgent(), "0.164.0", tc.version)
+					require.Equal(t, "codex_exec/0.164.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex_exec; 0.164.0)", c.Request.UserAgent())
+					wantUA := fmt.Sprintf("codex_exec/%[1]s (Mac OS 15.1.0; arm64) unknown (codex_exec; %[1]s)", tc.version)
 					svc := &OpenAIGatewayService{cfg: cfg, httpUpstream: upstream, tiboRouteDisabled: true}
 					_, err := svc.Forward(context.Background(), c, account, record.Body)
 					require.NoError(t, err)

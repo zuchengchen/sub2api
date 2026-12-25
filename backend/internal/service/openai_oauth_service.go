@@ -648,8 +648,8 @@ func (s *OpenAIOAuthService) RefreshAccountToken(ctx context.Context, account *A
 
 	ctx = openai.WithCodexAuthAccount(ctx, account.ID)
 	ctx = WithCodexAuxiliaryAccount(ctx, account)
-	if profile, ok := resolveCodexDeviceProfile(account); ok {
-		ctx = openai.WithCodexClientUserAgent(ctx, profile.UserAgent)
+	if ua := codexAuxiliaryAccountUserAgent(account); ua != "" {
+		ctx = openai.WithCodexClientUserAgent(ctx, ua)
 	}
 	clientID := account.GetCredential("client_id")
 	info, err := s.RefreshTokenWithClientID(ctx, refreshToken, proxyURL, clientID)
@@ -695,8 +695,8 @@ func (s *OpenAIOAuthService) retireAccountAuthClient(ctx context.Context, accoun
 		return
 	}
 	ctx = openai.WithCodexAuthAccount(ctx, account.ID)
-	if profile, ok := resolveCodexDeviceProfile(account); ok {
-		ctx = openai.WithCodexClientUserAgent(ctx, profile.UserAgent)
+	if ua := codexAuxiliaryAccountUserAgent(account); ua != "" {
+		ctx = openai.WithCodexClientUserAgent(ctx, ua)
 	}
 	client.RetireAuthClient(ctx, account.GetOpenAIRefreshToken(), account.GetCredential("client_id"))
 }
