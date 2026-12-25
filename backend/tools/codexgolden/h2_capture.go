@@ -302,7 +302,7 @@ func (f *fakeUpstream) serveH2(conn net.Conn, id int, front bool) {
 		}
 		w.WriteHeader(resp.StatusCode)
 		if err := copyNativeH2Response(w, resp.Body); err != nil {
-			f.captureError(fmt.Errorf("incomplete actual HTTP/2 fixture response: %w", err))
+			f.captureError(h2DeliveryError(id, o.StreamID, resp.StatusCode, err))
 			return
 		}
 		delivered = true
@@ -329,16 +329,25 @@ func (f *fakeUpstream) serveH2(conn net.Conn, id int, front bool) {
 	}
 }
 
+// These local coordinates join failed writes to the frame trace without
+// including a request URL, headers or body in the diagnostic.
+func h2DeliveryError(conn int, stream uint32, status int, err error) error {
+	return fmt.Errorf("incomplete actual HTTP/2 fixture response: conn=%d stream=%d status=%d: %w", conn, stream, status, err)
+}
+
 // The HTTP/1 pipe is not delivery evidence. Mark completion only after the
 // actual HTTP/2 response writer accepts every body byte and FlushError succeeds.
 func copyNativeH2Response(w http.ResponseWriter, body io.Reader) error {
 	controller := http.NewResponseController(w)
 	if err := controller.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		return err
+		return fmt.Errorf("set write deadline: %w", err)
 	}
 	defer controller.SetWriteDeadline(time.Time{})
-	if _, err := io.Copy(w, body); err != nil {
-		return err
+	if n, err := io.Copy(w, body); err != nil {
+		return fmt.Errorf("copy body after %d bytes: %w", n, err)
 	}
-	return controller.Flush()
+	if err := controller.Flush(); err != nil {
+		return fmt.Errorf("flush: %w", err)
+	}
+	return nil
 }
