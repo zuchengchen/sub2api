@@ -20,7 +20,7 @@ func TestRustProofRejectsErrorAfterCompletion(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	add('H', `{"v":1,"status":101,"version":"0.177.3","protocol":"HTTP/1.1","build":"codex-transport/0.1.0"}`)
+	add('H', `{"v":1,"status":101,"version":"`+codextransport.Version+`","protocol":"HTTP/1.1","build":"codex-transport/0.1.0"}`)
 	add('W', "")
 	add('T', `{"type":"response.completed","note":"E"}`)
 	ok := bytes.Clone(frames.Bytes())
@@ -120,7 +120,7 @@ func TestRustProofComparedSSEIsByteExact(t *testing.T) {
 
 func TestRustProofRequiresBoundWorkerAndBothNativeChannels(t *testing.T) {
 	var zero uint64
-	before := codextransport.Status{Mode: "all", Version: "0.177.3", Protocol: "0.177.3", Build: "codex-transport/0.1.0", Healthy: true}
+	before := codextransport.Status{Mode: "all", Version: codextransport.Version, Protocol: codextransport.Version, Build: "codex-transport/0.1.0", Healthy: true}
 	before.ActiveHTTP, before.ActiveWS, before.Queued = &zero, &zero, &zero
 	after := before
 	after.HTTP.RustAttempts, after.HTTP.TransportErrors = 1, 1

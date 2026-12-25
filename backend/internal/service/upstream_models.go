@@ -1123,9 +1123,9 @@ func (s *AccountTestService) buildOpenAIOAuthUpstreamModelsRequest(ctx context.C
 		)
 	}
 
-	gateway := &OpenAIGatewayService{cfg: s.cfg}
+	gateway := &OpenAIGatewayService{cfg: s.cfg, pluginManager: s.pluginManager}
 	identity := resolveCodexOutboundIdentity(gateway.codexIdentityOverrideUA(account))
-	if rustCodexEnabled(account) {
+	if gateway.usesPinnedCodexProfile(account) {
 		identity = releaseCodexIdentity(identity)
 	}
 	modelsURL, err := buildCodexModelsManifestURL(

@@ -120,8 +120,8 @@ func startAuxRustWorker(t *testing.T, ca []byte) func() {
 				s := codextransport.Snapshot(ctx)
 				require.True(t, s.Healthy)
 				require.NotEmpty(t, s.Build)
-				require.Equal(t, "0.177.3", s.Version)
-				require.Equal(t, "0.177.3", s.Protocol)
+				require.Equal(t, "0.180.0", s.Version)
+				require.Equal(t, "0.180.0", s.Protocol)
 				return kill
 			}
 		}
@@ -344,7 +344,7 @@ func auxRustRefreshContext(ctx context.Context, id int64) context.Context {
 
 func auxRustCheckUA(t *testing.T, h http.Header) {
 	t.Helper()
-	require.Contains(t, h.Get("User-Agent"), "0.177.3")
+	require.Contains(t, h.Get("User-Agent"), "0.180.0")
 	require.NotContains(t, h.Get("User-Agent"), "0.0.0")
 }
 
@@ -368,7 +368,8 @@ func TestRustRepositoryAuxiliary(t *testing.T) {
 		require.Equal(t, "POST", c.method)
 		require.Equal(t, "grant_type=authorization_code&client_id="+openai.ClientID+"&code=synthetic+%7E*&redirect_uri="+url.QueryEscape(openai.DefaultRedirectURI)+"&code_verifier=proof", c.grant)
 		require.Equal(t, "application/x-www-form-urlencoded", c.header.Get("Content-Type"))
-		for _, name := range []string{"User-Agent", "Originator", "Version", "Accept-Encoding"} {
+		require.Equal(t, []string{"zstd,gzip"}, c.header.Values("Accept-Encoding"))
+		for _, name := range []string{"User-Agent", "Originator", "Version"} {
 			require.Empty(t, c.header.Values(name), name)
 		}
 	})
@@ -486,7 +487,7 @@ func TestRustRepositoryAuxiliary(t *testing.T) {
 			auxRustCheckUA(t, c.header)
 			require.Equal(t, "Bearer synthetic", c.header.Get("Authorization"))
 			require.Equal(t, "workspace", c.header.Get("ChatGPT-Account-Id"))
-			require.Empty(t, c.header.Values("Accept-Encoding"))
+			require.Equal(t, []string{"zstd,gzip"}, c.header.Values("Accept-Encoding"))
 			require.Empty(t, c.header.Values("Version"))
 		}
 	})
@@ -534,7 +535,7 @@ func TestRustRepositoryAuxiliary(t *testing.T) {
 			}
 			c := tr.check(t, before, 1, 0, 0, path)[0]
 			auxRustCheckUA(t, c.header)
-			require.Equal(t, "0.177.3", c.header.Get("Version"))
+			require.Equal(t, "0.180.0", c.header.Get("Version"))
 			require.NotEmpty(t, c.header.Get("Originator"))
 			require.Equal(t, "Bearer synthetic", c.header.Get("Authorization"))
 			require.Equal(t, "workspace", c.header.Get("ChatGPT-Account-Id"))
@@ -542,7 +543,7 @@ func TestRustRepositoryAuxiliary(t *testing.T) {
 				require.Equal(t, "GET", c.method)
 				q, err := url.ParseQuery(c.query)
 				require.NoError(t, err)
-				require.Equal(t, []string{"0.177.3"}, q["client_version"])
+				require.Equal(t, []string{"0.180.0"}, q["client_version"])
 			} else {
 				require.Equal(t, "POST", c.method)
 				body := c.payload
@@ -718,7 +719,7 @@ func (tr *auxRustTrace) live(t *testing.T, server *httptest.Server, path string)
 	require.Equal(t, "v=0\r\n", string(sdp))
 	require.NoError(t, resp.Body.Close())
 	h := resp.Request.Header.Clone()
-	require.Equal(t, "0.177.3", h.Get("Version"))
+	require.Equal(t, "0.180.0", h.Get("Version"))
 	auxRustCheckUA(t, h)
 	h.Del("Accept")
 	h.Del("Content-Type")
@@ -765,7 +766,7 @@ func (tr *auxRustTrace) live(t *testing.T, server *httptest.Server, path string)
 	require.Empty(t, calls[1].header.Values("Sec-WebSocket-Extensions"))
 	for _, c := range calls {
 		auxRustCheckUA(t, c.header)
-		require.Equal(t, []string{"0.177.3"}, c.header.Values("Version"))
+		require.Equal(t, []string{"0.180.0"}, c.header.Values("Version"))
 		require.Empty(t, c.header.Values("OpenAI-Beta"))
 		for _, key := range []string{"Session-Id", "X-Session-Id", "Thread-Id", "Authorization", "ChatGPT-Account-Id", "X-Oai-Attestation", "OpenAI-Alpha", "Originator"} {
 			require.Equal(t, h.Values(key), c.header.Values(key), key)

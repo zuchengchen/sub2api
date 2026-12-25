@@ -142,6 +142,10 @@ func (s *OpenAIGatewayService) deferLegacyCodexPreconnect(ctx context.Context, c
 		if errors.Is(err, ErrStickySessionNotFound) {
 			return 0, nil
 		}
+		// Only an explicit miss proves that no sticky owner exists.
+		if c.GetHeader("Version") == "0.180.0" && err == nil && id <= 0 {
+			return 0, errors.New("invalid sticky session owner")
+		}
 		return id, err
 	}
 	id, err := lookup(hash)
@@ -150,6 +154,19 @@ func (s *OpenAIGatewayService) deferLegacyCodexPreconnect(ctx context.Context, c
 	}
 	if err != nil {
 		return true
+	}
+	// The 0.180.0 exception is for new sessions only. An existing
+	// sticky binding or a durable route requires first-frame admission.
+	if c.GetHeader("Version") == "0.180.0" {
+		if id > 0 {
+			return true
+		}
+		scoped := codexTransportSession(c, account, session)
+		if scoped == "" {
+			return true
+		}
+		found, err := stored(account.ID, scoped)
+		return err != nil || found
 	}
 	if id <= 0 || id != account.ID {
 		return false

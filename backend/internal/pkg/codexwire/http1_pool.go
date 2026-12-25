@@ -15,9 +15,9 @@ import (
 	"time"
 )
 
-// H1Pool is a client-owned pool for auxiliary Codex clients. Responses and web
-// callers continue to use DoHTTP1's fresh-connection contract. Keys must identify
-// one effective credential snapshot; no key or credential is logged here.
+// H1Pool is client-owned. Use separate pools for auxiliary clients and
+// explicitly admitted turn requests. Other callers retain DoHTTP1's dedicated
+// socket. Neither keys nor credentials may be logged.
 type H1Pool struct {
 	opts      H1PoolOptions
 	mu        sync.Mutex
@@ -25,6 +25,7 @@ type H1Pool struct {
 	idle      map[string][]*h1PooledConn
 	all       map[*h1PooledConn]struct{}
 	idleCount int
+	finishing int // bounded workers confirming chunked turn terminators
 }
 
 type H1PoolOptions struct {
@@ -184,6 +185,10 @@ func (p *H1Pool) acquire(ctx context.Context, key, scheme, addr, proxyURL string
 // Do sends exactly once. A stale socket or uncertain write is reported to the
 // caller, never automatically replayed (including OAuth codes and consume POSTs).
 func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []HeaderKV, body []byte, proxyURL, key string, opts HTTP1Options) (*http.Response, error) {
+	return p.do(ctx, method, rawURL, ordered, body, proxyURL, key, opts, nil)
+}
+
+func (p *H1Pool) do(ctx context.Context, method, rawURL string, ordered []HeaderKV, body []byte, proxyURL, key string, opts HTTP1Options, turn *h1TurnBody) (*http.Response, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
@@ -199,9 +204,17 @@ func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 		}
 		addr = net.JoinHostPort(u.Hostname(), port)
 	}
-	partition := key + "|" + proxyURL + "|" + u.Scheme + "|" + u.Host
-	if opts.TLSProfile != nil {
-		partition += "|" + opts.TLSProfile.Name + "|" + opts.TLSProfile.RootCAID
+	var partition string
+	if turn != nil {
+		partition, err = h1TurnPartition(key, method, u, ordered, proxyURL, opts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		partition = key + "|" + proxyURL + "|" + u.Scheme + "|" + u.Host
+		if opts.TLSProfile != nil {
+			partition += "|" + opts.TLSProfile.Name + "|" + opts.TLSProfile.RootCAID
+		}
 	}
 	wire, err := buildHTTP1RequestBytes(method, u.RequestURI(), u.Host, ordered, body)
 	if err != nil {
@@ -221,11 +234,15 @@ func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 			}
 		})
 	}
+	attempted := false
 	fail := func(err error) (*http.Response, error) {
 		stopCancel()
 		p.discard(c)
 		if cause := ctx.Err(); cause != nil {
-			return nil, cause
+			err = cause
+		}
+		if turn != nil && attempted {
+			err = errors.Join(errTurnDeliveryUncertain, err)
 		}
 		return nil, err
 	}
@@ -233,11 +250,14 @@ func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 		return fail(err)
 	}
 	if opts.ResponseHeaderTimeout > 0 {
-		_ = c.nc.SetDeadline(time.Now().Add(opts.ResponseHeaderTimeout))
+		if err := c.nc.SetDeadline(time.Now().Add(opts.ResponseHeaderTimeout)); turn != nil && err != nil {
+			return fail(err)
+		}
 	}
 	if err := beginOAuthWrite(ctx); err != nil {
 		return fail(err)
 	}
+	attempted = true
 	if n, err := c.nc.Write(wire); err != nil {
 		return fail(err)
 	} else if n != len(wire) {
@@ -247,12 +267,18 @@ func (p *H1Pool) Do(ctx context.Context, method, rawURL string, ordered []Header
 	if err != nil {
 		return fail(fmt.Errorf("read response: %w", err))
 	}
-	_ = c.nc.SetDeadline(time.Time{})
-	reusable := !resp.Close && (resp.ContentLength >= 0 || (len(resp.TransferEncoding) == 1 && strings.EqualFold(resp.TransferEncoding[0], "chunked")))
+	if turn != nil && (resp.StatusCode < 200 || resp.ProtoMajor != 1) {
+		return fail(errors.New("codexwire: expected a final HTTP/1 response"))
+	}
+	resetErr := c.nc.SetDeadline(time.Time{})
+	reusable := (turn == nil || resetErr == nil) && !resp.Close && (resp.ContentLength >= 0 || (len(resp.TransferEncoding) == 1 && strings.EqualFold(resp.TransferEncoding[0], "chunked")))
 	b := &h1PooledBody{body: resp.Body, pool: p, conn: c, stopCancel: stopCancel, reusable: reusable}
 	if resp.Body == http.NoBody || resp.ContentLength == 0 {
 		b.stopCancel()
 		b.eof.Store(true)
+	}
+	if turn != nil {
+		return turn.bind(resp, b), nil
 	}
 	resp.Body = b
 	return resp, nil

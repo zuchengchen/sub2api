@@ -122,7 +122,7 @@ func launchRustIntegration(t *testing.T, dir string, ca []byte) func() {
 					// A killed worker leaves a socket until the replacement binds.
 					continue
 				}
-				if err != nil || h.V != ipcVersion || h.Status != 200 || h.Protocol != "ipc/1" || h.Version != "0.177.3" || h.Build == "" {
+				if err != nil || h.V != ipcVersion || h.Status != 200 || h.Protocol != "ipc/1" || h.Version != "0.180.0" || h.Build == "" {
 					t.Fatalf("health handshake mismatch: %v", err)
 				}
 				return kill
@@ -228,7 +228,7 @@ func TestRustIntegrationHTTPStreamingAndCancellation(t *testing.T) {
 			srv, root := rustTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				data, err := io.ReadAll(r.Body)
-				if err != nil || r.Method != "POST" || r.Header.Get("Version") != "0.177.3" || r.Header.Get("Authorization") != "Bearer synthetic-test" ||
+				if err != nil || r.Method != "POST" || r.Header.Get("Version") != "0.180.0" || r.Header.Get("Authorization") != "Bearer synthetic-test" ||
 					string(data) != "body" || r.ContentLength != 4 || (r.ProtoMajor == 2) != h2 {
 					t.Error("HTTP request metadata or body changed")
 					w.WriteHeader(400)
@@ -313,7 +313,7 @@ func TestRustIntegrationWSMessagesAndClose(t *testing.T) {
 			outgoing := append(bytes.Repeat([]byte{'x'}, (1<<20)-1), []byte("界")...)
 			srv, root := rustTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer synthetic-test" ||
-					r.Header.Get("version") != "0.177.3" || strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") != compress {
+					r.Header.Get("version") != "0.180.0" || strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") != compress {
 					t.Error("wrong upgrade metadata")
 					w.WriteHeader(400)
 					return

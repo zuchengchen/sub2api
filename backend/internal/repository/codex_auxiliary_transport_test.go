@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -69,15 +71,17 @@ func TestOAuthExchangeCodePreservesOfficialRawFormOrder(t *testing.T) {
 }
 
 func TestCodexQuotaCustomCASeparatesCredentialsAndPreservesWebTrust(t *testing.T) {
+	t.Setenv(codextransport.RolloutEnv, "")
 	t.Setenv(codexDeviceClientDisabledEnv, "")
 	t.Setenv("SSL_CERT_FILE", "")
 	type capture struct {
 		account, token, remote string
 		proto                  int
+		headers                http.Header
 	}
 	seen := make(chan capture, 16)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- capture{r.Header.Get("Chatgpt-Account-Id"), r.Header.Get("Authorization"), r.RemoteAddr, r.ProtoMajor}
+		seen <- capture{r.Header.Get("Chatgpt-Account-Id"), r.Header.Get("Authorization"), r.RemoteAddr, r.ProtoMajor, r.Header.Clone()}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{}`)
 	}))
@@ -88,6 +92,11 @@ func TestCodexQuotaCustomCASeparatesCredentialsAndPreservesWebTrust(t *testing.T
 		if r.Method != http.MethodConnect || r.Host != strings.TrimPrefix(srv.URL, "https://") {
 			http.Error(w, "unexpected proxy target", http.StatusForbidden)
 			return
+		}
+		for _, name := range []string{"Authorization", "Chatgpt-Account-Id", "Originator", "Version"} {
+			if r.Header.Get(name) != "" {
+				t.Errorf("unexpected %s on proxy CONNECT", name)
+			}
 		}
 		remote, err := net.Dial("tcp", r.Host)
 		if err != nil {
@@ -133,6 +142,34 @@ func TestCodexQuotaCustomCASeparatesCredentialsAndPreservesWebTrust(t *testing.T
 	require.NotEqual(t, a1.remote, b.remote, "two credentials on the same factory must not share a connection")
 	rotated := get("acct-a", "synthetic-rotated", "/backend-api/wham/usage")
 	require.NotEqual(t, a1.remote, rotated.remote, "credential rotation changes the connection partition")
+	// Exercise the real quota request shape over a shared proxy. A stale
+	// configured version must not fragment the pool for the same owner.
+	const old = "codex_exec/0.166.0 (Mac OS X 14.0; arm64) iTerm (codex_exec; 0.166.0)"
+	const pinned = "codex_exec/0.180.0 (Mac OS X 14.0; arm64) iTerm (codex_exec; 0.180.0)"
+	owned := func(ctx context.Context, path, ua, want string) string {
+		t.Helper()
+		_, err := client.R().SetContext(ctx).SetHeaders(map[string]string{
+			"authorization": "Bearer synthetic-a", "chatgpt-account-id": "acct-a", "user-agent": ua,
+		}).Get(srv.URL + "/backend-api/wham/" + path)
+		require.NoError(t, err)
+		require.Len(t, seen, 1)
+		got := <-seen
+		require.Equal(t, 2, got.proto)
+		require.Equal(t, "acct-a", got.account)
+		require.Equal(t, "Bearer synthetic-a", got.token)
+		require.Equal(t, []string{want}, got.headers.Values("User-Agent"))
+		require.Empty(t, got.headers.Values("Version"))
+		require.Empty(t, got.headers.Values("Originator"))
+		return got.remote
+	}
+	owner := &service.Account{ID: 91, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth}
+	first := service.WithCodexAuxiliaryAccount(t.Context(), owner)
+	socket := owned(first, "usage", old, pinned)
+	require.Equal(t, socket, owned(first, "rate-limit-reset-credits", pinned, pinned))
+	owner.ID = 92
+	require.NotEqual(t, socket, owned(service.WithCodexAuxiliaryAccount(t.Context(), owner), "usage", old, pinned))
+	owner.Credentials = map[string]any{"oauth_client_registration": "synthetic-custom"}
+	require.NotEqual(t, socket, owned(service.WithCodexAuxiliaryAccount(first, owner), "usage", old, old))
 	_, err = client.R().Get(srv.URL + "/backend-api/accounts/check")
 	require.Error(t, err, "web account queries must retain their original trust lane")
 	key := codexQuotaPoolKey(context.Background(), http.Header{"Authorization": {"Bearer synthetic-a"}, "Chatgpt-Account-Id": {"acct-a"}, "User-Agent": {"codex-synthetic"}})

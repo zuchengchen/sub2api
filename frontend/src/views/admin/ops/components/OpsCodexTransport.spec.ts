@@ -10,7 +10,7 @@ import OpsWorkerRuntimeCard from './OpsWorkerRuntimeCard.vue'
 function snapshot(): OpsCodexTransportStatus {
   return {
     mode: 'selected', selected_accounts: 12, healthy: true, degraded: false,
-    target_version: '0.177.3', protocol_version: '0.177.3', build: '0.2.29.9',
+    target_version: '0.180.0', protocol_version: '0.180.0', build: 'test-build',
     http: { rust_attempts: 4, go_attempts: 1, rust_responses: 3, transport_errors: 1, header_time_us: 51000 },
     ws: {
       rust_attempts: 3, go_attempts: 2, rust_responses: 3, transport_errors: 0, header_time_us: 9000,
@@ -42,7 +42,7 @@ describe('Codex outbound status', () => {
     expect(section.text()).toContain(copy.scope)
     expect(section.text()).not.toContain('admin.ops.')
     expect(section.get('dl').findAll('dd').map(node => node.text())).toEqual([
-      copy.selected.replace('{count}', '12'), copy.healthy, '0.177.3', '0.177.3', '0.177.3', '0.2.29.9', copy.normal,
+      copy.selected.replace('{count}', '12'), copy.healthy, '0.180.0', '0.180.0', '0.180.0', 'test-build', copy.normal,
     ])
     expect(section.findAll('td').map(node => node.text())).toEqual([
       '4', '3', '1', '2', '3', '3', '1', '0', '12.75', '3',
@@ -117,14 +117,16 @@ describe('Codex outbound status', () => {
     const s = snapshot()
     const copy = en.ops.codexTransport
     for (const [status, expected] of [
-      [{ ...s, mode: 'off', healthy: false }, copy.off],
+      [{ ...s, mode: 'off', healthy: false }, copy.unconfirmed],
+      [{ ...s, mode: 'off' }, copy.healthy],
       [{ ...s, healthy: false }, copy.unavailable],
       [{ ...s, mode: 'invalid' }, copy.healthy],
-      [{ ...s, protocol_version: '0.1.0' }, copy.healthy],
+      [{ ...s, protocol_version: '0.177.3' }, copy.mismatch],
     ] as const) {
       const fields = render(status).get('dl').findAll('dd')
       expect(fields[1].text()).toBe(expected)
       expect(fields[3].text()).toBe(en.ops.noData)
+      expect(fields[4].text()).toBe(status.healthy ? status.protocol_version : en.ops.noData)
       if (!status.healthy) expect(fields[5].text()).toBe(en.ops.noData)
     }
   })

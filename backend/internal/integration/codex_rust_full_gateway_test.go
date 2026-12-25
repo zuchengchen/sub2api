@@ -40,18 +40,7 @@ func TestCodexRustFullGateway(t *testing.T) {
 	require.Equal(t, "1", os.Getenv("SUB2API_CODEX_RUST_TEST_ISOLATED"), "run inside the isolated integration environment")
 	store := newCodexIntegrationStore(t)
 	upstream := newCodexIntegrationUpstream(t)
-	pid := rustGatewayWorker(t)
-	// Use a new front end instead of mutating an active http.Server's Handler.
-	proxy := upstream.proxy
-	t.Cleanup(proxy.Close)
-	upstream.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.Host != "chatgpt.com:443" || !rustGatewayOwnsConnection(r, pid) {
-			upstream.recordError("unexpected CONNECT destination or process")
-			http.Error(w, "denied", http.StatusForbidden)
-			return
-		}
-		proxy.Config.Handler.ServeHTTP(w, r)
-	}))
+	attestRustGatewayProxy(t, upstream)
 
 	for _, mode := range []string{"http", "passthrough", "ctx_pool"} {
 		t.Run(mode, func(t *testing.T) {
@@ -97,9 +86,9 @@ func TestCodexRustFullGateway(t *testing.T) {
 			require.Positive(t, tunnels)
 			for _, r := range observed {
 				require.Equal(t, mode != "http", r.websocket)
-				require.Contains(t, r.header.Get("User-Agent"), "0.177.3")
+				require.Contains(t, r.header.Get("User-Agent"), "0.180.0")
 				if version := r.header.Get("Version"); version != "" {
-					require.Equal(t, "0.177.3", version)
+					require.Equal(t, "0.180.0", version)
 				}
 				require.Contains(t, []int64{f.accounts[0].ID, f.accounts[1].ID}, r.accountID)
 			}
@@ -117,12 +106,40 @@ func TestCodexRustFullGateway(t *testing.T) {
 			t.Logf("attested %s CONNECTs=%d observed requests=%d Rust fallback delta=0", mode, tunnels, len(observed))
 		})
 		// The gateway owns its WS pool and closes it at subtest cleanup.
-		require.Eventually(t, func() bool {
-			s := codextransport.Snapshot(t.Context())
-			return s.Healthy && s.InFlight == 0 && s.ActiveHTTP != nil && *s.ActiveHTTP == 0 && s.ActiveWS != nil && *s.ActiveWS == 0 && s.Queued != nil && *s.Queued == 0
-		}, 10*time.Second, 100*time.Millisecond)
+		requireRustGatewayIdle(t)
 	}
 	require.Empty(t, upstream.errorsSnapshot())
+}
+
+func TestCodex180RustPreconnectHandler(t *testing.T) {
+	t.Setenv("HOST_PROC", "/proc")
+	require.Equal(t, "1", os.Getenv("SUB2API_CODEX_RUST_TEST_ISOLATED"), "run inside the isolated integration environment")
+	runCodexPreconnectHandler(t, true, attestRustGatewayProxy)
+	requireRustGatewayIdle(t)
+}
+
+func requireRustGatewayIdle(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		s := codextransport.Snapshot(t.Context())
+		return s.Healthy && s.InFlight == 0 && s.ActiveHTTP != nil && *s.ActiveHTTP == 0 && s.ActiveWS != nil && *s.ActiveWS == 0 && s.Queued != nil && *s.Queued == 0
+	}, 10*time.Second, 100*time.Millisecond)
+}
+
+func attestRustGatewayProxy(t *testing.T, upstream *codexIntegrationUpstream) {
+	t.Helper()
+	pid := rustGatewayWorker(t)
+	// Use a new front end instead of mutating an active http.Server's Handler.
+	proxy := upstream.proxy
+	t.Cleanup(proxy.Close)
+	upstream.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "chatgpt.com:443" || !rustGatewayOwnsConnection(r, pid) {
+			upstream.recordError("unexpected CONNECT destination or process")
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
+		proxy.Config.Handler.ServeHTTP(w, r)
+	}))
 }
 
 func rustGatewayHealthy(t *testing.T) codextransport.Status {
@@ -131,7 +148,7 @@ func rustGatewayHealthy(t *testing.T) codextransport.Status {
 	require.True(t, s.Healthy)
 	require.False(t, s.Degraded)
 	require.Equal(t, "all", s.Mode)
-	require.Equal(t, "0.177.3", s.Version)
+	require.Equal(t, "0.180.0", s.Version)
 	require.Equal(t, s.Version, s.Protocol)
 	require.NotEmpty(t, s.Build)
 	return s

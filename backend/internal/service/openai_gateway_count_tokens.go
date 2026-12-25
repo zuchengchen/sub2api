@@ -527,6 +527,19 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 		}
 	}
 
+	// The platform token-count endpoint has no Codex product headers or
+	// session. When a UA is present, both transports use the credential
+	// owner's identity. Do not pair an inbound client name with our version.
+	if s.usesPinnedCodexProfile(account) {
+		for _, ua := range req.Header.Values("User-Agent") {
+			if strings.TrimSpace(ua) != "" {
+				identity := releaseCodexIdentity(resolveCodexOutboundIdentity(s.codexIdentityOverrideUA(account)))
+				req.Header.Set("User-Agent", identity.userAgent)
+				break
+			}
+		}
+	}
+
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -261,6 +262,21 @@ func (w *nativeH2TestWriter) Write(p []byte) (int, error) {
 }
 func (w *nativeH2TestWriter) FlushError() error                { return w.flushError }
 func (w *nativeH2TestWriter) SetWriteDeadline(time.Time) error { w.deadlines++; return nil }
+
+func TestNativeH2DeadlineFailureIdentifiesStreamWithoutWriting(t *testing.T) {
+	writer := httptest.NewRecorder() // No write deadline support.
+	err := copyNativeH2Response(writer, strings.NewReader("private fixture body"))
+	require.ErrorIs(t, err, http.ErrNotSupported)
+	require.Zero(t, writer.Body.Len())
+	require.False(t, writer.Flushed)
+	f := &fakeUpstream{}
+	f.captureError(h2DeliveryError(12, 5, 404, err))
+	diagnostic := f.validateModelsBarrier()
+	require.ErrorIs(t, diagnostic, http.ErrNotSupported)
+	require.ErrorContains(t, diagnostic, "conn=12 stream=5 status=404: set write deadline:")
+	require.NotContains(t, diagnostic.Error(), "private fixture body")
+}
+
 func TestNativeContinuationActualH2DeliveryRequired(t *testing.T) {
 	const wire = "data: created\n\ndata: completed\n\n"
 	for _, fault := range []string{"success", "before body", "terminal short write", "flush error"} {
@@ -286,6 +302,16 @@ func TestNativeContinuationActualH2DeliveryRequired(t *testing.T) {
 				require.True(t, f.records[0].NativeResponse.Complete)
 			} else {
 				require.Error(t, err)
+				f.captureError(h2DeliveryError(1, 3, 200, err))
+				diagnostic := f.validateModelsBarrier()
+				require.ErrorContains(t, diagnostic, "incomplete actual HTTP/2 fixture response: conn=1 stream=3 status=200:")
+				if writer.flushError != nil {
+					require.ErrorIs(t, diagnostic, writer.flushError)
+					require.ErrorContains(t, diagnostic, "flush:")
+				} else {
+					require.ErrorIs(t, diagnostic, io.ErrShortWrite)
+					require.ErrorContains(t, diagnostic, fmt.Sprintf("copy body after %d bytes:", writer.accepted))
+				}
 				require.False(t, f.records[0].NativeResponse.Complete)
 				require.True(t, f.records[0].NativeResponse.WriteError)
 			}

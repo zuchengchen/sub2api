@@ -90,7 +90,7 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 		req.Header = make(http.Header)
 	}
 	identity := resolveCodexOutboundIdentity(s.codexIdentityOverrideUA(account))
-	release := rustCodexEnabled(account)
+	release := s.usesPinnedCodexProfile(account)
 	if release {
 		identity = releaseCodexIdentity(identity)
 	}
@@ -119,7 +119,7 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 	descriptor, hasDescriptor := openai.CodexCatalogModelForSlug(model)
 	profile, _ := resolveCodexWireProfile(identity.version, codexProbeConfig(s.cfg).Gateway.CodexWire.Profile)
 	if release {
-		profile = codexWireRelease1773
+		profile = codexPinnedWireProfile
 	}
 	device, ok := codexDeviceProfileForRequest(account)
 	if !ok {
@@ -217,10 +217,10 @@ func (s *OpenAIGatewayService) prepareOpenAICodexProbeRequest(req *http.Request,
 	for _, name := range []string{"session_id", "conversation_id", "session-id", "thread-id", "turn-id", "x-codex-turn-state", "x-codex-turn-metadata", "x-codex-installation-id", "x-codex-window-id", "x-client-request-id"} {
 		deleteHeaderAllForms(req.Header, name)
 	}
-	if err := normalizeCodexRequestMetadataMap(body, req.Header, account); err != nil {
+	if err := s.normalizeCodexRequestMetadataMap(body, req.Header, account); err != nil {
 		return err
 	}
-	applyCodexWireMetadata(body, req.Header, account, "turn", false)
+	s.applyCodexWireMetadata(body, req.Header, account, "turn", false)
 	metadata, ok := body["client_metadata"].(map[string]any)
 	if !ok {
 		return fmt.Errorf("codex probe metadata is invalid")

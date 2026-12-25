@@ -10,10 +10,12 @@ import (
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 var dynamicUUID = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+var samplingUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var dynamicChunk = regexp.MustCompile(`Chunk ID: [0-9a-f]+`)
 var dynamicWallTime = regexp.MustCompile(`Wall time: [0-9.]+ seconds`)
 var toolExecutionPrefix = regexp.MustCompile(`^Chunk ID: [0-9a-f]+\nWall time: [0-9.]+ seconds\nProcess exited with code [0-9]+\n(?:Original token count: [0-9]+\n)?Output:\n`)
@@ -131,7 +133,13 @@ func unmarshalReferenceJSON(raw []byte, target any) error {
 	return nil
 }
 
+// The macOS projection calls value directly for each Responses body after
+// verifying its route. Historical CLI bodies lack the 0.180.0 originator.
 func (n *referenceNormalizer) value(path referencePath, value any) any {
+	return n.normalizeValue(path, value, path.is("body"))
+}
+
+func (n *referenceNormalizer) normalizeValue(path referencePath, value any, sampling bool) any {
 	volatile, identity := referenceDynamicField(path)
 	// Preserve field presence and type; only the known envelope clocks vary.
 	if value != nil && volatile {
@@ -146,6 +154,16 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 	}
 	switch v := value.(type) {
 	case map[string]any:
+		if sampling && path.is("body") {
+			cm, _ := v["client_metadata"].(map[string]any)
+			originator, _ := cm["originator"].(string)
+			model, _ := v["model"].(string)
+			_, input := v["input"].([]any)
+			typ, typed := v["type"]
+			generate, explicit := v["generate"]
+			sampling = originator != "" && model != "" && input &&
+				((!typed && !explicit) || (typ == "response.create" && (!explicit || generate == true)))
+		}
 		out := make(map[string]any, len(v))
 		keys := make([]string, 0, len(v))
 		for k := range v {
@@ -153,7 +171,7 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			out[k] = n.value(path.child(k), v[k])
+			out[k] = n.normalizeValue(path.child(k), v[k], sampling)
 		}
 		// Only the recorder's known exec_command wrapper contains clocks. The
 		// tool's actual output, including UUIDs or lookalike text, stays exact.
@@ -183,7 +201,7 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 	case []any:
 		out := make([]any, len(v))
 		for i, child := range v {
-			out[i] = n.value(path.element(), child)
+			out[i] = n.normalizeValue(path.element(), child, false)
 		}
 		return out
 	case string:
@@ -197,12 +215,25 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 			if unmarshalReferenceJSON([]byte(v), &embedded) == nil && embedded != nil {
 				var out bytes.Buffer
 				out.WriteByte('{')
-				for i, k := range bodyTopLevelKeys([]byte(v)) {
+				keys := bodyTopLevelKeys([]byte(v))
+				// A sampling step owns exactly one UUID in the stringified
+				// turn metadata. Never infer it from a header or arbitrary map.
+				sample := sampling && path.is("body", "client_metadata", "x-codex-turn-metadata") && embedded["request_kind"] == "turn"
+				if _, present := embedded["sampling_request_id"]; sample && present && len(keys) != len(embedded) {
+					return v // duplicate keys make ownership ambiguous
+				}
+				for i, k := range keys {
 					if i > 0 {
 						out.WriteByte(',')
 					}
 					out.Write(mustJSON(k))
 					out.WriteByte(':')
+					if id, ok := embedded[k].(string); sample && k == "sampling_request_id" && ok && samplingUUID.MatchString(id) {
+						// Quote the ASCII alias without HTML escaping. A literal
+						// lookalike goes through mustJSON and stays distinguishable.
+						out.WriteString(strconv.Quote(n.identity(id)))
+						continue
+					}
 					out.Write(mustJSON(n.value(path.child(k), embedded[k])))
 				}
 				out.WriteByte('}')
@@ -212,33 +243,37 @@ func (n *referenceNormalizer) value(path referencePath, value any) any {
 		if !identity {
 			return v
 		}
-		return dynamicUUID.ReplaceAllStringFunc(v, func(id string) string {
-			if n.ids == nil {
-				n.ids = make(map[string]string)
-			}
-			if n.ids[id] == "" {
-				variant := "other"
-				switch strings.ToLower(id[19:20]) {
-				case "0", "1", "2", "3", "4", "5", "6", "7":
-					variant = "ncs"
-				case "8", "9", "a", "b":
-					variant = "rfc4122"
-				case "c", "d":
-					variant = "microsoft"
-				}
-				letterCase := "mixed"
-				if id == strings.ToLower(id) {
-					letterCase = "lower"
-				} else if id == strings.ToUpper(id) {
-					letterCase = "upper"
-				}
-				n.ids[id] = fmt.Sprintf("<ID:%d:v%s:%s:%s>", len(n.ids)+1, id[14:15], variant, letterCase)
-			}
-			return n.ids[id]
-		})
+		return n.identity(v)
 	default:
 		return value
 	}
+}
+
+func (n *referenceNormalizer) identity(v string) string {
+	return dynamicUUID.ReplaceAllStringFunc(v, func(id string) string {
+		if n.ids == nil {
+			n.ids = make(map[string]string)
+		}
+		if n.ids[id] == "" {
+			variant := "other"
+			switch strings.ToLower(id[19:20]) {
+			case "0", "1", "2", "3", "4", "5", "6", "7":
+				variant = "ncs"
+			case "8", "9", "a", "b":
+				variant = "rfc4122"
+			case "c", "d":
+				variant = "microsoft"
+			}
+			letterCase := "mixed"
+			if id == strings.ToLower(id) {
+				letterCase = "lower"
+			} else if id == strings.ToUpper(id) {
+				letterCase = "upper"
+			}
+			n.ids[id] = fmt.Sprintf("<ID:%d:v%s:%s:%s>", len(n.ids)+1, id[14:15], variant, letterCase)
+		}
+		return n.ids[id]
+	})
 }
 
 // Concurrent bootstrap endpoints may race. Preserve order within each endpoint
@@ -289,11 +324,16 @@ func normalizedRecordGroups(file string, records map[recordKey]record) map[strin
 			}
 			var body any
 			_ = unmarshalReferenceJSON(rec.BodyJSON, &body)
+			obj, _ := body.(map[string]any)
+			typ, typed := obj["type"]
+			route, _, _ := strings.Cut(rec.Target, "?")
+			create := rec.Kind == "ws_message" && typ == "response.create" ||
+				rec.Kind == "http_request" && rec.Method == "POST" && route == "/backend-api/codex/responses" && !typed
 			value := map[string]any{
 				"kind": rec.Kind, "method": rec.Method, "target": rec.Target,
 				"proto": rec.Proto, "headers": headers, "body_encoding": rec.BodyEncoding,
 				"body_key_order": bodyTopLevelKeys(rec.BodyJSON),
-				"body":           normalizer.value(rootReferencePath("body"), body), "body_text": rec.BodyText,
+				"body":           normalizer.normalizeValue(rootReferencePath("body"), body, create), "body_text": rec.BodyText,
 			}
 			if connections[rec.Conn] == 0 {
 				connections[rec.Conn] = len(connections) + 1

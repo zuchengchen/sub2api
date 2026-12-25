@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,7 +122,8 @@ type fakeUpstream struct {
 	seq                 int
 	connSeq             atomic.Int64
 	respSeq             atomic.Int64
-	upgrade426Responses atomic.Int64
+	upgrade426Mu        sync.Mutex
+	upgrade426Responses int64
 	toolSent            atomic.Bool
 	wg                  sync.WaitGroup
 	// refreshedAccess is the access token issued by /oauth/token.
@@ -129,6 +131,27 @@ type fakeUpstream struct {
 	modelsArrived       atomic.Int32
 	modelsReady         chan struct{}
 	modelsBarrierFailed atomic.Bool
+}
+
+// The peer can finish handling a 426 before Write returns here. Publish the
+// successful write and its evidence together to the ingress snapshots. Keep
+// this mutex separate from mu, which must stay available during network I/O.
+func (f *fakeUpstream) writeUpgrade426(c net.Conn, seq, conn int) error {
+	const rejection = "HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\n\r\n"
+	f.upgrade426Mu.Lock()
+	defer f.upgrade426Mu.Unlock()
+	err := writeFixtureBytes(c, []byte(rejection))
+	f.nativeEvidence(seq, conn, http.StatusUpgradeRequired, nil, err == nil, err)
+	if err == nil {
+		f.upgrade426Responses++
+	}
+	return err
+}
+
+func (f *fakeUpstream) upgrade426Count() int64 {
+	f.upgrade426Mu.Lock()
+	defer f.upgrade426Mu.Unlock()
+	return f.upgrade426Responses
 }
 
 func newFakeUpstream(sc scenario, opts upstreamOptions) (*fakeUpstream, error) {
@@ -314,14 +337,10 @@ func (f *fakeUpstream) handleObservedConn(c net.Conn, connID int, front bool, ob
 		if strings.EqualFold(get("upgrade"), "websocket") {
 			requestSeq := f.add(record{Conn: connID, ConnReq: reqIdx, Kind: "ws_handshake", Method: method, Target: target, Proto: proto, Headers: headers})
 			if f.scenario.RejectWebSocket {
-				const rejection = "HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\n\r\n"
-				err := writeFixtureBytes(c, []byte(rejection))
-				f.nativeEvidence(requestSeq, connID, 426, nil, err == nil, err)
-				if err != nil {
+				if err := f.writeUpgrade426(c, requestSeq, connID); err != nil {
 					f.captureError(fmt.Errorf("incomplete synthetic 426 response: %w", err))
 					return
 				}
-				f.upgrade426Responses.Add(1)
 				continue
 			}
 			if f.scenario.UnauthorizedUntilRefresh && !f.authorizedAfterRefresh(get("authorization")) {

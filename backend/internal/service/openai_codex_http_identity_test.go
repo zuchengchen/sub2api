@@ -26,7 +26,7 @@ func TestCodexNativeHTTPMetadataKeepsAbsentWorkspaces(t *testing.T) {
 		raw, err := json.Marshal(metadata)
 		require.NoError(t, err)
 		payload := map[string]any{"model": "gpt-5.5", "client_metadata": map[string]any{openAIWSTurnMetadataHeader: string(raw)}}
-		applyCodexWireMetadata(payload, nil, account, "turn", false)
+		(&OpenAIGatewayService{}).applyCodexWireMetadata(payload, nil, account, "turn", false)
 		result, err := decodeCodexTurnMetadata(payload["client_metadata"].(map[string]any)[openAIWSTurnMetadataHeader].(string))
 		require.NoError(t, err)
 		_, exists := result["workspaces"]
@@ -84,7 +84,7 @@ func TestCodexHTTPMetadataPreservesNativeFactsAndLargeIntegers(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5","reasoning":{"effort":"high"},"input":` + input + `,"client_metadata":{"x-codex-turn-metadata":` + string(encodedMetadata) + `}}`)
 	req, err := http.NewRequest(http.MethodPost, chatgptCodexURL, bytes.NewReader(body))
 	require.NoError(t, err)
-	next, err := applyCodexHTTPWireMetadata(req, body, &Account{Extra: astraHealthyTestExtra(nil),
+	next, err := (&OpenAIGatewayService{}).applyCodexHTTPWireMetadata(req, body, &Account{Extra: astraHealthyTestExtra(nil),
 		ID: 5, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
 	require.NoError(t, err)
 	require.Equal(t, input, gjson.GetBytes(next, "input").Raw)
@@ -120,7 +120,7 @@ func TestCodexHTTPMetadataDoesNotInventChildRoot(t *testing.T) {
 			if source == "header" {
 				req.Header.Set("x-codex-parent-thread-id", "parent-thread")
 			}
-			next, err := applyCodexHTTPWireMetadata(req, body, &Account{Extra: astraHealthyTestExtra(nil),
+			next, err := (&OpenAIGatewayService{}).applyCodexHTTPWireMetadata(req, body, &Account{Extra: astraHealthyTestExtra(nil),
 				ID: 4, Platform: PlatformOpenAI, Type: AccountTypeOAuth})
 			require.NoError(t, err)
 			md := gjson.Parse(gjson.GetBytes(next, "client_metadata.x-codex-turn-metadata").String())

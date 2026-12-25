@@ -1834,14 +1834,21 @@ func newCodexModelsTestAccount() *Account {
 }
 
 func TestFetchCodexModelsManifestPassthrough(t *testing.T) {
+	checkCodexOAuthRegistrations(t, checkFetchCodexModelsManifestPassthrough)
+}
+
+func checkFetchCodexModelsManifestPassthrough(t *testing.T, tc codexRegistrationCase) {
 	manifestBody := `{"models":[{"slug":"gpt-5.5","display_name":"GPT-5.5"}]}`
 
 	var gotAuth, gotAccountID, gotOriginator, gotClientVersion string
+	var gotVersion, gotUA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotAccountID = r.Header.Get("chatgpt-account-id")
 		gotOriginator = r.Header.Get("Originator")
 		gotClientVersion = r.URL.Query().Get("client_version")
+		gotVersion = r.Header.Get("Version")
+		gotUA = r.UserAgent()
 		w.Header().Set("ETag", `W/"abc123"`)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(manifestBody))
@@ -1852,8 +1859,10 @@ func TestFetchCodexModelsManifestPassthrough(t *testing.T) {
 	chatgptCodexModelsURL = server.URL
 	defer func() { chatgptCodexModelsURL = original }()
 
+	account := newCodexModelsTestAccount()
+	tc.configure(t, account)
 	s := &OpenAIGatewayService{}
-	manifest, err := s.FetchCodexModelsManifest(context.Background(), newCodexModelsTestAccount(), "0.137.0", "")
+	manifest, err := s.FetchCodexModelsManifest(context.Background(), account, "0.137.0", "")
 	if err != nil {
 		t.Fatalf("FetchCodexModelsManifest returned error: %v", err)
 	}
@@ -1873,9 +1882,15 @@ func TestFetchCodexModelsManifestPassthrough(t *testing.T) {
 	if gotOriginator != openai.CodexDefaultOriginator {
 		t.Errorf("originator header: got %q", gotOriginator)
 	}
-	if gotClientVersion != "0.137.0" {
-		t.Errorf("client_version query: got %q", gotClientVersion)
+	// For alternate registrations the query negotiates the manifest while
+	// Version still falls back to the canonical UA below the upstream floor.
+	wantQuery := "0.137.0"
+	if tc.ordinary {
+		wantQuery = tc.version
 	}
+	require.Equal(t, wantQuery, gotClientVersion)
+	require.Equal(t, tc.version, gotVersion)
+	require.Contains(t, gotUA, "/"+tc.version+" ")
 }
 
 func TestFetchCodexModelsManifestAgentIdentityUsesAssertionWithoutOAuthToken(t *testing.T) {
@@ -2012,9 +2027,16 @@ func TestFetchCodexModelsManifestAgentIdentityRedactsUpstreamErrors(t *testing.T
 }
 
 func TestFetchCodexModelsManifestDefaultClientVersion(t *testing.T) {
+	checkCodexOAuthRegistrations(t, checkFetchCodexModelsManifestDefaultClientVersion)
+}
+
+func checkFetchCodexModelsManifestDefaultClientVersion(t *testing.T, tc codexRegistrationCase) {
 	var gotClientVersion string
+	var gotVersion, gotUA string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotClientVersion = r.URL.Query().Get("client_version")
+		gotVersion = r.Header.Get("Version")
+		gotUA = r.UserAgent()
 		_, _ = w.Write([]byte(`{"models":[]}`))
 	}))
 	defer server.Close()
@@ -2023,13 +2045,15 @@ func TestFetchCodexModelsManifestDefaultClientVersion(t *testing.T) {
 	chatgptCodexModelsURL = server.URL
 	defer func() { chatgptCodexModelsURL = original }()
 
+	account := newCodexModelsTestAccount()
+	tc.configure(t, account)
 	s := &OpenAIGatewayService{}
-	if _, err := s.FetchCodexModelsManifest(context.Background(), newCodexModelsTestAccount(), "", ""); err != nil {
+	if _, err := s.FetchCodexModelsManifest(context.Background(), account, "", ""); err != nil {
 		t.Fatalf("FetchCodexModelsManifest returned error: %v", err)
 	}
-	if gotClientVersion != CodexCanonicalClientVersion() {
-		t.Errorf("default client_version: got %q, want %q", gotClientVersion, CodexCanonicalClientVersion())
-	}
+	require.Equal(t, tc.version, gotClientVersion)
+	require.Equal(t, tc.version, gotVersion)
+	require.Contains(t, gotUA, "/"+tc.version+" ")
 }
 
 func TestFetchCodexModelsManifestNotModified(t *testing.T) {

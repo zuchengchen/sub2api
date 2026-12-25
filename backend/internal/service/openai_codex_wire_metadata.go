@@ -15,11 +15,11 @@ import (
 
 // HTTP and WebSocket share logical turn metadata. Transport-only fields are
 // added by the corresponding projection, without inventing client capabilities.
-func applyCodexWireLaneMetadata(payload map[string]any, wsHeaders http.Header, account *Account, kind string, standardResponses bool) {
+func (s *OpenAIGatewayService) applyCodexWireLaneMetadata(payload map[string]any, wsHeaders http.Header, account *Account, kind string, standardResponses bool) {
 	if payload == nil || account == nil {
 		return
 	}
-	applyCodexWireMetadata(payload, wsHeaders, account, kind, !standardResponses)
+	s.applyCodexWireMetadata(payload, wsHeaders, account, kind, !standardResponses)
 	cm := payload["client_metadata"].(map[string]any)
 	if standardResponses {
 		delete(cm, responsesLiteWSMetadataKey)
@@ -29,7 +29,7 @@ func applyCodexWireLaneMetadata(payload map[string]any, wsHeaders http.Header, a
 	}
 }
 
-func applyCodexWireMetadata(payload map[string]any, wsHeaders http.Header, account *Account, kind string, withWSLiteDefaults bool) {
+func (s *OpenAIGatewayService) applyCodexWireMetadata(payload map[string]any, wsHeaders http.Header, account *Account, kind string, withWSLiteDefaults bool) {
 	if payload == nil || account == nil {
 		return
 	}
@@ -117,11 +117,12 @@ func applyCodexWireMetadata(payload map[string]any, wsHeaders http.Header, accou
 		}
 	}
 
-	if raw, err := marshalCodexTurnMetadata(metadata); err == nil {
+	pinned := s.pinnedCodexMetadata(account, wsHeaders)
+	if raw, err := marshalCodexProviderTurnMetadata(metadata, pinned); err == nil {
 		cm[openAIWSTurnMetadataHeader] = string(raw)
 		if wsHeaders != nil {
-			// 握手头的 turn-metadata 与官方一致地裁掉 tool_namespaces_info。
-			if headerRaw, err := sjson.DeleteBytes(raw, "tool_namespaces_info"); err == nil {
+			// Keep body-only fields out of the final HTTP or WS header.
+			if headerRaw, err := codexTurnMetadataHeaderJSON(raw, pinned); err == nil {
 				wsHeaders.Set(openAIWSTurnMetadataHeader, string(headerRaw))
 			}
 		}
@@ -178,7 +179,7 @@ func applyCodexWireMetadata(payload map[string]any, wsHeaders http.Header, accou
 
 // applyCodexHTTPWireMetadata edits only the small metadata object. Large native
 // inputs, tool schemas and their integer values keep their original bytes.
-func applyCodexHTTPWireMetadata(req *http.Request, body []byte, account *Account) ([]byte, error) {
+func (s *OpenAIGatewayService) applyCodexHTTPWireMetadata(req *http.Request, body []byte, account *Account) ([]byte, error) {
 	if req == nil || account == nil || !account.IsOpenAI() || !account.IsOpenAIOAuthLike() {
 		return body, nil
 	}
@@ -212,7 +213,7 @@ func applyCodexHTTPWireMetadata(req *http.Request, body []byte, account *Account
 	if reasoning := root.Get("reasoning"); reasoning.Exists() {
 		payload["reasoning"] = json.RawMessage(reasoning.Raw)
 	}
-	applyCodexWireMetadata(payload, req.Header, account, "turn", false)
+	s.applyCodexWireMetadata(payload, req.Header, account, "turn", false)
 	raw, err := marshalOpenAIUpstreamJSON(cm)
 	if err != nil {
 		return body, err

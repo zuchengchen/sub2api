@@ -157,3 +157,63 @@ func TestRustTransportRedisReuseClaim(t *testing.T) {
 	require.True(t, IsTransportError(err))
 	require.True(t, IsTransportError(ConfirmRustReuse(2, h)))
 }
+
+func TestRustTransportRedisInitialUpgradeReservation(t *testing.T) {
+	server, restart, publish := redisPins(t)
+	publish(`{"mode":"selected","accounts":[14]}`)
+	for _, account := range []int64{13, 14} {
+		var wins, rust atomic.Int32
+		var callers sync.WaitGroup
+		for range 8 {
+			callers.Go(func() {
+				release, err := ReserveNewSession(t.Context(), account, "same-session")
+				if err == nil {
+					wins.Add(1)
+					if release {
+						rust.Add(1)
+					}
+				}
+			})
+		}
+		callers.Wait()
+		require.EqualValues(t, 1, wins.Load())
+		require.Equal(t, account == 14, rust.Load() == 1)
+	}
+	require.Len(t, server.Keys(), 2)
+	server.FastForward(time.Hour)
+	restart()
+	publish(`{"mode":"off"}`)
+	for _, account := range []int64{13, 14} {
+		_, err := ReserveNewSession(t.Context(), account, "same-session")
+		require.Error(t, err)
+	}
+	for _, key := range server.Keys() {
+		require.Equal(t, pinIdle-time.Hour, server.TTL(key))
+	}
+	h := http.Header{"Session-Id": {"same-session"}}
+	require.False(t, Plan(13, h, false).Rust)
+	d := Plan(14, h, false)
+	require.True(t, d.Rust)
+	require.True(t, d.Fallback(t.Context(), errUnavailable, true))
+	_, err := ReserveNewSession(t.Context(), 14, "same-session")
+	require.Error(t, err)
+	require.False(t, Plan(14, h, false).Rust)
+}
+
+func TestRustTransportRedisInitialUpgradeKeepsExistingPins(t *testing.T) {
+	server, _, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	path := sharedStore.Load().path
+	for i, route := range []string{"g", "f", "r", "s:" + strings.Repeat("a", 32), "c", "invalid"} {
+		account := int64(i + 1)
+		key := redisRouteKey(sessionKey(path, account, "already-admitted"))
+		require.NoError(t, server.Set(key, route))
+		server.SetTTL(key, 10*time.Minute)
+		_, err := ReserveNewSession(t.Context(), account, "already-admitted")
+		require.Error(t, err)
+		val, err := server.Get(key)
+		require.NoError(t, err)
+		require.Equal(t, route, val)
+		require.Equal(t, 10*time.Minute, server.TTL(key))
+	}
+}

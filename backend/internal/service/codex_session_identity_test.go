@@ -13,6 +13,15 @@ import (
 )
 
 func TestCodexSessionIdentityPinsVersionAcrossRequestsAndReconnect(t *testing.T) {
+	t.Run("custom_registration", func(t *testing.T) {
+		checkCodexSessionPin(t, false, "0.163", "0.163.0", "0.164.0")
+	})
+	t.Run("ordinary_oauth", func(t *testing.T) {
+		checkCodexSessionPin(t, true, "0.180.0", "0.180.0", "0.180.0")
+	})
+}
+
+func checkCodexSessionPin(t *testing.T, pinned bool, wantProfile, initial, updated string) {
 	codexCanonicalUAMu.RLock()
 	previous := codexCanonicalUAResolver
 	codexCanonicalUAMu.RUnlock()
@@ -36,27 +45,44 @@ func TestCodexSessionIdentityPinsVersionAcrossRequestsAndReconnect(t *testing.T)
 	}
 	svc := &OpenAIGatewayService{}
 	account := newCodexSynthTestAccount(99173, AccountTypeOAuth)
+	if !pinned {
+		useCodexTestCustomRegistration(t, account)
+	}
 	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.163.0") })
 	first := newContext(12, "session-original", "child-original")
 	profile, ok := svc.codexWireProfileForRequest(first, account, nil)
 	require.True(t, ok)
-	require.Equal(t, "0.163", profile.Name)
+	require.Equal(t, wantProfile, profile.Name)
+	firstKey := svc.codexSessionIdentity(first, account, nil).cacheKey
+	require.NotEmpty(t, firstKey)
 	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.164.0") })
 	for _, c := range []*gin.Context{first, newContext(12, "session-original", "child-original")} {
 		svc.codexWireProfileForRequest(c, account, nil)
 		headers := http.Header{}
 		svc.applyCodexSessionIdentity(c, account, []byte(`{"client_metadata":{"session_id":"already-rewritten"}}`), headers)
-		require.Equal(t, "0.163.0", headers.Get("version"))
-		require.Contains(t, headers.Get("User-Agent"), "/0.163.0")
-		profile, _ = svc.codexWireProfileForRequest(c, account, nil)
-		require.Equal(t, "0.163", profile.Name)
+		require.Equal(t, initial, headers.Get("version"))
+		require.Contains(t, headers.Get("User-Agent"), "/"+initial+" ")
+		profile, ok = svc.codexWireProfileForRequest(c, account, nil)
+		require.True(t, ok)
+		require.Equal(t, wantProfile, profile.Name)
+		require.Equal(t, firstKey, svc.codexSessionIdentity(c, account, nil).cacheKey)
 	}
 	for _, c := range []*gin.Context{newContext(13, "session-original", "child-original"), newContext(12, "new-session", "new-thread")} {
-		require.Equal(t, "0.164.0", svc.codexSessionClientVersion(c, account, nil))
+		require.Equal(t, updated, svc.codexSessionClientVersion(c, account, nil))
+		key := svc.codexSessionIdentity(c, account, nil).cacheKey
+		require.NotEmpty(t, key)
+		require.NotEqual(t, firstKey, key)
 	}
 	otherAccount := newCodexSynthTestAccount(99174, AccountTypeOAuth)
 	otherAccount.Credentials = map[string]any{"chatgpt_account_id": "other-credential"}
-	require.Equal(t, "0.164.0", svc.codexSessionClientVersion(newContext(12, "session-original", "child-original"), otherAccount, nil))
+	if !pinned {
+		useCodexTestCustomRegistration(t, otherAccount)
+	}
+	other := newContext(12, "session-original", "child-original")
+	require.Equal(t, updated, svc.codexSessionClientVersion(other, otherAccount, nil))
+	otherKey := svc.codexSessionIdentity(other, otherAccount, nil).cacheKey
+	require.NotEmpty(t, otherKey)
+	require.NotEqual(t, firstKey, otherKey)
 	// Context snapshots stay pinned even if the bounded idle cache is cleaned.
 	codexSessionIdentities.Lock()
 	for key, entry := range codexSessionIdentities.entries {
@@ -64,7 +90,7 @@ func TestCodexSessionIdentityPinsVersionAcrossRequestsAndReconnect(t *testing.T)
 		codexSessionIdentities.entries[key] = entry
 	}
 	codexSessionIdentities.Unlock()
-	require.Equal(t, "0.163.0", svc.codexSessionClientVersion(first, account, nil))
+	require.Equal(t, initial, svc.codexSessionClientVersion(first, account, nil))
 	// A temporary HTTP session and a shared cache key must not create cache entries.
 	for _, session := range []string{"", "anonymous-http"} {
 		c := newContext(12, session, "")
@@ -75,9 +101,9 @@ func TestCodexSessionIdentityPinsVersionAcrossRequestsAndReconnect(t *testing.T)
 		count := len(codexSessionIdentities.entries)
 		codexSessionIdentities.Unlock()
 		SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.163.0") })
-		require.Equal(t, "0.163.0", svc.codexSessionClientVersion(c, account, []byte(`{"prompt_cache_key":"shared"}`)))
+		require.Equal(t, initial, svc.codexSessionClientVersion(c, account, []byte(`{"prompt_cache_key":"shared"}`)))
 		SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.164.0") })
-		require.Equal(t, "0.163.0", svc.codexSessionClientVersion(c, account, nil))
+		require.Equal(t, initial, svc.codexSessionClientVersion(c, account, nil))
 		codexSessionIdentities.Lock()
 		after := len(codexSessionIdentities.entries)
 		codexSessionIdentities.Unlock()

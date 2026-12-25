@@ -48,7 +48,9 @@ func TestCodex1773InvalidRolloutDoesNotClaimGrant(t *testing.T) {
 	r, err := http.NewRequestWithContext(ctx, "POST", "https://127.0.0.1:1/oauth/token", nil)
 	require.NoError(t, err)
 	rt := &codexDeviceRoundTripper{refresh: true}
-	resp, goAttempt, err := rt.tryRustAuxiliary(r, r.Header, nil, []byte(`{"grant_type":"refresh_token","client_id":"`+openai.ClientID+`"}`))
+	grant := []byte(`{"grant_type":"refresh_token","client_id":"` + openai.ClientID + `"}`)
+	owner, eligible := rt.rustAuxiliaryOwner(r, grant)
+	resp, goAttempt, err := rt.tryRustAuxiliary(r, r.Header, nil, grant, owner, eligible)
 	require.Error(t, err)
 	require.Nil(t, resp)
 	require.Nil(t, goAttempt)

@@ -25,14 +25,11 @@ import (
 // Capture the default TLS lanes through real Forward/WS ingress. The local
 // listener records ClientHello then closes, just like recordTLS for the CLI.
 // No trust bypass or external connection is needed to observe this boundary.
-func recordGatewayNativeTLS(witness *rustTunnelWitness) ([]map[string]any, error) {
+func recordGatewayNativeTLS(witness *rustTunnelWitness, version string, rust bool) ([]map[string]any, error) {
 	hellos := newHelloSet()
 	var captured atomic.Int32
 	var failure atomic.Bool
-	ua := "codex_cli_rs/0.166.0"
-	if witness != nil {
-		ua = "codex_cli_rs/0.177.3"
-	}
+	ua := "codex_cli_rs/" + version
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -55,7 +52,11 @@ func recordGatewayNativeTLS(witness *rustTunnelWitness) ([]map[string]any, error
 				if err == nil {
 					if witness != nil {
 						id := int(captured.Add(1))
-						if id > 2 || hello.Lane != "rustls" || witness.accept(id, conn, hello.ServerName) != nil {
+						lane := "rustls"
+						if !rust && id == 1 {
+							lane = "openssl"
+						}
+						if id > 2 || hello.Lane != lane || witness.accept(id, conn, hello.ServerName) != nil {
 							failure.Store(true)
 							return
 						}
@@ -99,7 +100,7 @@ func recordGatewayNativeTLS(witness *rustTunnelWitness) ([]map[string]any, error
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body))).WithContext(ctx)
 			c.Request.Header.Set("User-Agent", ua)
 			_, forwardErr := svc.Forward(ctx, c, account, body)
-			if (witness == nil && !hellos.hasLanes("openssl")) || (witness != nil && (failure.Load() || captured.Load() != 1 || !hellos.hasLanes("rustls"))) {
+			if (!rust && !hellos.hasLanes("openssl")) || (rust && !hellos.hasLanes("rustls")) || (witness != nil && (failure.Load() || captured.Load() != 1)) {
 				cancel()
 				svc.CloseOpenAIWSPool()
 				return nil, fmt.Errorf("native HTTP did not reach TLS capture: %v", forwardErr)
@@ -142,7 +143,7 @@ func recordGatewayNativeTLS(witness *rustTunnelWitness) ([]map[string]any, error
 		cancel()
 		svc.CloseOpenAIWSPool()
 	}
-	if (witness == nil && !hellos.hasLanes("rustls", "openssl")) || (witness != nil && (failure.Load() || captured.Load() != 2)) {
+	if (!rust && !hellos.hasLanes("rustls", "openssl")) || (witness != nil && (failure.Load() || captured.Load() != 2)) {
 		return nil, fmt.Errorf("gateway native TLS capture missing HTTP or WS lane")
 	}
 	rows := hellos.export()

@@ -84,6 +84,9 @@ func (s *OpenAIGatewayService) doOpenAIResponsesUpstream(c *gin.Context, request
 	timing := newOpenAIForwardTiming(c, request, account)
 	original := request
 	request = request.WithContext(timing.context(request.Context()))
+	if stream {
+		request = s.admitCodexHTTPTurn(c, request, account, canonicalModel)
+	}
 	if stream && account != nil && account.Platform == PlatformOpenAI &&
 		!openAICompactClientWantsStream(c) && s.cfg != nil && s.cfg.Gateway.StreamKeepaliveInterval > 0 {
 		stop := startOpenAISSEKeepalive(c, time.Duration(s.cfg.Gateway.StreamKeepaliveInterval)*time.Second)

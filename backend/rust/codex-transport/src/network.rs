@@ -36,6 +36,7 @@ pub struct Network {
     loopback: bool,
     pub pool: crate::pool::Pool,
     offers_h2: bool,
+    system_roots: bool,
     plain_alpn: ClientConfig,
     http_alpn: ClientConfig,
 }
@@ -216,6 +217,20 @@ impl Network {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
+        // rustls-native-certs also honors SSL_CERT_DIR, independently of
+        // the explicit CA that opts HTTP into ALPN. Keep those routes single-use.
+        let system_roots = custom.is_none()
+            && env::var_os("SSL_CERT_FILE").is_none()
+            && env::var_os("SSL_CERT_DIR").is_none();
+        Self::from_roots(loopback, roots, custom.is_some(), system_roots)
+    }
+
+    fn from_roots(
+        loopback: bool,
+        roots: RootCertStore,
+        offers_h2: bool,
+        system_roots: bool,
+    ) -> io::Result<Self> {
         if roots.is_empty() {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -229,13 +244,14 @@ impl Network {
         // Avoid carrying tickets across account or proxy boundaries.
         config.resumption = Resumption::disabled();
         let plain_alpn = config.clone();
-        if custom.is_some() {
+        if offers_h2 {
             config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         }
         Ok(Self {
             loopback,
             pool: Default::default(),
-            offers_h2: custom.is_some(),
+            offers_h2,
+            system_roots,
             plain_alpn,
             http_alpn: config,
         })
@@ -243,6 +259,10 @@ impl Network {
 
     pub fn offers_h2(&self) -> bool {
         self.offers_h2
+    }
+
+    pub fn allows_turn_h1(&self) -> bool {
+        self.system_roots && !self.offers_h2
     }
 
     pub fn validate(&self, q: &Query) -> Result<Request> {
@@ -450,6 +470,10 @@ async fn socks(
 }
 
 #[cfg(test)]
+#[path = "turn_tests.rs"]
+mod turn_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -488,6 +512,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn live_sideband_cannot_override_the_worker_version() {
+        for url in [
+            "wss://api.openai.com/v1/live/rtc_a-19",
+            "wss://chatgpt.com/backend-api/codex/live/rtc_a-19",
+        ] {
+            for version in ["0.166.0", "0.177.3", VERSION] {
+                let mut q = query(url, "ws", "GET");
+                q.headers = Some(vec![
+                    ("version".into(), version.into()),
+                    ("user-agent".into(), format!("codex_exec/{version}")),
+                    ("originator".into(), "codex_exec".into()),
+                    ("authorization".into(), "Bearer synthetic".into()),
+                    ("x-oai-attestation".into(), "synthetic".into()),
+                    ("session-id".into(), "synthetic".into()),
+                    ("x-session-id".into(), "synthetic".into()),
+                ]);
+                assert_eq!(Request::validate(&q, false).is_ok(), version == VERSION);
+            }
+        }
     }
 
     #[test]

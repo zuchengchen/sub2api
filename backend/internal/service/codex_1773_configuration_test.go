@@ -32,7 +32,7 @@ func TestCodex1773ConfigurationUpdatesRespectCatalog(t *testing.T) {
 			if tc.previous {
 				req["previous_response_id"] = "resp_test"
 			}
-			require.Equal(t, tc.omit, omitCodex1773RedundantUpdates(req))
+			require.Equal(t, tc.omit, omitCodexRedundantUpdates(req))
 			require.Len(t, saved, 3)
 			require.Equal(t, item, saved[2])
 			if tc.omit {
@@ -51,11 +51,11 @@ func TestCodex1773UpdatesOnlyInReleaseRequestCopy(t *testing.T) {
 		profile                   *codexWireProfile
 		compact, warmup, ws, keep bool
 	}{
-		{"release", &codexWireRelease1773, false, false, false, false},
+		{"release", &codexPinnedWireProfile, false, false, false, false},
 		{"legacy", &codexWireProfileStable, false, false, false, true},
-		{"compact", &codexWireRelease1773, true, false, false, true},
-		{"warmup", &codexWireRelease1773, false, true, false, true},
-		{"ws", &codexWireRelease1773, false, false, true, true},
+		{"compact", &codexPinnedWireProfile, true, false, false, true},
+		{"warmup", &codexPinnedWireProfile, false, true, false, true},
+		{"ws", &codexPinnedWireProfile, false, false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := map[string]any{

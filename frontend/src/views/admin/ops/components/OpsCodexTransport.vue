@@ -15,6 +15,10 @@ const valid = (n?: number): n is number => typeof n === 'number' && Number.isSaf
 const count = (n?: number) => valid(n) ? n.toLocaleString(locale.value) : noData.value
 
 const modes = ['off', 'selected', 'all', 'invalid']
+const protocolMismatch = computed(() => {
+  const s = props.status
+  return s.healthy && !!s.target_version && !!s.protocol_version && s.protocol_version !== s.target_version
+})
 const summary = computed(() => {
   const s = props.status
   const mode = s.mode === 'selected'
@@ -26,7 +30,9 @@ const summary = computed(() => {
   const active = s.mode === 'selected' || s.mode === 'all'
   return {
     rollout: mode,
-    service: s.healthy ? label('healthy') : s.mode === 'off' ? label('off') : label('unavailable'),
+    service: s.healthy
+      ? label(protocolMismatch.value ? 'mismatch' : 'healthy')
+      : label(s.mode === 'off' ? 'unconfirmed' : 'unavailable'),
     target: s.target_version || noData.value,
     effective: confirmed && active ? s.target_version : noData.value,
     protocol: s.healthy && s.protocol_version || noData.value,
@@ -65,7 +71,7 @@ const counters = [
           class="text-right font-medium"
           :class="{ 'text-amber-700 dark:text-amber-400': (key === 'fallback' && status.degraded)
             || (key === 'rollout' && status.mode === 'invalid')
-            || (key === 'service' && !status.healthy && status.mode !== 'off') }"
+            || (key === 'service' && (protocolMismatch || (!status.healthy && status.mode !== 'off'))) }"
         >{{ value }}</dd>
       </div>
     </dl>
