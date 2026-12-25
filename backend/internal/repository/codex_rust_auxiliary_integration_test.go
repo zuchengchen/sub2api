@@ -379,7 +379,9 @@ func TestRustRepositoryAuxiliary(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "ok-import-synthetic", token.AccessToken)
 		c := tr.check(t, before, 1, 0, 0, auxGrant)[0]
-		auxRustCheckUA(t, c.header)
+		require.Equal(t, "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)", c.header.Get("User-Agent"))
+		require.Equal(t, "codex-tui", c.header.Get("Originator"))
+		require.Empty(t, c.header.Values("Version"))
 		require.Equal(t, []string{"zstd,gzip"}, c.header.Values("Accept-Encoding"))
 	})
 	t.Run("parallel-refresh", func(t *testing.T) {
