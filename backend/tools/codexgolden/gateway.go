@@ -688,6 +688,13 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if sc.UnauthorizedUntilRefresh && accounts.credentialWrites == 0 {
 		return normalized, hellos.export(), provenance, errors.New("gateway did not persist refreshed credentials")
 	}
+	if actualVersion == matrixCLI && customCARecording() {
+		hashes, err := gatewayH2Evidence(out, sc.Name, normalized, routes)
+		provenance["h2_sidecars_sha256"] = hashes
+		if err != nil {
+			return normalized, normalizedHellos, provenance, err
+		}
+	}
 	return normalized, normalizedHellos, provenance, nil
 }
 

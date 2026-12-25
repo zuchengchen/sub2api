@@ -237,6 +237,18 @@ payloads and unfinished streams remain failures. Tool-loop validation requires
 the actual command wrapper's exit code 0 and exactly `golden` output; quoted
 success text inside a failed command's output cannot satisfy it.
 
+For 0.180.0 custom-CA gateway captures, the recorder and comparator also
+check every client-to-fixture HTTP/2 stream before filtering driver requests.
+Scenario provenance binds the HTTP/2 and TLS connection files by SHA-256.
+The fixture forwards core CLI requests before adding JSONL rows, so these
+inbound streams must reconcile with the observed model and Responses routes.
+A request END_STREAM does not prove the CLI received the response. A reset
+on a forwarded, upstream or unidentified stream fails the capture. Only a
+CANCEL after a complete Statsig or analytics POST, matched by connection,
+stream and request index in both copies of the record, remains an auxiliary
+observation for review. Earlier 0.180.0 custom-CA gateway captures without
+these digests must be recorded again for acceptance.
+
 The comparator keeps one dynamic-ID mapping across gateway-owned endpoints,
 preserving ID formats and equality relationships. Ordinary JSON map ordering is
 not semantically significant; typed struct top-level order and header order stay

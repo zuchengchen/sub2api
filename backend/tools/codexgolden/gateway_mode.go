@@ -152,7 +152,8 @@ func readGatewayModeEvidence(dir, scenario string, meta captureMetadata) error {
 	}
 	var provenance struct {
 		gatewayModeEvidence
-		Routes map[string]int `json:"service_routes"`
+		Routes map[string]int  `json:"service_routes"`
+		H2     gatewayH2Hashes `json:"h2_sidecars_sha256"`
 	}
 	if err := json.Unmarshal(data, &provenance); err != nil {
 		return err
@@ -177,6 +178,15 @@ func readGatewayModeEvidence(dir, scenario string, meta captureMetadata) error {
 		}
 		if err := json.Unmarshal(data, &requested); err != nil || requested.Transport != meta.GatewayTransport {
 			return errors.New("candidate transport mismatch")
+		}
+		if meta.TLSMode == "custom_ca_rustls_h2" {
+			hashes, err := gatewayH2Evidence(dir, scenario, records, provenance.Routes)
+			if err != nil {
+				return fmt.Errorf("%s: %w", scenario, err)
+			}
+			if hashes != provenance.H2 {
+				return fmt.Errorf("%s: missing or changed HTTP/2 sidecar hashes", scenario)
+			}
 		}
 		if meta.GatewayTransport == "go" {
 			if err := validateRecordedGo(dir, scenario, meta); err != nil {
