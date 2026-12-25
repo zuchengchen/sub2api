@@ -1,10 +1,10 @@
 # 普通 Codex OAuth 出站 0.180.0 运维核对
 
-**当前为候选方案，真实 macOS 对照、正式发布和上线观察仍待验收。** 本机网关运行在 Linux 上。当前设备模板仍包含 Ubuntu，真实 Mac 的系统、架构、终端、TLS 和连接行为须从同版官方 CLI 录制中核实。禁止把 Linux 的版本头、交叉编译结果或工作流推送记录当作 Mac 运行证据。
+**0.2.29.12 按维护者决定先发布，真实 macOS 和完整网关对照仍待验收。** 本机网关运行在 Linux 上。当前设备模板仍包含 Ubuntu，真实 Mac 的系统、架构、终端、TLS 和连接行为须从同版官方 CLI 录制中核实。禁止把 Linux 的版本头、交叉编译结果或工作流推送记录当作 Mac 运行证据。
 
 ## 核对版本和实际传输
 
-1. 管理端设置接口的 `openai_codex_oauth_pinned_version` 是普通 OAuth 的固定出站版本，候选值为 `0.180.0`。手动值 `openai_codex_client_version`、已同步值 `openai_codex_client_version_synced` 和自动同步开关保留供兼容及回滚。修改这些值不会单独提升固定协议版本，也不会调整入站准入规则。
+1. 管理端设置接口的 `openai_codex_oauth_pinned_version` 是普通 OAuth 的固定出站版本，本版值为 `0.180.0`。手动值 `openai_codex_client_version`、已同步值 `openai_codex_client_version_synced` 和自动同步开关保留供兼容及回滚。修改这些值不会单独提升固定协议版本，也不会调整入站准入规则。
 2. 使用已获授权的管理端，在启用监控时查看 `GET /api/v1/admin/ops/workers/status` 返回的 `codex_transport`。记录进程、时间、`mode`、`selected_accounts`、`target_version`、`protocol_version`、`healthy` 与 `build`。目标值来自网关，协议版本来自 Rust 服务健康响应。未能获取健康响应时，实际协议记为未确认。
 3. 按同一进程、同一时间窗计算 `http` 和 `ws` 下 `go_attempts`、`rust_attempts`、`rust_responses`、`transport_errors` 的增量。结合写入、业务终态与脱敏使用记录判断成功。`confirmed` 仅统计满足严格条件的 Rust 业务写出，是保守下界。进程重启后重新取基线，尝试次数、握手次数与最终用户请求数分别统计。
 
@@ -79,7 +79,7 @@ git diff "$release" "$reference" -- codex-rs/core/src codex-rs/codex-api codex-r
 git show "$release:codex-rs/models-manager/models.json" | sha256sum
 ```
 
-1. 按[直连来源和跨平台核验](../backend/tools/codexgolden/macos/README.md)复核发行包、伴随程序和模型目录。使用专用分支 `origin/feature/codex-01800-macos-reference`，核对实际工作流运行 ID、尝试号、提交、系统版本和架构、产物摘要。缺少合格的真实 Mac 录制时暂停合入。
+1. 按[直连来源和跨平台核验](../backend/tools/codexgolden/macos/README.md)复核发行包、伴随程序和模型目录。使用专用分支 `origin/feature/codex-01800-macos-reference`，核对实际工作流运行 ID、尝试号、提交、系统版本和架构、产物摘要。缺少合格的真实 Mac 录制时，平台对照保持未通过。
 2. 按[Linux 及网关验收](../backend/tools/codexgolden/README.md)使用隔离 HOME、合成授权和回环服务。系统信任及自定义 CA 各跑 `ws_initial`、`ws_tool_loop`、`http_fallback_tool_loop`、`http_unauthorized_refresh`、`ws_unauthorized_refresh`、`ws_compaction`。每组分别做 Mac 直连、Linux 直连和 Go、Rust 各自的透传与连接池。核对 12 项 Mac、12 项 Linux 和 48 项网关结果。逐请求比对预热、工具输出、刷新、回退、终态、TLS、ALPN、HTTP 帧和复用。每个候选都要有独立的实际传输证据。
 3. [旧版历史样本](../backend/internal/pkg/codexwire/testdata/golden)中的 `0.163.0`、`0.164.0`、`0.166.0` 省略响应编码协商，与各自 HTTP 客户端依赖一致。它们只作历史回归。开发版本 `0.0.0` 保留既有非目标例外。授权码、额度读取、兑换及 Live 等未被核心场景覆盖的路径，另外记录源码依据、隔离故障测试和实测缺口。
-4. 记录每轮命令、版本、构件摘要、开始及结束时间、退出码、缺失和失败项。生产只观察自然流量，保留脱敏统计。全部必要检查通过才可按[发布流程](../AGENTS.md)使用不可变标签部署。上线前后各连续观察至少 60 分钟。分开统计握手拒绝、受影响请求、已恢复请求和最终失败，复核首字延迟、排队、并发、计费与恢复。出现明确严重回归时优先恢复同一已验证版本的网关、Rust 服务和原策略，保护在途请求和未决授权，复核健康与发布地址。
+4. 记录每轮命令、版本、构件摘要、开始及结束时间、退出码、缺失和失败项。生产只观察自然流量，保留脱敏统计。按[发布流程](../AGENTS.md)使用不可变标签部署，在发布说明中列明提前发布的例外和未通过项。上线前后各连续观察至少 60 分钟。分开统计握手拒绝、受影响请求、已恢复请求和最终失败，复核首字延迟、排队、并发、计费与恢复。出现明确严重回归时优先恢复同一已验证版本的网关、Rust 服务和原策略，保护在途请求和未决授权，复核健康与发布地址。
