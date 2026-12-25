@@ -21,8 +21,38 @@ func (u *codexModelsTransportRecorder) DoWithTLS(req *http.Request, proxy string
 	return u.Do(req, proxy, accountID, concurrency)
 }
 
+// Alternate OAuth registrations keep their own negotiation rules. Ordinary
+// Codex OAuth must use the verified release even when the configured UA differs.
+type codexRegistrationCase struct {
+	ordinary bool
+	version  string
+}
+
+func (tc codexRegistrationCase) configure(t *testing.T, account *Account) {
+	t.Helper()
+	if !tc.ordinary {
+		account.Credentials["client_id"] = "alternate-test-registration"
+	}
+	require.Equal(t, tc.ordinary, RustCodexEligible(account))
+}
+
+func checkCodexOAuthRegistrations(t *testing.T, check func(*testing.T, codexRegistrationCase)) {
+	t.Helper()
+	t.Run("alternate_registration", func(t *testing.T) {
+		check(t, codexRegistrationCase{version: CodexCanonicalClientVersion()})
+	})
+	t.Run("ordinary_oauth_01800", func(t *testing.T) {
+		check(t, codexRegistrationCase{ordinary: true, version: "0.180.0"})
+	})
+}
+
 func TestAdminCodexModelsUsesAccountIdentityAndTransport(t *testing.T) {
+	checkCodexOAuthRegistrations(t, checkAdminCodexModelsUsesAccountIdentityAndTransport)
+}
+
+func checkAdminCodexModelsUsesAccountIdentityAndTransport(t *testing.T, tc codexRegistrationCase) {
 	account := directImagesTestAccount()
+	tc.configure(t, account)
 	account.Extra = map[string]any{codexClientFamilyExtraKey: codexClientFamilyExec}
 	upstream := &codexModelsTransportRecorder{}
 	cfg := codexProbeConfig(nil)
@@ -31,7 +61,8 @@ func TestAdminCodexModelsUsesAccountIdentityAndTransport(t *testing.T) {
 	require.NoError(t, err)
 	profile, ok := resolveCodexDeviceProfile(account)
 	require.True(t, ok)
-	require.Equal(t, profile.UserAgent, req.Header.Get("User-Agent"))
+	require.Equal(t, strings.ReplaceAll(profile.UserAgent, profile.Version, tc.version), req.Header.Get("User-Agent"))
+	require.Equal(t, tc.version, req.Header.Get("Version"))
 	require.Equal(t, "codex_exec", req.Header.Get("Originator"))
 	require.Equal(t, req.Header.Get("Version"), req.URL.Query().Get("client_version"))
 	require.Equal(t, "*/*", req.Header.Get("Accept"))
@@ -55,7 +86,12 @@ func TestCodex166GuardianRecordedItemsOrder(t *testing.T) {
 }
 
 func TestClientCodexModelsRetainsAccountFamilyAndBootstrapStage(t *testing.T) {
+	checkCodexOAuthRegistrations(t, checkClientCodexModelsRetainsAccountFamilyAndBootstrapStage)
+}
+
+func checkClientCodexModelsRetainsAccountFamilyAndBootstrapStage(t *testing.T, tc codexRegistrationCase) {
 	account := directImagesTestAccount()
+	tc.configure(t, account)
 	account.Extra = map[string]any{codexClientFamilyExtraKey: codexClientFamilyExec}
 	version := CodexCanonicalClientVersion()
 	profile, ok := resolveCodexDeviceProfile(account)
@@ -71,7 +107,9 @@ func TestClientCodexModelsRetainsAccountFamilyAndBootstrapStage(t *testing.T) {
 		_, err := svc.FetchCodexModelsManifest(ctx, account, version, "")
 		require.NoError(t, err)
 		require.Equal(t, "codex_exec", upstream.lastReq.Header.Get("Originator"))
-		require.Equal(t, ua, upstream.lastReq.Header.Get("User-Agent"))
+		require.Equal(t, strings.ReplaceAll(ua, version, tc.version), upstream.lastReq.Header.Get("User-Agent"))
+		require.Equal(t, tc.version, upstream.lastReq.Header.Get("Version"))
+		require.Equal(t, tc.version, upstream.lastReq.URL.Query().Get("client_version"))
 	}
 }
 

@@ -63,16 +63,16 @@ func transportSocket(t *testing.T, serve func(*net.UnixConn)) {
 	t.Cleanup(func() { _ = ln.Close(); <-done })
 }
 
-const goodHead = `{"status":200,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.177.3","build":"codex-transport/0.1.0"}`
-const upgradeHead = `{"status":101,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.177.3","build":"codex-transport/0.1.0"}`
+const goodHead = `{"status":200,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.180.0","build":"codex-transport/0.1.0"}`
+const upgradeHead = `{"status":101,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.180.0","build":"codex-transport/0.1.0"}`
 
 func TestRustTransportHandshakeFailures(t *testing.T) {
 	for name, frame := range map[string]string{
 		"worker exit after handoff": "",
-		"wrong protocol":            `{"v":2,"status":200,"protocol":"HTTP/1.1","version":"0.177.3","build":"codex-transport/0.1.0"}`,
-		"duplicate":                 `{"v":9,"v":1,"status":200,"protocol":"HTTP/1.1","version":"0.177.3","build":"codex-transport/0.1.0"}`,
+		"wrong protocol":            `{"v":2,"status":200,"protocol":"HTTP/1.1","version":"0.180.0","build":"codex-transport/0.1.0"}`,
+		"duplicate":                 `{"v":9,"v":1,"status":200,"protocol":"HTTP/1.1","version":"0.180.0","build":"codex-transport/0.1.0"}`,
 		"mismatched version":        `{"v":1,"status":200,"protocol":"HTTP/1.1","version":"0.0.0","build":"codex-transport/0.1.0"}`,
-		"untrusted build":           `{"v":1,"status":200,"protocol":"HTTP/1.1","version":"0.177.3","build":"secret"}`,
+		"untrusted build":           `{"v":1,"status":200,"protocol":"HTTP/1.1","version":"0.180.0","build":"secret"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			transportSocket(t, func(c *net.UnixConn) {

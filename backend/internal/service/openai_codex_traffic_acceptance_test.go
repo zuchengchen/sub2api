@@ -23,7 +23,8 @@ import (
 // three inputs, so a skip cannot be counted as traffic acceptance.
 func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 	bin, reference, candidate := os.Getenv("CODEX_TRAFFIC_REFERENCE_BIN"), os.Getenv("CODEX_TRAFFIC_REFERENCE_DIR"), os.Getenv("CODEX_TRAFFIC_CANDIDATE_DIR")
-	if bin == "" && reference == "" && candidate == "" {
+	transport := os.Getenv("CODEX_TRAFFIC_TRANSPORT")
+	if bin == "" && reference == "" && candidate == "" && transport == "" {
 		t.Skip("set CODEX_TRAFFIC_REFERENCE_BIN, CODEX_TRAFFIC_REFERENCE_DIR and CODEX_TRAFFIC_CANDIDATE_DIR to execute real CLI traffic acceptance")
 	}
 	ingressMode := os.Getenv("CODEX_TRAFFIC_INGRESS_MODE")
@@ -62,6 +63,12 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 		return hex.EncodeToString(sum.Sum(nil))
 	}
 	type metadata struct {
+		Transport         string            `json:"candidate_transport"`
+		GatewayBinary     string            `json:"gateway_binary_sha256"`
+		PackageFiles      string            `json:"package_files_sha256"`
+		RustBinary        string            `json:"rust_binary_sha256"`
+		RustEvidence      map[string]string `json:"rust_evidence_sha256"`
+		GoEvidence        map[string]string `json:"go_evidence_sha256"`
 		GatewayMode       string            `json:"candidate_ingress_mode"`
 		GatewayConfigHash string            `json:"gateway_config_sha256"`
 		Version           string            `json:"codex_version"`
@@ -85,6 +92,14 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 	readJSON(t, filepath.Join(reference, "meta.json"), &ref)
 	require.Equal(t, "backend/tools/codexgolden", ref.Recorder)
 	require.Equal(t, 2, ref.Contract)
+	require.Empty(t, ref.Transport)
+	if ref.Version == "codex-cli 0.180.0" {
+		require.Contains(t, []string{"go", "rust"}, transport, "set CODEX_TRAFFIC_TRANSPORT explicitly")
+		require.Equal(t, "cc8ab2ea5654c15673ca3095fee461c88429a0c3", ref.Commit)
+		require.Regexp(t, `^[0-9a-f]{64}$`, ref.PackageFiles)
+	} else {
+		require.Empty(t, transport, "historical captures cannot satisfy this transport matrix")
+	}
 	expectedTLSMode := "system_roots_namespace"
 	if os.Getenv("CODEXGOLDEN_CUSTOM_CA") == "1" {
 		expectedTLSMode = "custom_ca_rustls_h2"
@@ -132,6 +147,24 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 	var actual metadata
 	readJSON(t, filepath.Join(candidate, "meta.json"), &actual)
 	require.Equal(t, ingressMode, actual.GatewayMode)
+	require.Equal(t, transport, actual.Transport)
+	require.Equal(t, ref.PackageFiles, actual.PackageFiles)
+	if transport != "" {
+		require.Equal(t, hashFile(recorder), actual.GatewayBinary)
+		proofs := actual.GoEvidence
+		if transport == "rust" {
+			require.Empty(t, actual.GoEvidence)
+			require.Equal(t, hashFile(os.Getenv("SUB2API_CODEX_RUST_TEST_BIN")), actual.RustBinary)
+			proofs = actual.RustEvidence
+		} else {
+			require.Empty(t, actual.RustBinary)
+			require.Empty(t, actual.RustEvidence)
+		}
+		require.Len(t, proofs, len(scenarios)+1)
+		for _, key := range append([]string{"native"}, scenarios...) {
+			require.Equal(t, hashFile(filepath.Join(candidate, key+"-"+transport+".json")), proofs[key])
+		}
+	}
 	require.Regexp(t, `^[0-9a-f]{64}$`, actual.GatewayConfigHash)
 	require.Equal(t, ref.Version, actual.Version)
 	require.Equal(t, ref.Commit, actual.Commit)
@@ -159,6 +192,7 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			var provenance struct {
+				Transport    string `json:"candidate_transport"`
 				Mode         string `json:"candidate_ingress_mode"`
 				ConfigHash   string `json:"gateway_config_sha256"`
 				Observations []struct {
@@ -181,6 +215,7 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 			}
 			readJSON(t, filepath.Join(candidate, scenario+"-provenance.json"), &provenance)
 			require.Equal(t, ingressMode, provenance.Mode)
+			require.Equal(t, transport, provenance.Transport)
 			require.Equal(t, actual.GatewayConfigHash, provenance.ConfigHash)
 			require.Len(t, provenance.Observations, provenance.Routes["WS /backend-api/codex/responses"])
 			for _, observation := range provenance.Observations {
@@ -242,7 +277,13 @@ func TestCodexOAuthTrafficAcceptance(t *testing.T) {
 		return
 	}
 	run(recorder, "compare", "-golden", reference, "-candidate", candidate)
-	receipt, err := json.MarshalIndent(map[string]any{"reference": reference, "candidate": candidate, "binary_sha256": ref.BinaryHash, "recorder_sha256": hashFile(recorder), "scenarios": scenarios, "strict_comparison_passed": true, "candidate_ingress_mode": ingressMode, "gateway_config_sha256": actual.GatewayConfigHash, "tls_mode": ref.TLSMode, "model": ref.Model, "reasoning_effort": ref.Reasoning, "effective_config_sha256": ref.ConfigHash, "fixture_ca_sha256": ref.CAHash, "completed_at": time.Now().UTC()}, "", "  ")
+	receipt, err := json.MarshalIndent(map[string]any{
+		"reference": reference, "candidate": candidate, "binary_sha256": ref.BinaryHash, "recorder_sha256": hashFile(recorder),
+		"reference_meta_sha256": hashFile(filepath.Join(reference, "meta.json")), "candidate_meta_sha256": hashFile(filepath.Join(candidate, "meta.json")),
+		"scenarios": scenarios, "strict_comparison_passed": true, "candidate_ingress_mode": ingressMode, "candidate_transport": transport,
+		"gateway_config_sha256": actual.GatewayConfigHash, "tls_mode": ref.TLSMode, "model": ref.Model, "reasoning_effort": ref.Reasoning,
+		"effective_config_sha256": ref.ConfigHash, "fixture_ca_sha256": ref.CAHash, "completed_at": time.Now().UTC(),
+	}, "", "  ")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(candidate, "acceptance.json"), receipt, 0600))
 }

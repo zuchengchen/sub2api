@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -23,19 +22,19 @@ func TestCodex1773ToolIDsFollowThePinnedProfile(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.5",` + sourceDeclarationInput + `}`)
 	for _, enabled := range []bool{false, true} {
 		mode := "off"
-		want := strings.ReplaceAll(sourceDeclarationID, "-", "")
+		want := sourceDeclarationID
 		if enabled {
-			mode, want = "all", sourceDeclarationID
+			mode = "all"
 		}
 		require.NoError(t, os.WriteFile(path+".tmp", []byte(`{"mode":"`+mode+`"}`), 0600))
 		require.NoError(t, os.Rename(path+".tmp", path))
 		require.Eventually(t, func() bool { return codextransport.Enabled(account.ID) == enabled }, 4*time.Second, 25*time.Millisecond)
-		c := codexSourceTestContext("codex_cli_rs/0.177.3 (Linux; x86_64)", "codex_cli_rs", "0.177.3")
+		c := codexSourceTestContext("codex_cli_rs/0.180.0 (Linux; x86_64)", "codex_cli_rs", "0.180.0")
 		c.Request.Header.Set("Session-Id", "tool-profile-"+mode)
 		c.Request.Header.Set("Thread-Id", "tool-profile-"+mode)
 		s.codexWireProfileForRequest(c, account, body)
 		preserve := s.preserveCodexToolUUIDs(c, account, body)
-		require.Equal(t, enabled, preserve)
+		require.True(t, preserve)
 		require.False(t, s.preserveCodexToolUUIDs(c, newCodexSynthTestAccount(1765, AccountTypeAPIKey), body))
 		wire, _, err := normalizeCodexAdditionalToolsIDsBody(body, preserve)
 		require.NoError(t, err)
@@ -65,9 +64,7 @@ func TestCodex1773SessionPinAcrossRolloutAndRollback(t *testing.T) {
 		h.Set("Thread-Id", session)
 		profile, ok := s.codexWireProfileForRequest(c, account, nil)
 		require.True(t, ok)
-		if rust {
-			require.Equal(t, codexWireRelease1773, profile)
-		}
+		require.Equal(t, codexPinnedWireProfile, profile)
 		out := http.Header{}
 		s.applyCodexSessionIdentity(c, account, nil, out)
 		require.Equal(t, version, out.Get("Version"))
@@ -78,9 +75,9 @@ func TestCodex1773SessionPinAcrossRolloutAndRollback(t *testing.T) {
 		require.Equal(t, rust, codextransport.Plan(account.ID, out, false).Rust)
 	}
 	publish("off")
-	check(sourceTestSession, 201, "0.0.0", false)
+	check(sourceTestSession, 201, codextransport.Version, false)
 	publish("all")
-	check(sourceTestSession, 201, "0.0.0", false)
+	check(sourceTestSession, 201, codextransport.Version, false)
 	check(sourceTestSession, 202, codextransport.Version, true)
 	SetCodexCanonicalUserAgentResolver(func() string { return buildCodexCLIUserAgent("0.163.0") })
 	SetCodexIdentityEnforcementEnabled(false)
@@ -88,7 +85,7 @@ func TestCodex1773SessionPinAcrossRolloutAndRollback(t *testing.T) {
 	publish("off")
 	check(sourceTestSession, 202, codextransport.Version, true)
 	check("case-new", 203, codextransport.Version, true)
-	check("case-third", 203, "0.0.0", false)
+	check("case-third", 203, codextransport.Version, false)
 }
 
 func TestCodex1773BusinessWriteCountersByEligibility(t *testing.T) {
@@ -147,7 +144,7 @@ func TestCodex1773PluginSelectionKeepsExistingWireProfile(t *testing.T) {
 	s.pluginManager = &PluginManager{}
 	s.pluginManager.route.Store(&pluginRoute{rolloutPercent: 100})
 	require.True(t, s.pluginManager.ShouldRouteOpenAIOAuth(a))
-	require.NotEqual(t, codexWireRelease1773, s.codexSessionIdentity(c, a, nil).profile)
+	require.NotEqual(t, codexPinnedWireProfile, s.codexSessionIdentity(c, a, nil).profile)
 	s.pluginManager.route.Store(nil)
-	require.Equal(t, codexWireRelease1773, s.codexSessionIdentity(c, a, nil).profile)
+	require.Equal(t, codexPinnedWireProfile, s.codexSessionIdentity(c, a, nil).profile)
 }

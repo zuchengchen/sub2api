@@ -1735,6 +1735,7 @@ type openAIModelsRequest struct {
 	useAPIKeyUpstream  bool
 	sourceBuild        bool
 	codexPlan          *codextransport.Decision
+	codexDelegated     bool
 	// Cached bodies have already been converted to their requested format.
 	standardModelsList bool
 }
@@ -1846,17 +1847,18 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 	}
 
 	clientVersion = strings.TrimSpace(clientVersion)
+	// Resolve delegation before consulting the local transport policy.
+	// Retain this choice through cache lookup and asynchronous refresh.
+	delegated := s.pluginManager.ShouldRouteOpenAIOAuth(account)
+	release := !delegated && RustCodexEligible(account)
 	var plan *codextransport.Decision
-	if RustCodexEligible(account) {
+	if release {
 		selected := codextransport.Plan(account.ID, nil, true)
 		if err := selected.Check(); err != nil {
 			return nil, err
 		}
 		plan = &selected
-	}
-	release := plan != nil && plan.Rust
-	if release {
-		clientVersion = codexWireRelease1773.Name
+		clientVersion = codexPinnedWireProfile.Name
 	}
 	if clientVersion == "" {
 		clientVersion = CodexCanonicalClientVersion()
@@ -1978,6 +1980,7 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 		useAPIKeyUpstream:  useAPIKeyUpstream,
 		sourceBuild:        sourceBuild,
 		codexPlan:          plan,
+		codexDelegated:     delegated,
 	}
 	if fresh {
 		return s.fetchCodexModelsManifestUpstream(ctx, request, "")
@@ -2229,8 +2232,14 @@ func (s *OpenAIGatewayService) fetchOpenAIModelsUpstream(ctx context.Context, re
 		resp, err = s.httpUpstream.Do(req, request.proxyURL, request.accountID, request.accountConcurrency)
 	} else {
 		handled := false
-		if s.pluginManager != nil {
+		if request.codexPlan != nil && s.pluginManager.ShouldRouteOpenAIOAuth(request.credentialAccount) {
+			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_OWNER_CHANGED", "model catalog delegation changed")
+		}
+		if request.codexPlan == nil && s.pluginManager != nil {
 			resp, handled, err = s.pluginManager.RoundTripOpenAIOAuth(reqCtx, req, request.proxyURL, request.credentialAccount)
+		}
+		if !handled && request.codexDelegated {
+			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_CODEX_MODELS_OWNER_CHANGED", "model catalog delegation changed")
 		}
 		if !handled && s.httpUpstream != nil && request.credentialAccount != nil {
 			// Same device lane as /responses: OpenSSL ClientHello, h1, codex
@@ -2960,7 +2969,9 @@ func buildOpenAIModelsCacheKey(request openAIModelsRequest) string {
 	hasher := sha256.New()
 	// An administrator can explicitly select the same UA/version for the old
 	// path. Keep cached bodies and singleflight separate across the rollout.
-	if request.codexPlan != nil && request.codexPlan.Rust {
+	if request.codexDelegated {
+		_, _ = hasher.Write([]byte("plugin\n"))
+	} else if request.codexPlan != nil && request.codexPlan.Rust {
 		_, _ = hasher.Write([]byte("rust:" + codextransport.Version + "\n"))
 	}
 	_, _ = fmt.Fprintf(hasher, "%d\n%t\n%s\n%s\n", request.accountID, request.standardModelsList, request.proxyURL, request.url)

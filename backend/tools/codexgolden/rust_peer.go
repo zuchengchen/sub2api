@@ -35,6 +35,12 @@ func attestRustPeer(workerPID int, wantDigest string, socket *net.UnixConn) (*ru
 	if err := rustSocketOwner(socket, workerPID); err != nil {
 		return nil, err
 	}
+	return attestProcess(workerPID, wantDigest)
+}
+
+// The Linux Go gateway runs inside the recorder. Verify its own process
+// identity with the same executable and descriptor checks as a Rust peer.
+func attestProcess(workerPID int, wantDigest string) (*rustPeer, error) {
 	root := "/proc/" + strconv.Itoa(workerPID)
 	proc, err := os.Stat(root)
 	if err != nil {
@@ -54,7 +60,7 @@ func attestRustPeer(workerPID int, wantDigest string, socket *net.UnixConn) (*ru
 		return nil, err
 	}
 	digest := fmt.Sprintf("%x", h.Sum(nil))
-	if digest != wantDigest {
+	if (workerPID != os.Getpid() || wantDigest != "") && digest != wantDigest {
 		return nil, errors.New("worker executable digest mismatch")
 	}
 	return &rustPeer{pid: workerPID, root: root, proc: proc, exe: info, digest: digest}, nil

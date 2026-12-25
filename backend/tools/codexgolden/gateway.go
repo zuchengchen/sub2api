@@ -26,8 +26,10 @@ import (
 	requestbody "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/alicebob/miniredis/v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
+	"github.com/redis/go-redis/v9"
 )
 
 func gatewayMain(args []string) int {
@@ -49,6 +51,11 @@ func gatewayMain(args []string) int {
 	}
 	if *bin == "" || *out == "" || *models == "" || *version == "" || *commit == "" {
 		fmt.Fprintln(os.Stderr, "gateway: all reference and output arguments are required")
+		return 2
+	}
+	transport, err := selectGatewayTransport("codex-cli "+*version, os.Getenv(matrixTransportEnv))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gateway:", err)
 		return 2
 	}
 	if !*worker {
@@ -106,20 +113,43 @@ func gatewayMain(args []string) int {
 	var nativeTLS []map[string]any
 	var probe rustProof
 	var workerBin, workerSHA string
-	var err error
-	if *version == "0.177.3" {
+	var recorder *rustPeer
+	var goProbe goProof
+	var goWitness *rustTunnelWitness
+	if "codex-cli "+*version == matrixCLI {
+		if err = checkMatrixIsolation(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		recorder, err = attestProcess(os.Getpid(), "")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
+	if transport == "rust" {
 		workerBin, workerSHA, err = rustTestArtifact()
 		if err == nil {
 			nativeTLS, probe, err = captureRustProbe(workerBin, workerSHA, *out, *ingressMode)
 		}
 	} else {
-		nativeTLS, err = recordGatewayNativeTLS(nil)
+		if recorder != nil {
+			goWitness = &rustTunnelWitness{peer: recorder}
+			goProbe = startGoProof(recorder, "native", *ingressMode)
+		}
+		nativeTLS, err = recordGatewayNativeTLS(goWitness, *version, false)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
 	writeJSON(filepath.Join(*out, "tls_clienthellos.json"), nativeTLS)
+	if goWitness != nil {
+		if err = goProbe.complete(*out, goWitness, nil); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
 	ca, serverTLS, err := newEphemeralTLS("chatgpt.com", "auth.openai.com")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -158,9 +188,15 @@ func gatewayMain(args []string) int {
 		fmt.Fprintln(os.Stderr, "gateway:", err)
 		return 2
 	}
-	service.SetCodexCanonicalUserAgentResolver(func() string {
-		return "codex_cli_rs/" + *version + " (Ubuntu 26.4.0; x86_64) xterm-256color (codex_cli_rs; " + *version + ")"
-	})
+	if err = bindMatrixPackage(buildMeta, *bin); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	if actualVersion != matrixCLI {
+		service.SetCodexCanonicalUserAgentResolver(func() string {
+			return "codex_cli_rs/" + *version + " (Ubuntu 26.4.0; x86_64) xterm-256color (codex_cli_rs; " + *version + ")"
+		})
+	}
 	gin.SetMode(gin.TestMode)
 	scenarios := []scenario{
 		{Name: "ws_initial"}, {Name: "ws_tool_loop", ToolLoop: true},
@@ -177,7 +213,7 @@ func gatewayMain(args []string) int {
 		if *single != "" && *single != sc.Name {
 			continue
 		}
-		recs, tlsRows, provenance, err := recordGatewayScenario(*bin, sc, serverTLS, caPath, int64(100+i), *out, *ingressMode, actualVersion, workerBin, workerSHA)
+		recs, tlsRows, provenance, err := recordGatewayScenario(*bin, sc, serverTLS, caPath, int64(100+i), *out, *ingressMode, actualVersion, transport, recorder, workerBin, workerSHA)
 		writeJSONL(filepath.Join(*out, sc.Name+".jsonl"), recs)
 		writeJSON(filepath.Join(*out, sc.Name+"-provenance.json"), provenance)
 		if err != nil {
@@ -204,8 +240,21 @@ func gatewayMain(args []string) int {
 		"models_sha256": fmt.Sprintf("%x", sha256.Sum256(modelsJSON)), "recorded_at": time.Now().UTC().Format(time.RFC3339),
 		"recorder": "backend/tools/codexgolden gateway", "tls_mode": recorderTLSMode(), "model": fixtureModel, "reasoning_effort": "xhigh", "scenarios": names, "native_tls_pending": false, "candidate_ingress_mode": *ingressMode, "gateway_config_sha256": gatewayHash,
 	}
-	if actualVersion == rustReleaseCLI {
-		hashes, e := rustProofHashes(*out, names)
+	if recorder != nil {
+		meta["candidate_transport"] = transport
+		meta["gateway_binary_sha256"] = recorder.digest
+		meta["package_files_sha256"] = buildMeta["package_files_sha256"]
+		if transport == "go" {
+			hashes, e := transportProofHashes(*out, names, "go")
+			if e != nil {
+				fmt.Fprintln(os.Stderr, e)
+				return 2
+			}
+			meta["go_evidence_sha256"] = hashes
+		}
+	}
+	if transport == "rust" {
+		hashes, e := transportProofHashes(*out, names, "rust")
 		if e != nil {
 			fmt.Fprintln(os.Stderr, e)
 			return 2
@@ -225,11 +274,13 @@ func gatewayMain(args []string) int {
 	return 0
 }
 
-func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPath string, id int64, out string, ingressMode string, actualVersion, workerBin, workerSHA string) ([]record, []map[string]any, map[string]any, error) {
+func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPath string, id int64, out string, ingressMode string, actualVersion, transport string, recorder *rustPeer, workerBin, workerSHA string) ([]record, []map[string]any, map[string]any, error) {
 	var worker *rustProcess
 	var peer func(int, net.Conn, string) error
 	var witness func(string, net.Conn, net.Conn) error
-	if actualVersion == rustReleaseCLI {
+	var goWitness *rustTunnelWitness
+	var proof goProof
+	if transport == "rust" {
 		trust := ""
 		if customCARecording() {
 			trust = caPath
@@ -242,6 +293,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		defer worker.stop()
 		peer = worker.witness.accept
 		witness = worker.witness.connect
+	} else if recorder != nil {
+		goWitness = &rustTunnelWitness{peer: recorder}
+		proof = startGoProof(recorder, sc.Name, ingressMode)
+		peer, witness = goWitness.accept, goWitness.connect
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
@@ -323,6 +378,9 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		return nil, nil, nil, err
 	}
 	configHash := gatewayConfigFingerprint(cfg, account)
+	if recorder != nil {
+		configHash = fixtureSHA(mustJSON([]string{configHash, actualVersion, transport, recorder.digest}))
+	}
 	if worker != nil {
 		configHash = fixtureSHA(mustJSON([]string{configHash, "rust_worker_v1", workerSHA, worker.before.Build, worker.before.Version, worker.before.Mode}))
 	}
@@ -330,7 +388,23 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if worker != nil {
 		upstream.report = recordError
 	}
-	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, nil, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
+	// A per-scenario empty store exercises both sticky checks and the real
+	// route reservation scripts. No connection to the host Redis is possible.
+	var sessions service.GatewayCache
+	var group *int64
+	if actualVersion == matrixCLI {
+		store := miniredis.NewMiniRedis()
+		if err := store.StartAddr("127.0.0.1:0"); err != nil {
+			return nil, nil, nil, err
+		}
+		defer store.Close()
+		client := redis.NewClient(&redis.Options{Addr: store.Addr()})
+		defer client.Close()
+		sessions = repository.NewGatewayCache(client)
+		group = new(int64)
+		*group = 1
+	}
+	svc := service.NewOpenAIGatewayService(accounts, nil, nil, nil, nil, nil, sessions, cfg, nil, nil, nil, nil, nil, upstream, nil, tokens, nil, nil, nil, nil, nil, nil)
 	svc.StopOpenAICodexTicketHarvester()
 	defer svc.CloseOpenAIWSPool()
 	var handlers sync.WaitGroup
@@ -339,7 +413,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		defer handlers.Done()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = r
-		c.Set("api_key", &service.APIKey{ID: 1, UserID: 1, User: &service.User{ID: 1}})
+		c.Set("api_key", &service.APIKey{ID: 1, UserID: 1, User: &service.User{ID: 1}, GroupID: group})
 		acc, err := accounts.GetByID(r.Context(), id)
 		if err != nil {
 			recordError(err)
@@ -388,10 +462,10 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 				return
 			}
 			before := svc.SnapshotOpenAIWSPoolMetrics().AcquireTotal
-			observation := gatewayIngressObservation{Sequence: entrySequence, ActualMode: ingressMode, Upgrade426Before: up.upgrade426Responses.Load(), AccountMode: acc.ResolveOpenAIResponsesWebSocketV2Mode(cfg.Gateway.OpenAIWS.IngressModeDefault), ResolverTransport: string(service.NewOpenAIWSProtocolResolver(cfg).Resolve(acc).Transport), PoolAcquiresBefore: before}
+			observation := gatewayIngressObservation{Sequence: entrySequence, ActualMode: ingressMode, Upgrade426Before: up.upgrade426Count(), AccountMode: acc.ResolveOpenAIResponsesWebSocketV2Mode(cfg.Gateway.OpenAIWS.IngressModeDefault), ResolverTransport: string(service.NewOpenAIWSProtocolResolver(cfg).Resolve(acc).Transport), PoolAcquiresBefore: before}
 			defer func() {
 				observation.PoolAcquiresAfter = svc.SnapshotOpenAIWSPoolMetrics().AcquireTotal
-				observation.Upgrade426After = up.upgrade426Responses.Load()
+				observation.Upgrade426After = up.upgrade426Count()
 				observation.HTTPResponses = httpObservation.responses.Load()
 				if observation.PoolAcquiresAfter == observation.PoolAcquiresBefore && observation.HTTPResponses > 0 {
 					observation.ActualMode = "http_bridge"
@@ -495,23 +569,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := os.CopyFS(filepath.Join(out, "driver", sc.Name), os.DirFS(sb.root)); err != nil {
 		return nil, nil, nil, fmt.Errorf("save synthetic driver evidence: %w", err)
 	}
-	var drainErr error
-	if worker != nil {
-		// CLI exit can precede the product's final usage drain. Stop accepting
-		// requests before Wait. Server.Close alone does not join handlers
-		// that already hijacked the downstream socket for WebSocket.
-		done := make(chan struct{})
-		go func() {
-			server.Close()
-			handlers.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			drainErr = fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
-		}
-	}
+	drainErr := drainRecordedGateway(ctx, server.Close, &handlers, worker, goWitness)
 	svc.CloseOpenAIWSPool()
 	localTransport.CloseIdleConnections()
 	var exchanges []rustIPCExchange
@@ -532,6 +590,14 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-tls-connections.json"), up.tlsConnections())
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-h2-connection-ends.json"), up.h2ConnectionEnds())
 	writeJSON(filepath.Join(out, "raw", sc.Name+"-ws-connections.json"), up.wsConnections())
+	if goWitness != nil {
+		if drainErr != nil {
+			return nil, nil, nil, drainErr
+		}
+		if err = proof.complete(out, goWitness, recs); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	if worker != nil {
 		if drainErr != nil {
 			return nil, nil, nil, drainErr
@@ -552,21 +618,24 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	}
 	mu.Lock()
 	fingerprintEvidence := gatewayFingerprintEvidence{Contract: gatewayFingerprintContract, Mode: string(account.GetCodexFingerprintMode()), Seed: account.GetExtraString("codex_fingerprint_seed"), Ingress: append([]gatewayFingerprintIngress(nil), fingerprintIngress...)}
-	provenance := map[string]any{"scenario": sc.Name, "candidate_ingress_mode": ingressMode, "gateway_config_sha256": configHash, "ingress_observations": ingressObservations, "upstream_upgrade_426_responses": up.upgrade426Responses.Load(), "service_routes": routes, "route_errors": routeErrors, "cli_exit_success": runErr == nil, "context_error": fmt.Sprint(ctx.Err()), "synthetic_account_id": id, "model_policy_source": "explicit_synthetic_astra_health_snapshot", "model_policy_bypassed": false, "credential_writes": accounts.credentialWrites, "proxy_targets": proxy.targets, "proxy_denied": proxy.denied}
+	provenance := map[string]any{"scenario": sc.Name, "candidate_ingress_mode": ingressMode, "gateway_config_sha256": configHash, "ingress_observations": ingressObservations, "upstream_upgrade_426_responses": up.upgrade426Count(), "service_routes": routes, "route_errors": routeErrors, "cli_exit_success": runErr == nil, "context_error": fmt.Sprint(ctx.Err()), "synthetic_account_id": id, "model_policy_source": "explicit_synthetic_astra_health_snapshot", "model_policy_bypassed": false, "credential_writes": accounts.credentialWrites, "proxy_targets": proxy.targets, "proxy_denied": proxy.denied}
 	mu.Unlock()
 	fingerprintProof, fingerprintErr := validateGatewayFingerprintExecution(fingerprintEvidence, recs)
 	fingerprintEvidence.Execution = fingerprintProof
 	provenance["fingerprint_evidence"] = fingerprintEvidence
+	if recorder != nil {
+		provenance["candidate_transport"] = transport
+	}
 	if fingerprintErr != nil {
 		return recs, hellos.export(), provenance, fingerprintErr
 	}
-	if err := validateGatewayModeEvidence(captureMetadata{GatewayMode: ingressMode, GatewayConfigHash: configHash}, gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, routes["WS /backend-api/codex/responses"]); err != nil {
+	if err := validateGatewayModeEvidence(captureMetadata{GatewayMode: ingressMode, GatewayConfigHash: configHash}, gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Count(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, routes["WS /backend-api/codex/responses"]); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
-	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Responses.Load(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
+	if err := validateGatewayModeWireEvidence(gatewayModeEvidence{Scenario: sc.Name, Upgrade426Responses: up.upgrade426Count(), Mode: ingressMode, ConfigHash: configHash, Observations: ingressObservations}, recs); err != nil {
 		return recs, hellos.export(), provenance, err
 	}
-	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" || actualVersion == "codex-cli 0.177.3" {
+	if os.Getenv("CODEXGOLDEN_SOURCE_BUILD_RECEIPT") != "" || actualVersion == rustReleaseCLI || actualVersion == matrixCLI {
 		if err := validateGatewaySourcePreconnect(sc.Name, ingressObservations, routes, recs); err != nil {
 			return recs, hellos.export(), provenance, err
 		}
@@ -619,7 +688,35 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if sc.UnauthorizedUntilRefresh && accounts.credentialWrites == 0 {
 		return normalized, hellos.export(), provenance, errors.New("gateway did not persist refreshed credentials")
 	}
+	if actualVersion == matrixCLI && customCARecording() {
+		hashes, err := gatewayH2Evidence(out, sc.Name, normalized, routes)
+		provenance["h2_sidecars_sha256"] = hashes
+		if err != nil {
+			return normalized, normalizedHellos, provenance, err
+		}
+	}
 	return normalized, normalizedHellos, provenance, nil
+}
+
+// The CLI can exit before the last handler publishes its ingress observation.
+// Stop new requests before Wait. httptest.Server.Close no longer tracks a
+// WebSocket once the HTTP connection is hijacked.
+func drainRecordedGateway(ctx context.Context, closeServer func(), handlers *sync.WaitGroup, worker *rustProcess, goWitness *rustTunnelWitness) error {
+	if worker == nil && goWitness == nil {
+		return nil // Keep historical Go replays unchanged.
+	}
+	done := make(chan struct{})
+	go func() {
+		closeServer()
+		handlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
+	}
 }
 
 func gatewayScenarioConfig() *config.Config {

@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -61,6 +62,13 @@ var codexTurnMetadataKeyOrder = [...]string{
 	"compaction",
 }
 
+// Only the 0.180.0 provider projection types the sampling fields. Older
+// contracts retain them as opaque extensions in the sorted tail.
+var pinnedCodexTurnMetadataKeyOrder = slices.Insert(
+	slices.Clone(codexTurnMetadataKeyOrder[:]), slices.Index(codexTurnMetadataKeyOrder[:], "subagent_kind"),
+	"sampling_request_id", "predecessor_response_ids",
+)
+
 // codexJSONShape 描述一类官方 JSON 对象的线序形状。serde 语义下：
 //   - order 非空：该层是 struct，键按 order（声明序）输出，order 之外的未知键
 //     按字典序追加（复刻 flatten 的 BTreeMap）。
@@ -97,7 +105,7 @@ var codexJSONShapes = map[string]codexJSONShape{
 
 // orderedCodexJSONKeys 先按官方顺序取已出现的键，再把未知键按字典序追加，
 // 复刻 serde struct + flatten(BTreeMap) 的混合输出。
-func orderedCodexJSONKeys(object map[string]any, order []string) []string {
+func orderedCodexJSONKeys[V any](object map[string]V, order []string) []string {
 	keys := make([]string, 0, len(object))
 	seen := make(map[string]struct{}, len(order))
 	for _, key := range order {
@@ -174,8 +182,7 @@ func writeCodexJSONLeaf(buf *bytes.Buffer, value any) error {
 }
 
 //nolint:errcheck // bytes.Buffer 写入不会失败
-func writeCodexJSONObject(buf *bytes.Buffer, object map[string]any, kind string) error {
-	shape := codexJSONShapes[kind]
+func writeCodexJSONObject(buf *bytes.Buffer, object map[string]any, shape codexJSONShape) error {
 	keys := orderedCodexJSONKeys(object, shape.order)
 	buf.WriteByte('{')
 	for i, key := range keys {
@@ -195,7 +202,7 @@ func writeCodexJSONObject(buf *bytes.Buffer, object map[string]any, kind string)
 		if childKind == "" {
 			childKind = shape.values
 		}
-		if err := writeCodexJSONObject(buf, child, childKind); err != nil {
+		if err := writeCodexJSONObject(buf, child, codexJSONShapes[childKind]); err != nil {
 			return err
 		}
 	}
@@ -236,11 +243,19 @@ func escapeCodexNonASCII(raw []byte) []byte {
 }
 
 func marshalCodexTurnMetadata(metadata map[string]any) ([]byte, error) {
+	return marshalCodexProviderTurnMetadata(metadata, false)
+}
+
+func marshalCodexProviderTurnMetadata(metadata map[string]any, pinned bool) ([]byte, error) {
 	if metadata == nil {
 		return []byte("{}"), nil
 	}
 	var buf bytes.Buffer
-	if err := writeCodexJSONObject(&buf, metadata, ""); err != nil {
+	shape := codexJSONShapes[""]
+	if pinned {
+		shape.order = pinnedCodexTurnMetadataKeyOrder
+	}
+	if err := writeCodexJSONObject(&buf, metadata, shape); err != nil {
 		return nil, err
 	}
 	return escapeCodexNonASCII(buf.Bytes()), nil
@@ -273,7 +288,7 @@ func decodeCodexTurnMetadata(raw string) (map[string]any, error) {
 // never scopes an already-scoped ID. Core's embedded metadata is canonical;
 // flat client_metadata and transport headers are compatibility projections.
 // isCompact additionally identifies the legacy /responses/compact endpoint.
-func normalizeCodexRequestMetadata(body []byte, headers http.Header, account *Account, isCompact bool) ([]byte, bool, error) {
+func (s *OpenAIGatewayService) normalizeCodexRequestMetadata(body []byte, headers http.Header, account *Account, isCompact bool) ([]byte, bool, error) {
 	if account == nil || !account.IsOpenAIOAuthLike() || !gjson.ParseBytes(body).IsObject() {
 		return body, false, nil
 	}
@@ -286,7 +301,7 @@ func normalizeCodexRequestMetadata(body []byte, headers http.Header, account *Ac
 				headers.Set("session-id", isolated)
 			}
 		}
-		_, err := normalizeCodexClientMetadata(map[string]any{}, headers, true)
+		_, err := normalizeCodexClientMetadata(map[string]any{}, headers, true, s.pinnedCodexMetadata(account, headers))
 		return body, false, err
 	}
 	cm := map[string]any{}
@@ -297,11 +312,12 @@ func normalizeCodexRequestMetadata(body []byte, headers http.Header, account *Ac
 	} else if raw.Exists() {
 		return body, false, nil
 	}
-	defaultsChanged, err := ensureCodexClientMetadataDefaults(cm, headers, body, account, false)
+	pinned := s.pinnedCodexMetadata(account, headers)
+	defaultsChanged, err := ensureCodexClientMetadataDefaults(cm, headers, body, account, pinned, false)
 	if err != nil {
 		return body, false, err
 	}
-	changed, err := normalizeCodexClientMetadata(cm, headers, HasCompactionTriggerInInput(body))
+	changed, err := normalizeCodexClientMetadata(cm, headers, HasCompactionTriggerInInput(body), pinned)
 	if err != nil {
 		return body, false, err
 	}
@@ -321,7 +337,65 @@ func normalizeCodexRequestMetadata(body []byte, headers http.Header, account *Ac
 	return next, true, nil
 }
 
-func normalizeCodexClientMetadata(cm map[string]any, headers http.Header, isCompact bool) (bool, error) {
+func (s *OpenAIGatewayService) pinnedCodexMetadata(account *Account, headers http.Header) bool {
+	return headers.Get("Version") == codextransport.Version && s.usesPinnedCodexProfile(account)
+}
+
+// Native WS bypasses the map-based metadata builders. Reorder just the
+// embedded object, preserving raw member values and the input outside it.
+func orderCodexNativeSamplingMetadata(raw string) string {
+	obj := gjson.Parse(raw)
+	if !obj.IsObject() || !gjson.Valid(raw) {
+		return raw
+	}
+	if !obj.Get("sampling_request_id").Exists() && !obj.Get("predecessor_response_ids").Exists() {
+		return raw
+	}
+	fields := map[string]string{}
+	var keys []string
+	obj.ForEach(func(k, v gjson.Result) bool {
+		keys = append(keys, k.Str)
+		fields[k.Str] = raw[k.Index : v.Index+len(v.Raw)]
+		return true
+	})
+	if len(keys) != len(fields) {
+		return raw
+	}
+	ordered := orderedCodexJSONKeys(fields, pinnedCodexTurnMetadataKeyOrder)
+	if slices.Equal(keys, ordered) {
+		return raw
+	}
+	for i, k := range ordered {
+		ordered[i] = fields[k]
+	}
+	return "{" + strings.Join(ordered, ",") + "}"
+}
+
+// Internal sampling attribution and the unbounded tool inventory belong in
+// the provider body only. Neither is part of the compatibility header.
+func codexTurnMetadataHeaderJSON(raw []byte, pinned bool) ([]byte, error) {
+	if !pinned {
+		return sjson.DeleteBytes(raw, "tool_namespaces_info")
+	}
+	for _, field := range []string{"tool_namespaces_info", "sampling_request_id", "predecessor_response_ids"} {
+		var err error
+		// A raw Upgrade can contain duplicate keys. Do not leave a
+		// second copy visible to the next parser.
+		for gjson.GetBytes(raw, field).Exists() {
+			before := len(raw)
+			raw, err = sjson.DeleteBytes(raw, field)
+			if err != nil {
+				return nil, err
+			}
+			if len(raw) >= before {
+				return nil, errors.New("could not project Codex metadata")
+			}
+		}
+	}
+	return raw, nil
+}
+
+func normalizeCodexClientMetadata(cm map[string]any, headers http.Header, isCompact, pinned bool) (bool, error) {
 	metadata := map[string]any{}
 	if raw, ok := cm[openAIWSTurnMetadataHeader].(string); ok {
 		if decoded, err := decodeCodexTurnMetadata(raw); err == nil && decoded != nil {
@@ -395,13 +469,13 @@ func normalizeCodexClientMetadata(cm map[string]any, headers http.Header, isComp
 		}
 	}
 	if len(metadata) != 0 {
-		raw, err := marshalCodexTurnMetadata(metadata)
+		raw, err := marshalCodexProviderTurnMetadata(metadata, pinned)
 		if err != nil {
 			return false, err
 		}
 		set(cm, openAIWSTurnMetadataHeader, string(raw))
 		if headers != nil {
-			headerRaw, err := sjson.DeleteBytes(raw, "tool_namespaces_info")
+			headerRaw, err := codexTurnMetadataHeaderJSON(raw, pinned)
 			if err != nil {
 				return false, err
 			}
@@ -411,7 +485,7 @@ func normalizeCodexClientMetadata(cm map[string]any, headers http.Header, isComp
 	return changed, nil
 }
 
-func ensureCodexClientMetadataDefaults(cm map[string]any, headers http.Header, body []byte, account *Account, isCompact bool) (bool, error) {
+func ensureCodexClientMetadataDefaults(cm map[string]any, headers http.Header, body []byte, account *Account, pinned, isCompact bool) (bool, error) {
 	if cm == nil || account == nil {
 		return false, nil
 	}
@@ -433,6 +507,14 @@ func ensureCodexClientMetadataDefaults(cm map[string]any, headers http.Header, b
 		}
 	}
 	changed := false
+	// Codex 0.180.0 responses_metadata.rs includes the request originator
+	// in the client metadata of both HTTP and WebSocket create requests.
+	if pinned {
+		if originator := headers.Get("Originator"); originator != "" && cm["originator"] != originator {
+			cm["originator"] = originator
+			changed = true
+		}
+	}
 	set := func(values map[string]any, key, value string) string {
 		if strings.TrimSpace(value) == "" {
 			return ""
@@ -559,7 +641,7 @@ func ensureCodexClientMetadataDefaults(cm map[string]any, headers http.Header, b
 		metadata["turn_started_at_unix_ms"] = turnStartedAt
 		changed = true
 	}
-	raw, err := marshalCodexTurnMetadata(metadata)
+	raw, err := marshalCodexProviderTurnMetadata(metadata, pinned)
 	if err != nil {
 		return false, err
 	}
@@ -577,7 +659,7 @@ func ensureCodexClientMetadataDefaults(cm map[string]any, headers http.Header, b
 		// projectCodexOutboundHeaders strips it on the normal paths, and the
 		// compat bridges no longer depend on it.
 		headers.Del("session_id")
-		headerRaw, err := sjson.DeleteBytes(raw, "tool_namespaces_info")
+		headerRaw, err := codexTurnMetadataHeaderJSON(raw, pinned)
 		if err != nil {
 			return false, err
 		}
@@ -636,7 +718,7 @@ func deriveCodexFallbackSessionID(account *Account, body []byte) string {
 	return deriveStableCodexUUIDv7(seed, deriveCodexStableTimestampMs(seed))
 }
 
-func normalizeCodexRequestMetadataMap(payload map[string]any, headers http.Header, account *Account) error {
+func (s *OpenAIGatewayService) normalizeCodexRequestMetadataMap(payload map[string]any, headers http.Header, account *Account) error {
 	if account == nil || !account.IsOpenAIOAuthLike() || payload == nil {
 		return nil
 	}
@@ -660,11 +742,12 @@ func normalizeCodexRequestMetadataMap(payload map[string]any, headers http.Heade
 	if err != nil {
 		return err
 	}
-	defaultsChanged, err := ensureCodexClientMetadataDefaults(cm, headers, body, account, isCompact)
+	pinned := s.pinnedCodexMetadata(account, headers)
+	defaultsChanged, err := ensureCodexClientMetadataDefaults(cm, headers, body, account, pinned, isCompact)
 	if err != nil {
 		return err
 	}
-	changed, err := normalizeCodexClientMetadata(cm, headers, isCompact)
+	changed, err := normalizeCodexClientMetadata(cm, headers, isCompact, pinned)
 	if err != nil {
 		return err
 	}
@@ -676,11 +759,11 @@ func normalizeCodexRequestMetadataMap(payload map[string]any, headers http.Heade
 
 // applyCodexRequestMetadata keeps the HTTP request and the caller's body snapshot
 // identical before transport compression.
-func applyCodexRequestMetadata(req *http.Request, body []byte, account *Account, isCompact bool) ([]byte, error) {
+func (s *OpenAIGatewayService) applyCodexRequestMetadata(req *http.Request, body []byte, account *Account, isCompact bool) ([]byte, error) {
 	if req == nil {
 		return body, nil
 	}
-	next, changed, err := normalizeCodexRequestMetadata(body, req.Header, account, isCompact)
+	next, changed, err := s.normalizeCodexRequestMetadata(body, req.Header, account, isCompact)
 	if err != nil {
 		return body, err
 	}

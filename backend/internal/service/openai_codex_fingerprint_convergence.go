@@ -534,7 +534,7 @@ func codexConvergenceTurnMetadataIdentity(headers http.Header) map[string]string
 
 // Resolve raw session evidence, then scope and project exactly once per WS request.
 // Both WS entries and subsequent response.create frames must use this same sequence.
-func applyCodexIdentityToWSPayload(c *gin.Context, account *Account, payload []byte) ([]byte, error) {
+func (s *OpenAIGatewayService) applyCodexIdentityToWSPayload(c *gin.Context, account *Account, payload []byte) ([]byte, error) {
 	stageCodexFingerprintIDs(c, nil)
 	source := codexAccountIdentitySource(c, account)
 	stageCodexConvergenceBodyIdentity(c, source, nil)
@@ -553,6 +553,29 @@ func applyCodexIdentityToWSPayload(c *gin.Context, account *Account, payload []b
 		}
 		if changed {
 			next = rewritten
+		}
+	}
+	// Native WS forwards the raw create frame, bypassing HTTP's metadata
+	// builder. Project the same admitted originator without rewriting input,
+	// user-supplied sampling lineage, or an invalid metadata object.
+	if s.usesPinnedCodexProfile(account) && gjson.GetBytes(next, "type").Str == "response.create" {
+		cm := gjson.GetBytes(next, "client_metadata")
+		if !cm.Exists() || cm.IsObject() {
+			if embedded := cm.Get(openAIWSTurnMetadataHeader); embedded.Type == gjson.String {
+				if ordered := orderCodexNativeSamplingMetadata(embedded.Str); ordered != embedded.Str {
+					next, err = sjson.SetBytes(next, "client_metadata."+openAIWSTurnMetadataHeader, ordered)
+					if err != nil {
+						return payload, err
+					}
+				}
+			}
+			originator := s.codexSessionIdentity(c, account, payload).identity.originator
+			if originator != "" && cm.Get("originator").Str != originator {
+				next, err = sjson.SetBytes(next, "client_metadata.originator", originator)
+				if err != nil {
+					return payload, err
+				}
+			}
 		}
 	}
 	stageCodexFingerprintIDs(c, ids)

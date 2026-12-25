@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -39,6 +40,7 @@ func TestCodexSourceBuildModelsColdReaders(t *testing.T) {
 	t.Cleanup(func() { chatgptCodexModelsURL = previousURL })
 	svc := &OpenAIGatewayService{cfg: codexProbeConfig(nil), tiboRouteDisabled: true}
 	account := &Account{ID: 681, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Concurrency: 2, Credentials: map[string]any{"access_token": "synthetic-access", "chatgpt_account_id": "synthetic-account"}}
+	useCodexTestCustomRegistration(t, account)
 	sourceCtx := WithCodexModelsClientContext(ctx, codexSourceTestUA, "codex_cli_rs")
 	fetch := func() error {
 		_, err := svc.FetchCodexModelsManifest(sourceCtx, account, "0.0.0", "")
@@ -53,6 +55,46 @@ func TestCodexSourceBuildModelsColdReaders(t *testing.T) {
 	}
 	require.NoError(t, fetch())
 	require.Equal(t, int32(2), count.Load())
+}
+
+func TestCodexSourceBuildModelsColdReadersPinned(t *testing.T) {
+	codexSourceTestState(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		account := directImagesTestAccount()
+		account.Concurrency = 2
+		seen := make(chan *http.Request, 3)
+		release := make(chan struct{})
+		upstream := &openAIRecoveryUpstream{do: func(r *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+			seen <- r
+			<-release
+			return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"models":[{"slug":"gpt-6-astra"}]}`))}, nil
+		}}
+		svc := &OpenAIGatewayService{cfg: codexProbeConfig(nil), tiboRouteDisabled: true, httpUpstream: upstream}
+		fetch := func(version string) error {
+			sourceCtx := WithCodexModelsClientContext(ctx, codexSourceTestUA, "codex_cli_rs")
+			_, err := svc.FetchCodexModelsManifest(sourceCtx, account, version, "")
+			return err
+		}
+		results := make(chan error, 2)
+		go func() { results <- fetch("0.0.0") }()
+		synctest.Wait()
+		go func() { results <- fetch("0.0.0") }()
+		synctest.Wait()
+		inFlight := len(seen)
+		close(release)
+		for range 2 {
+			require.NoError(t, <-results)
+		}
+		require.Equal(t, 1, inFlight, "the pinned identity shares a single cold read")
+		require.NoError(t, fetch("0.180.0"))
+		require.Len(t, seen, 1)
+		r := <-seen
+		require.Equal(t, "0.180.0", r.URL.Query().Get("client_version"))
+		require.Equal(t, "0.180.0", r.Header.Get("Version"))
+		require.Contains(t, r.Header.Get("User-Agent"), "/0.180.0 ")
+	})
 }
 
 func TestCodexSourceBuildModelsSharedColdCache(t *testing.T) {

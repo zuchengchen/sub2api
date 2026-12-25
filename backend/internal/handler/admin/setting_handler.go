@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
@@ -489,6 +490,9 @@ func loginAgreementDocumentsToService(items []dto.LoginAgreementDocument) []serv
 }
 
 func systemSettingsResponseData(settings dto.SystemSettings, authSourceDefaults *service.AuthSourceDefaultSettings) map[string]any {
+	// Both GET and PUT report the ordinary OAuth contract independently of
+	// monitoring, Rust selection and the editable legacy settings.
+	settings.OpenAICodexOAuthPinnedVersion = codextransport.Version
 	data := make(map[string]any)
 	raw, err := json.Marshal(settings)
 	if err == nil {

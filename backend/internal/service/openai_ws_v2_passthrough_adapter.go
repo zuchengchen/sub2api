@@ -817,7 +817,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// Resolve full-mode IDs before account projection, then stage the same
 	// snapshot for the Upgrade headers. Native passthrough must follow the
 	// same identity sequence as ctx_pool and HTTP Responses.
-	identityFirst, identityErr := applyCodexIdentityToWSPayload(c, account, firstClientMessage)
+	identityFirst, identityErr := s.applyCodexIdentityToWSPayload(c, account, firstClientMessage)
 	if identityErr != nil {
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", identityErr)
 	}
@@ -1111,7 +1111,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 			}
 			if isResponseCreate {
-				identityPayload, identityErr := applyCodexIdentityToWSPayload(c, account, payload)
+				identityPayload, identityErr := s.applyCodexIdentityToWSPayload(c, account, payload)
 				if identityErr != nil {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", identityErr)
 				}

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/imroc/req/v3"
 )
 
@@ -541,7 +543,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 
 	var payload OpenAIQuotaResetResult
 	for recovered := false; ; {
-		headers, expectedTaskID, headerErr := s.buildCodexQuotaHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
+		headers, expectedTaskID, requestCtx, headerErr := s.codexQuotaReadHeaders(callCtx, accountID, accessToken, chatGPTAccountID, fedRAMP)
 		if headerErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
@@ -551,7 +553,7 @@ func (s *OpenAIQuotaService) resetCredit(ctx context.Context, accountID int64, c
 			body["credit_id"] = creditID
 		}
 		resp, err := client.R().
-			SetContext(callCtx).
+			SetContext(requestCtx).
 			SetHeaders(headers).
 			SetBody(body).
 			SetSuccessResult(&payload).
@@ -729,6 +731,9 @@ func (s *OpenAIQuotaService) codexQuotaReadHeaders(ctx context.Context, accountI
 		// the original proxy and token. Never promote an inherited marker.
 		if accountID > 0 && account.ID == accountID && CodexAuxiliaryAccountFromContext(ctx) == accountID && RustCodexEligible(account) {
 			readCtx = ctx
+			if ua := openai.SetCodexUserAgentVersion(headers["user-agent"], codextransport.Version); ua != "" {
+				headers["user-agent"] = ua
+			}
 		}
 		return headers, "", readCtx, nil
 	}

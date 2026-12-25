@@ -197,11 +197,19 @@ async fn dispatch(
             result = timeout_at(deadline, net.pool.connection(net, &req, &q)) => result.map_err(|_|Failure::BEFORE_TIMEOUT)??,
         };
         drop(q);
-        tokio::select! {
+        let candidate = tokio::select! {
             biased;
-            _ = reader.read_u8() => Err(Failure::IPC),
-            result = http::relay(writer, conn, req, body, permit, deadline) => result,
+            _ = reader.read_u8() => return Err(Failure::IPC),
+            result = http::relay(writer, conn, req, body, permit, deadline) => result?,
+        };
+        // An early disconnect, cancellation or failed relay drops the
+        // exclusive lease. Only a post-F confirmation can put it back.
+        if let Some(conn) = candidate
+            && ipc::turn_confirmed(reader, writer).await
+        {
+            net.pool.confirmed_turn(conn);
         }
+        Ok(())
     } else {
         let mut stream = tokio::select! {
             biased;

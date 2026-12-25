@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
-	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
@@ -461,6 +460,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if incompleteErr != nil {
 				return nil, incompleteErr
 			}
+			if codexTurnRejectionBlocksReplay(resp, probeBody) {
+				responseErr = s.handleErrorResponsePassthrough(ctx, resp, c, account, body, probeBody)
+				usage = codexTurnRejectionUsage(account, probeBody)
+				if usage == nil || GetOpsCyberPolicy(c) != nil {
+					return nil, responseErr
+				}
+				responseID = firstNonEmpty(gjson.GetBytes(probeBody, "response.id").String(), gjson.GetBytes(probeBody, "id").String())
+				break
+			}
 			if retry, metered, matched := rejectedFieldRetryState.missingReasoningHTTP(ctx, c, account, resp, body, probeBody, true); matched {
 				if retry != nil {
 					body = retry
@@ -867,12 +875,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 	logOpenAIRoutingDiagnosticsFromBody(ctx, account, "http_passthrough", req.Header, body, "not_applicable")
 
 	legacyCompactRequest := isOpenAIResponsesCompactPath(c) && !isOpenAINativeCompactionV2(c)
-	body, err = applyCodexRequestMetadata(req, body, account, legacyCompactRequest)
+	body, err = s.applyCodexRequestMetadata(req, body, account, legacyCompactRequest)
 	if err != nil {
 		return nil, err
 	}
 	if !legacyCompactRequest {
-		body, err = applyCodexHTTPWireMetadata(req, body, account)
+		body, err = s.applyCodexHTTPWireMetadata(req, body, account)
 		if err != nil {
 			return nil, err
 		}
@@ -2578,6 +2586,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	responseFailedPending := false
 	var bareErrorPayload []byte
 	bareErrorAccountSideEffectsPending := false
+	turnBareErrorBeforeOutput := false
 	afterOutputFailureRecorded := false
 	// Passthrough leaves upstream events untouched; the tracker only learns the
 	// upstream created_at so a synthesized response.failed matches the stream.
@@ -2702,7 +2711,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	}
 	scanBuf := getSSEScannerBuf64K()
 	scanner.Buffer(scanBuf[:0], maxLineSize)
-	scanner.Split(newBoundedSSESplit(s.cfg, maxLineSize, openAIResponsesJSONFailureSplit(resp.Header, maxLineSize, bufio.ScanLines)))
+	var cursor codexTurnCursor
+	scanner.Split(cursor.split(resp, newBoundedSSESplit(s.cfg, maxLineSize, openAIResponsesJSONFailureSplit(resp.Header, maxLineSize, bufio.ScanLines))))
 	defer putSSEScannerBuf64K(scanBuf)
 	documentScanner := newOpenAISSEJSONDocumentScanner(scanner)
 
@@ -2778,6 +2788,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if billing.effectiveOutput {
 				replayGuard.progressed = true
 			}
+			if eventType == "error" || eventType == "response.failed" {
+				confirmation.turnError = true
+			}
 			if billing.overloaded && eventType == "error" {
 				codexFailureTerminal = true
 			}
@@ -2795,6 +2808,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				responseFailedPending = false
 				suppressCurrentEvent = false
 				bareErrorPayload = nil
+				turnBareErrorBeforeOutput = false
 				bareErrorAccountSideEffectsPending = false
 				failedMessage = ""
 			}
@@ -2810,6 +2824,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			}
 			cyberHit := false
 			if eventType == "response.failed" || eventType == "error" {
+				turnBareErrorBeforeOutput = false
 				if !codexFailureTerminal || eventType == "response.failed" {
 					s.observeForwardedOpenAIErrorEnvelope(resp, dataBytes)
 				}
@@ -2909,7 +2924,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					if shouldFailover && replayGuard.CanReplay(c) {
 						// A bare error can be followed by the only authoritative
 						// metering. Delay pre-output failover until that event or EOF.
-						if billing.overloaded && eventType == "error" && codexFailureTerminal {
+						turn := isCodexTurnResponse(resp)
+						if (billing.overloaded || turn) && eventType == "error" && codexFailureTerminal {
+							turnBareErrorBeforeOutput = turn
 							sawFailedEvent = true
 							continue
 						}
@@ -3044,7 +3061,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				semanticOutputPendingFlush = semanticOutputPendingFlush || lineHasSemanticOutput
 				if line == "" {
 					flushPendingOutput()
-					confirmation.dispatched = confirmation.valid
+					confirmation.dispatched = confirmation.valid || confirmation.turnComplete != nil
+					confirmation.turnEnd = cursor.boundary
 				}
 			}
 		}
@@ -3062,13 +3080,18 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
-	if !codextransport.IsResponse(resp) && billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
+	if !codexHTTPNoReplay(resp) && billing.overloaded && sawBareError && !sawResponseFailed && !clientDisconnected &&
 		!openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) &&
 		openAIStreamErrorEventShouldFailover(bareErrorPayload, failedMessage) {
 		return resultWithUsage(), s.newOpenAIStreamFailoverErrorWithModel(c, account, true, upstreamRequestID, bareErrorPayload, failedMessage, mappedModel, resp)
 	}
 	if sawBareError && !sawResponseFailed && GetOpsCyberPolicy(c) == nil && openAIMissingReasoningItemID(bareErrorPayload) != "" {
 		return resultWithUsage(), finishOpenAIMissingReasoningStream(c, account, true, upstreamRequestID, responseID, originalModel, bareErrorPayload, nil, clientDisconnected)
+	}
+	// Keep scoped pre-output rejections separate from post-output diagnostics.
+	// A later terminal or a read failure must not settle the pending error.
+	if turnBareErrorBeforeOutput && !sawResponseFailed && documentScanner.Err() == nil {
+		s.handleOpenAIStreamTerminalAccountSideEffectsForResponse(c, account, bareErrorPayload, failedMessage, resp, resp.Header, mappedModel)
 	}
 	ensureResponseFailedTerminal()
 	if err := documentScanner.Err(); err != nil {
@@ -3087,7 +3110,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] SSE line too long: account=%d max_size=%d error=%v", account.ID, maxLineSize, err)
 			return resultWithUsage(), err
 		}
-		if !codextransport.IsResponse(resp) && !openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) {
+		if !codexHTTPNoReplay(resp) && !openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) {
 			msg := "OpenAI stream disconnected before completion"
 			if errText := strings.TrimSpace(err.Error()); errText != "" {
 				msg += ": " + errText
@@ -3119,7 +3142,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			zap.Int64("account_id", account.ID),
 			zap.String("upstream_request_id", upstreamRequestID),
 		).Info("OpenAI passthrough 上游流在未收到 [DONE] 时结束，疑似断流")
-		if !codextransport.IsResponse(resp) && !openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) {
+		if !codexHTTPNoReplay(resp) && !openAIStreamClientOutputStarted(c, clientOutputStarted) && replayGuard.CanReplay(c) {
 			return resultWithUsage(),
 				s.newOpenAIStreamFailoverError(c, account, true, upstreamRequestID, nil, "OpenAI stream ended before a terminal event")
 		}

@@ -37,7 +37,7 @@ func (s *OpenAIGatewayService) CodexSourcePreconnectModel(c *gin.Context) string
 		len(h.Values("Upgrade")) != 1 || !strings.EqualFold(h.Get("Upgrade"), "websocket") ||
 		len(h.Values("Sec-WebSocket-Version")) != 1 || h.Get("Sec-WebSocket-Version") != "13" ||
 		len(h.Values("Sec-WebSocket-Key")) != 1 ||
-		(!IsCodexSourceBuildHTTPIdentity(h) && !codex1773PreconnectIdentity(h)) {
+		(!IsCodexSourceBuildHTTPIdentity(h) && !codexReleasePreconnectIdentity(h)) {
 		return ""
 	}
 	key, err := base64.StdEncoding.DecodeString(h.Get("Sec-WebSocket-Key"))
@@ -86,6 +86,9 @@ func (s *OpenAIGatewayService) CodexSourcePreconnectModel(c *gin.Context) string
 		return ""
 	}
 	model := meta.Get("model").Str
+	if h.Get("Version") == "0.180.0" && (meta.Get("sampling_request_id").Exists() || meta.Get("predecessor_response_ids").Exists()) {
+		return ""
+	}
 	if strings.TrimSpace(model) != model {
 		return ""
 	}
@@ -133,11 +136,18 @@ func sourceHandshakeIdentity(c *gin.Context, account *Account, model, mode strin
 // exclusive ownership. A late Close cannot touch a transferred connection.
 type CodexSourcePreconnection struct {
 	once     sync.Once
+	pending  *sync.Map
 	lifetime context.Context
 	cancel   context.CancelFunc
 	binding  sourceHandshakeBinding
 	dial     openAIWSPassthroughDialResult
 	lease    *openAIWSConnLease
+}
+
+func (p *CodexSourcePreconnection) releaseScope() {
+	if p.pending != nil {
+		p.pending.CompareAndDelete(p.binding.scope, p)
+	}
 }
 
 func (p *CodexSourcePreconnection) discard() {
@@ -153,6 +163,7 @@ func (p *CodexSourcePreconnection) discard() {
 func (p *CodexSourcePreconnection) Close() {
 	if p != nil {
 		p.once.Do(func() {
+			defer p.releaseScope()
 			if p.cancel != nil {
 				p.cancel()
 			}
@@ -186,13 +197,23 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if _, ok := c.Get(sourcePreconnectionKey); ok {
 		return nil, nil
 	}
-	if codextransport.SessionStoreEnabled() && s.deferLegacyCodexPreconnect(ctx, c, account, codextransport.HasStoredSession) {
-		return nil, nil
+	// Only the exact 0.180.0 exec handshake may use either transport.
+	// Keep 0.177.3 restricted to its existing Rust route. The header tuple
+	// is a hint only, after the handler's authorization and capacity checks.
+	switch c.GetHeader("Version") {
+	case "0.180.0":
+		if !s.usesPinnedCodexProfile(account) {
+			return nil, nil
+		}
+	case "0.177.3":
+		if !rustCodexTarget(account, http.Header{"Session-Id": {codexTransportSession(c, account, extractClientSessionID(c.Request.Header))}}) {
+			return nil, nil
+		}
 	}
-	// A real release handshake may opt into early dialing only for an
-	// eligible Rust-selected credential owner. All other release clients
-	// keep first-frame admission. Never treat the UA as authorization.
-	if codex1773PreconnectIdentity(c.Request.Header) && !rustCodexTarget(account, http.Header{"Session-Id": {codexTransportSession(c, account, extractClientSessionID(c.Request.Header))}}) {
+	// Sticky admission is also mandatory for the Go-only deployment.
+	// Redis route ownership is an additional check when rollout is configured.
+	if (c.GetHeader("Version") == "0.180.0" || codextransport.SessionStoreEnabled()) &&
+		s.deferLegacyCodexPreconnect(ctx, c, account, codextransport.HasStoredSession) {
 		return nil, nil
 	}
 	decision := s.getOpenAIWSProtocolResolver().Resolve(account)
@@ -207,6 +228,20 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if p.binding.keyID == 0 || !s.sourcePreconnectAvailable(p.binding.scope) {
 		return nil, nil
 	}
+	// Two upgrades can pass the sticky lookup before either has a first
+	// frame. Only one may hold a speculative connection for this scope.
+	initial := c.GetHeader("Version") == "0.180.0"
+	if initial {
+		p.pending = &s.openaiWSPreconnecting
+		if _, busy := p.pending.LoadOrStore(p.binding.scope, p); busy {
+			return nil, nil
+		}
+		defer func() {
+			if p.lifetime == nil {
+				p.releaseScope()
+			}
+		}()
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.openAIWSAcquireTimeout())
 	defer cancel()
 	token, _, err := s.GetAccessToken(dialCtx, account)
@@ -217,8 +252,22 @@ func (s *OpenAIGatewayService) PreconnectCodexSourceWebSocket(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	if codextransport.SessionStoreEnabled() && !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserveCodexProfile(view, false)) {
-		return nil, nil
+	if codextransport.SessionStoreEnabled() {
+		reserve := reserveCodexProfile(view, false)
+		if initial {
+			// A different process or normal turn may win between the
+			// read-only check and this point. Defer instead of reusing it.
+			reserve = func(id int64, scoped string) error {
+				release, err := codextransport.ReserveNewSession(dialCtx, id, scoped)
+				if err == nil {
+					view.Set(codexAdmissionKey, codexAdmissionProfile{account: id, session: scoped, release: release})
+				}
+				return err
+			}
+		}
+		if !reserveCodexPreconnect(dialCtx, view, account, p.binding, reserve) {
+			return nil, nil
+		}
 	}
 	s.codexWireProfileForRequest(view, account, nil)
 	// Apply the same per-account projection as the post-admission path,
@@ -327,6 +376,7 @@ func (s *OpenAIGatewayService) takeSourcePreconnection(ctx context.Context, c *g
 	}
 	var taken *CodexSourcePreconnection
 	p.once.Do(func() {
+		defer p.releaseScope()
 		defer p.cancel()
 		binding := sourceHandshakeIdentity(c, account, model, mode, frame)
 		binding.digest = sourceHandshakeDigest(h, url, resolveAccountProxyURL(account), account)

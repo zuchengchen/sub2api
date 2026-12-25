@@ -24,9 +24,9 @@ func (lease *openAIWSConnLease) businessTransportError(err error) error {
 }
 
 // A partial HTTP rejection cannot authorize a repair or a new attempt.
-// Keep the original error path for non-Rust requests and complete rejections.
+// Preserve the existing handling for dedicated Go requests and complete rejections.
 func rustCodexIncompleteRejection(resp *http.Response, complete bool) error {
-	if !complete && codextransport.IsResponse(resp) {
+	if !complete && codexHTTPNoReplay(resp) {
 		return codextransport.NoReplay(ErrOpenAIUpstreamStreamTruncated)
 	}
 	return nil

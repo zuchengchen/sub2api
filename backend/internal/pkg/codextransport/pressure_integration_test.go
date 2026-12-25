@@ -27,9 +27,18 @@ func rustPressureIdle(t *testing.T, before Status) Status {
 	require.True(t, before.Healthy)
 	require.NotNil(t, before.FDCount)
 	var after Status
+	var minFD *uint64
+	var probes, healthy int
 	deadline := time.After(rustTestDeadline)
 	for {
 		after = Snapshot(t.Context())
+		probes++
+		if after.Healthy {
+			healthy++
+			if after.FDCount != nil && (minFD == nil || *after.FDCount < *minFD) {
+				minFD = after.FDCount
+			}
+		}
 		if after.Healthy && after.FDCount != nil && *after.FDCount <= *before.FDCount &&
 			after.ActiveHTTP != nil && *after.ActiveHTTP == 0 && after.ActiveWS != nil && *after.ActiveWS == 0 &&
 			after.Queued != nil && *after.Queued == 0 {
@@ -37,7 +46,15 @@ func rustPressureIdle(t *testing.T, before Status) Status {
 		}
 		select {
 		case <-deadline:
-			t.Fatal("worker did not release its sockets")
+			value := func(v *uint64) any {
+				if v == nil {
+					return "unknown"
+				}
+				return *v
+			}
+			t.Fatalf("worker did not release its sockets: healthy probes %d/%d, last healthy=%t, FD baseline=%d min=%v last=%v, active HTTP=%v WS=%v queued=%v",
+				healthy, probes, after.Healthy, *before.FDCount, value(minFD), value(after.FDCount),
+				value(after.ActiveHTTP), value(after.ActiveWS), value(after.Queued))
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

@@ -34,12 +34,9 @@ func TestCodex1773SameWorkspaceFailoverUsesCurrentRow(t *testing.T) {
 			s.applyCodexSessionIdentity(c, a, nil, out)
 			applyCodexFingerprintHeaders(out, resolveCodexFingerprintIDsWithBody(c, a, c.Request.Header, nil))
 			want := a.ID == right.ID
-			require.Equal(t, want, profile == codexWireRelease1773)
+			require.Equal(t, codexPinnedWireProfile, profile)
 			require.Equal(t, want, codextransport.Plan(a.ID, out, false).Rust)
-			version := "0.0.0"
-			if want {
-				version = "0.177.3"
-			}
+			version := codextransport.Version
 			require.Equal(t, version, out.Get("Version"))
 			require.Contains(t, out.Get("User-Agent"), "/"+version+" ")
 			session := out.Get("Session-Id")
@@ -56,23 +53,23 @@ func TestCodex1773ProfileRequiresExactStrictContract(t *testing.T) {
 	account := newCodexSynthTestAccount(17918, AccountTypeOAuth)
 	// A native payload avoids depending on synthetic timestamps or tooling.
 	body := map[string]any{"input": []any{map[string]any{"type": "message", "role": "developer", "content": "instruction"}}}
-	opts := codexSynthOptions{Strict: true, OfficialClient: true, WireVersion: "0.177.3", WireProfile: codexWireRelease1773}
+	opts := codexSynthOptions{Strict: true, OfficialClient: true, WireVersion: "0.180.0", WireProfile: codexPinnedWireProfile}
 	_, err := synthesizeCodexOAuthRequest(body, account, "gpt-6-luna", opts)
 	require.NoError(t, err)
 	opts.WireProfile.GenerateParam = false
 	_, err = synthesizeCodexOAuthRequest(body, account, "gpt-6-luna", opts)
 	require.Error(t, err)
-	_, verified := verifiedCodexWireProfile("0.177.3")
+	_, verified := verifiedCodexWireProfile("0.180.0")
 	require.False(t, verified, "Rust support does not upgrade the legacy auto-sync allowlist")
 
 	descriptor, ok := openai.CodexCatalogModelForSlug("gpt-5.5")
 	require.True(t, ok)
-	require.Equal(t, openai.CodexCatalogInstructionsForSlug("gpt-5.5"), codexSynthesisBaseInstructions("gpt-5.5", descriptor, true, codexWireRelease1773))
+	require.Equal(t, openai.CodexCatalogInstructionsForSlug("gpt-5.5"), codexSynthesisBaseInstructions("gpt-5.5", descriptor, true, codexPinnedWireProfile))
 	for _, lite := range []bool{false, true} {
 		msg := map[string]any{"type": "message", "internal_chat_message_metadata_passthrough": map[string]any{"content_item_metadata": "synthetic"}}
 		latest := map[string]any{"type": "configuration_update", "value": 2}
 		req := map[string]any{"input": []any{map[string]any{"type": "configuration_update", "value": 1}, latest, msg, map[string]any{"type": "configuration_update", "value": 3}}}
-		require.True(t, applyCodexWireProfileInputRules(req, codexWireRelease1773, lite))
+		require.True(t, applyCodexWireProfileInputRules(req, codexPinnedWireProfile, lite))
 		input := req["input"].([]any)
 		require.Len(t, input, 3)
 		require.Equal(t, latest, input[0])

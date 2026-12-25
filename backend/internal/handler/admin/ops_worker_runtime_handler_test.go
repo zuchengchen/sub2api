@@ -87,7 +87,7 @@ func TestOpsHandlerWorkerRuntimeStatusCodexTransport(t *testing.T) {
 			s := body.Data.Transport
 			require.Equal(t, tc.mode, s["mode"])
 			require.Equal(t, float64(tc.selected), s["selected_accounts"])
-			require.Equal(t, "0.177.3", s["target_version"])
+			require.Equal(t, "0.180.0", s["target_version"])
 			require.Equal(t, false, s["healthy"])
 			require.NotContains(t, s, "protocol_version")
 			require.NotContains(t, s, "build")

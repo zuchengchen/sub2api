@@ -22,6 +22,7 @@ import (
 type auxiliaryRawRequest struct {
 	connection int32
 	names      []string
+	encoding   string
 	body       string
 }
 
@@ -59,6 +60,9 @@ func auxiliaryRawServer(t *testing.T) (string, <-chan auxiliaryRawRequest) {
 						}
 						name, value, _ := strings.Cut(strings.TrimSpace(line), ":")
 						row.names = append(row.names, name)
+						if name == "accept-encoding" {
+							row.encoding = strings.TrimSpace(value)
+						}
 						if name == "content-length" {
 							length, _ = strconv.Atoi(strings.TrimSpace(value))
 						}
@@ -113,11 +117,24 @@ func TestOAuthCodeExchangeOmitsAuthManagerHeaders(t *testing.T) {
 	t.Setenv("SSL_CERT_FILE", "")
 	origin, seen := auxiliaryRawServer(t)
 	svc := &openaiOAuthService{tokenURL: origin + "/oauth/token"}
-	_, err := svc.ExchangeCode(context.Background(), "synthetic-code", "synthetic-verifier", "", "", "")
-	require.NoError(t, err)
-	row := <-seen
-	require.Equal(t, []string{"content-type", "accept", "host", "content-length"}, row.names)
-	require.True(t, strings.HasPrefix(row.body, "grant_type=authorization_code&client_id="))
+	// The 0.180.0 login client uses codex-http-client's response decoding
+	// defaults. Neither registration inherits AuthManager product headers.
+	for _, tc := range []struct {
+		name, registration, encoding string
+		fields                       []string
+	}{
+		{"codex", "", "zstd,gzip", []string{"content-type", "accept", "accept-encoding", "host", "content-length"}},
+		{"other", "other-client", "", []string{"content-type", "accept", "host", "content-length"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.ExchangeCode(context.Background(), "synthetic-code", "synthetic-verifier", "", "", tc.registration)
+			require.NoError(t, err)
+			row := <-seen
+			require.Equal(t, tc.fields, row.names)
+			require.Equal(t, tc.encoding, row.encoding)
+			require.True(t, strings.HasPrefix(row.body, "grant_type=authorization_code&client_id="))
+		})
+	}
 }
 
 func TestCodexLoginClientConnectionIsNotSharedAcrossLogins(t *testing.T) {

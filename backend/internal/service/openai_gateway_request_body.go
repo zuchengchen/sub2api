@@ -2054,7 +2054,7 @@ func (s *OpenAIGatewayService) preserveCodexToolUUIDs(c *gin.Context, account *A
 		return false
 	}
 	profile, ok := s.codexWireProfileForRequest(c, account, body)
-	return ok && profile == codexWireRelease1773
+	return ok && profile == codexPinnedWireProfile
 }
 
 func normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(cfg *config.Config, body []byte, account *Account, responsesLite, preserveSourceToolUUIDs bool) ([]byte, bool, error) {

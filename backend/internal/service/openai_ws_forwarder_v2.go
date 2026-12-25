@@ -323,7 +323,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if buildHdrErr != nil {
 		return nil, fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	if err := normalizeCodexRequestMetadataMap(payload, wsHeaders, account); err != nil {
+	if err := s.normalizeCodexRequestMetadataMap(payload, wsHeaders, account); err != nil {
 		return nil, fmt.Errorf("normalize websocket metadata: %w", err)
 	}
 	planPrewarm := attempt == 1 && previousResponseID == "" &&
@@ -348,7 +348,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		// Use the full logical request for both projections. An inferred
 		// continuation can later reduce the wire input to an empty tail.
 		standardResponses := openAIResponsesMustUseStandard(account, openAIWSPayloadString(payload, "model"), bodyRaw)
-		applyCodexWireLaneMetadata(payload, wsHeaders, account, "turn", standardResponses)
+		s.applyCodexWireLaneMetadata(payload, wsHeaders, account, "turn", standardResponses)
 		// 官方 WS 连接为 prewarm 而建：握手头的 turn-metadata 是 prewarm 画像
 		// （request_kind=prewarm、turn_id 空、无 turn 专属键）。仅当本连接接下来
 		// 确实会发 prewarm 帧时才投影——新拨的连接 IsPrewarmed=false，必然走
@@ -366,7 +366,7 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 					}(),
 				},
 			}
-			applyCodexWireLaneMetadata(shadow, wsHeaders, account, "prewarm", standardResponses)
+			s.applyCodexWireLaneMetadata(shadow, wsHeaders, account, "prewarm", standardResponses)
 		}
 		// 官方 ResponseCreateWsRequest 恒发 prompt_cache_key（client.rs
 		// prompt_cache_key_policy：SessionDerived——root 会话即握手 session-id）。

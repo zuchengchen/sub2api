@@ -2604,7 +2604,7 @@ func TestProxyOpenAIWSHTTPBridgeTurn_StagesCodexFingerprint(t *testing.T) {
 		}
 		payload := []byte(`{"type":"response.create","model":"gpt-5.5","store":false,"input":"hi"}`)
 		// As in the WebSocket ingress, the body and headers use one projection.
-		payload, err := applyCodexIdentityToWSPayload(c, account, payload)
+		payload, err := svc.applyCodexIdentityToWSPayload(c, account, payload)
 		require.NoError(t, err)
 		_, err = svc.proxyOpenAIWSHTTPBridgeTurn(
 			context.Background(), c, account, "test-token", payload, len(payload),

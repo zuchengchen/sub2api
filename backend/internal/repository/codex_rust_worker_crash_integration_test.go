@@ -55,7 +55,7 @@ func TestRustRepositoryAuxiliaryWorkerCrashNoReplay(t *testing.T) {
 			tlsUp, ca := auxRustTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
 				if err != nil || r.TLS == nil || r.URL.Path != path || r.Method != method || (len(body) > 0) != (method == "POST") ||
-					r.Header.Get("Authorization") != "Bearer synthetic" || r.Header.Get("Version") != "0.177.3" ||
+					r.Header.Get("Authorization") != "Bearer synthetic" || r.Header.Get("Version") != "0.180.0" ||
 					r.Header.Get("ChatGPT-Account-Id") != "workspace" || receipts.Add(1) != 1 {
 					t.Error("unexpected, incomplete or duplicate request at synthetic upstream")
 					w.WriteHeader(http.StatusBadRequest)

@@ -110,7 +110,7 @@ func TestRustTransportWSProbeRequiresCompleteRejection(t *testing.T) {
 			defer cancel()
 			headSent := make(chan struct{})
 			transportSocket(t, func(c *net.UnixConn) {
-				_ = writeFrame(c, 'H', []byte(`{"status":403,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.177.3","build":"codex-transport/0.1.0"}`))
+				_ = writeFrame(c, 'H', []byte(`{"status":403,"v":1,"protocol":"HTTP/1.1","headers":[],"version":"0.180.0","build":"codex-transport/0.1.0"}`))
 				_ = writeFrame(c, 'D', []byte("edge"))
 				close(headSent)
 				switch why {

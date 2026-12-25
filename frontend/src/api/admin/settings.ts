@@ -696,6 +696,7 @@ export interface SystemSettings {
   enable_client_dateline_normalization: boolean;
   openai_codex_user_agent: string;
   openai_codex_client_version: string;
+  readonly openai_codex_oauth_pinned_version?: string;
   openai_codex_client_version_synced: string;
   openai_codex_version_auto_sync_enabled: boolean;
   claude_code_client_version: string;

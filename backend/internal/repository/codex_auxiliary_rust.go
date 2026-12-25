@@ -54,8 +54,8 @@ func (t *codexDeviceRoundTripper) rustAuxiliaryOwner(r *http.Request, body []byt
 }
 
 func rustAuxiliaryHeaders(r *http.Request, ordered []codexwire.HeaderKV) [][2]string {
-	// Remove any Go source-build preference before applying the pinned
-	// refresh-only contract. Login and quota calls omit this header.
+	// Rebuild the transport-owned field once after filtering hop-by-hop
+	// names. Never inherit a browser or caller-supplied encoding list.
 	blocked := map[string]bool{"accept-encoding": true}
 	for name, values := range r.Header {
 		if strings.EqualFold(name, "Connection") {
@@ -79,13 +79,12 @@ func rustAuxiliaryHeaders(r *http.Request, ordered []codexwire.HeaderKV) [][2]st
 // A nil response and nil error explicitly authorize exactly one original Go
 // attempt. When non-nil, the second result must be claimed at the first
 // application write. A failed dial or a refused stream consumes no grant.
-func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http.Header, ordered []codexwire.HeaderKV, body []byte) (*http.Response, *atomic.Bool, error) {
+func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http.Header, ordered []codexwire.HeaderKV, body []byte, id int64, eligible bool) (*http.Response, *atomic.Bool, error) {
 	ctx := r.Context()
 	oauthAttempt, _ := ctx.Value(codexOAuthAttemptKey{}).(*atomic.Bool)
 	if oauthAttempt != nil && oauthAttempt.Load() {
 		return nil, nil, service.ErrCodexOAuthDeliveryUnknown
 	}
-	id, eligible := t.rustAuxiliaryOwner(r, body)
 	if !eligible {
 		return nil, nil, nil
 	}
@@ -108,9 +107,7 @@ func (t *codexDeviceRoundTripper) tryRustAuxiliary(r *http.Request, headers http
 		}
 		scope := sha256.Sum256([]byte(key))
 		outbound := rustAuxiliaryHeaders(r, ordered)
-		if t.refresh {
-			outbound = append(outbound, [2]string{"accept-encoding", "zstd,gzip"})
-		}
+		outbound = append(outbound, [2]string{"accept-encoding", codexReleaseAcceptEncoding})
 		response, err := decision.OpenHTTP(ctx, codextransport.Request{
 			URL: r.URL.String(), Method: r.Method, Headers: outbound,
 			Proxy: t.proxyURL, TimeoutMS: t.timeout.Milliseconds(), Scope: hex.EncodeToString(scope[:]),

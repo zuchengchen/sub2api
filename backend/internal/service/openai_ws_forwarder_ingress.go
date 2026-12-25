@@ -439,7 +439,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			normalized = next
 		}
 		accountIdentitySourceRaw := append([]byte(nil), normalized...)
-		accountIdentityPayload, identityErr := applyCodexIdentityToWSPayload(c, account, normalized)
+		accountIdentityPayload, identityErr := s.applyCodexIdentityToWSPayload(c, account, normalized)
 		if identityErr != nil {
 			return openAIWSClientPayload{}, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket identity metadata", identityErr)
 		}
