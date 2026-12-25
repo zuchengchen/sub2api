@@ -569,23 +569,7 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 	if err := os.CopyFS(filepath.Join(out, "driver", sc.Name), os.DirFS(sb.root)); err != nil {
 		return nil, nil, nil, fmt.Errorf("save synthetic driver evidence: %w", err)
 	}
-	var drainErr error
-	if worker != nil {
-		// CLI exit can precede the product's final usage drain. Stop accepting
-		// requests before Wait. Server.Close alone does not join handlers
-		// that already hijacked the downstream socket for WebSocket.
-		done := make(chan struct{})
-		go func() {
-			server.Close()
-			handlers.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-			drainErr = fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
-		}
-	}
+	drainErr := drainRecordedGateway(ctx, server.Close, &handlers, worker, goWitness)
 	svc.CloseOpenAIWSPool()
 	localTransport.CloseIdleConnections()
 	var exchanges []rustIPCExchange
@@ -705,6 +689,27 @@ func recordGatewayScenario(bin string, sc scenario, serverTLS *tls.Config, caPat
 		return normalized, hellos.export(), provenance, errors.New("gateway did not persist refreshed credentials")
 	}
 	return normalized, normalizedHellos, provenance, nil
+}
+
+// The CLI can exit before the last handler publishes its ingress observation.
+// Stop new requests before Wait. httptest.Server.Close no longer tracks a
+// WebSocket once the HTTP connection is hijacked.
+func drainRecordedGateway(ctx context.Context, closeServer func(), handlers *sync.WaitGroup, worker *rustProcess, goWitness *rustTunnelWitness) error {
+	if worker == nil && goWitness == nil {
+		return nil // Keep historical Go replays unchanged.
+	}
+	done := make(chan struct{})
+	go func() {
+		closeServer()
+		handlers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("gateway handlers did not drain: %w", ctx.Err())
+	}
 }
 
 func gatewayScenarioConfig() *config.Config {
