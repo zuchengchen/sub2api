@@ -112,6 +112,34 @@ def loopback_profile(ports):
 """ + "".join(f'(allow network-outbound (remote ip "localhost:{port}"))\n' for port in ports)
 
 
+def sandbox_failure(result):
+    # Only export fixed categories. Never echo stderr, profiles or paths.
+    if result.returncode == 0:
+        return "ok"
+    if b"sandbox_apply: Operation not permitted" in result.stderr:
+        return "apply_not_permitted"
+    if b"sandbox_compile" in result.stderr:
+        return "profile_compile_failed"
+    return "other"
+
+
+def diagnose_nested_failure(profile, inner, nested, port):
+    # Each control runs under its own original profile. None can authorize capture.
+    print(f"nested={sandbox_failure(nested)}", flush=True)
+    for name, args in (("outer", (SB, "-p", profile, "/usr/bin/true")), ("inner", inner)):
+        result = run(name, *args, allow_failure=True)
+        print(f"standalone_{name}_exit={result.returncode} category={sandbox_failure(result)}", flush=True)
+    denied = run("inner network control", *inner[:-1], sys.executable, "-I", "-S", "-c", """
+import errno, socket, sys
+with socket.socket() as sock:
+    sock.settimeout(1)
+    if sock.connect_ex(("127.0.0.1", int(sys.argv[1]))) in (errno.EPERM, errno.EACCES):
+        print("denied")
+""", str(port), allow_failure=True)
+    confirmed = denied.returncode == 0 and denied.stdout == b"denied\n"
+    print(f"standalone_inner_denial_confirmed={confirmed}", flush=True)
+
+
 def check_network():
     with socket.socket() as allowed, socket.socket() as denied:
         for sock in [allowed, denied]:
@@ -129,11 +157,14 @@ for port, expected in zip(sys.argv[1:], [0, errno.EPERM]):
             raise SystemExit(10 + int(bool(expected)))
 """, str(allowed.getsockname()[1]), str(denied.getsockname()[1]))
         allowed.accept()[0].close()
-        nested = run("nested tool support", SB, "-p", profile, SB, "-p",
-                     "(version 1)(allow default)(deny network*)", "/usr/bin/true",
-                     allow_failure=True)
+        inner = (SB, "-p", "(version 1)(allow default)(deny network*)", "/usr/bin/true")
+        nested = run("nested tool support", SB, "-p", profile, *inner, allow_failure=True)
         print(f"loopback=pass second_port=denied nested_tool_sandbox_exit={nested.returncode}", flush=True)
         if nested.returncode:
+            try:
+                diagnose_nested_failure(profile, inner, nested, allowed.getsockname()[1])
+            except (OSError, RuntimeError):
+                print("standalone_controls_incomplete", flush=True)
             raise RuntimeError("macOS disallowed the nested tool sandbox")
 
 
