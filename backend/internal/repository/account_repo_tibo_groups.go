@@ -92,7 +92,7 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 	}
 	var changes tiboGroupChanges
 	if platform == service.PlatformOpenAI && credentialType == service.AccountTypeOAuth && status == service.StatusActive {
-		changes, err = reconcileTiboAccountGroups(ctx, client, id, sample.Verdict == "healthy", service.IsOpenAIPro500PlanType(planType))
+		changes, err = reconcileTiboAccountGroups(ctx, client, id, sample.Verdict == "healthy", eligibleForTiboPremiumGroups(planType))
 		if err != nil {
 			return err
 		}
@@ -125,20 +125,27 @@ func (r *accountRepository) persistTiboProbeResult(ctx context.Context, id int64
 	}
 	if changes.primaryUnavailable {
 		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=target_unavailable", id)
-	} else if changes.pro500Unavailable {
-		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=pro500_target_unavailable", id)
+	} else if changes.premiumUnavailable {
+		logger.LegacyPrintf("repository.account", "[TiboAutoGroup] account=%d skipped=premium_target_unavailable", id)
 	}
 	return r.syncSchedulerAccountSnapshot(ctx, id)
 }
 
+// Business Premium shares the two additional Tibo groups with Pro 500.
+// This is a membership rule, independent of Pro 500 model and service tiers.
+func eligibleForTiboPremiumGroups(planType string) bool {
+	return service.IsOpenAIPro500PlanType(planType) ||
+		service.NormalizeAccountPlanType(planType) == "selfservebusinessprolite"
+}
+
 type tiboGroupChanges struct {
-	added, removed                        []int64
-	primaryUnavailable, pro500Unavailable bool
+	added, removed                         []int64
+	primaryUnavailable, premiumUnavailable bool
 }
 
 type tiboGroupTargets struct {
 	welfare, healthy int64
-	pro500, ids      []int64
+	premium, ids     []int64
 }
 
 func loadTiboGroupTargets(ctx context.Context, client *dbent.Client) (tiboGroupTargets, error) {
@@ -165,7 +172,7 @@ func loadTiboGroupTargets(ctx context.Context, client *dbent.Client) (tiboGroupT
 			targets.welfare = groupID
 			welfareCount++
 		case tiboFastHealthyGroupName, tiboGPTGroupName:
-			targets.pro500 = append(targets.pro500, groupID)
+			targets.premium = append(targets.premium, groupID)
 		}
 	}
 	if welfareCount != 1 {
@@ -193,7 +200,7 @@ func lockTiboGroupMemberships(ctx context.Context, client *dbent.Client, account
 	return memberships, rows.Err()
 }
 
-func reconcileTiboAccountGroups(ctx context.Context, client *dbent.Client, id int64, healthy, pro500 bool) (tiboGroupChanges, error) {
+func reconcileTiboAccountGroups(ctx context.Context, client *dbent.Client, id int64, healthy, premiumEligible bool) (tiboGroupChanges, error) {
 	var changes tiboGroupChanges
 	targets, err := loadTiboGroupTargets(ctx, client)
 	if err != nil {
@@ -227,22 +234,22 @@ func reconcileTiboAccountGroups(ctx context.Context, client *dbent.Client, id in
 			// The correct link already exists; leave its metadata alone.
 			deleteIDs = append(deleteIDs, from)
 		case !memberships[to]:
-			// Accounts currently only in a Pro 500 group still need a primary group.
+			// Accounts currently only in a premium group still need a primary group.
 			insertIDs = append(insertIDs, to)
 		}
 	}
-	if !healthy || !pro500 {
+	if !healthy || !premiumEligible {
 		// An unavailable sibling must not leave an ineligible account in an
-		// available Pro 500 group.
-		for _, groupID := range targets.pro500 {
+		// available premium group.
+		for _, groupID := range targets.premium {
 			if memberships[groupID] {
 				deleteIDs = append(deleteIDs, groupID)
 			}
 		}
 	} else if !changes.primaryUnavailable {
-		changes.pro500Unavailable = len(targets.pro500) != 2
-		if !changes.pro500Unavailable {
-			for _, groupID := range targets.pro500 {
+		changes.premiumUnavailable = len(targets.premium) != 2
+		if !changes.premiumUnavailable {
+			for _, groupID := range targets.premium {
 				if !memberships[groupID] {
 					insertIDs = append(insertIDs, groupID)
 				}
