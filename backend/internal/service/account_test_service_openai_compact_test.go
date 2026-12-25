@@ -67,7 +67,7 @@ func TestAccountTestService_TestAccountConnection_OpenAICompactOAuthSuccessPersi
 	require.Empty(t, upstream.lastReq.Header.Get("Session_Id"))
 	require.NotEmpty(t, upstream.lastReq.Header.Get("session-id"))
 	require.Equal(t, HTTPUpstreamProfileOpenAI, HTTPUpstreamProfileFromContext(upstream.lastReq.Context()))
-	require.Equal(t, buildCodexCLIUserAgent("0.180.0"), upstream.lastReq.Header.Get("User-Agent"))
+	require.Equal(t, "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)", upstream.lastReq.Header.Get("User-Agent"))
 	require.Equal(t, "chatgpt-acc", upstream.lastReq.Header.Get("chatgpt-account-id"))
 	require.Equal(t, "true", upstream.lastReq.Header.Get("x-openai-fedramp"))
 	body := decodeCodexProbeTestBody(t, upstream.lastReq)

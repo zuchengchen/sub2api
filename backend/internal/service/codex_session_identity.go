@@ -50,6 +50,12 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 		// 0.0.0, nor inherit an earlier canonical identity from that session.
 		namespace += fmt.Sprintf(":source-build:%x", sha256.Sum256([]byte(sourceIdentity.userAgent)))
 	}
+	macOS := usesMacOSCodexIdentity(source)
+	if macOS {
+		// Keep app identity snapshots distinct without changing the upstream
+		// session identifiers or persisted transport ownership.
+		namespace += ":macos"
+	}
 	contextKey := "codex_session_identity:" + namespace
 	// A single handler context can fail over between local rows for one
 	// ChatGPT identity. The deployment selects those rows independently.
@@ -109,6 +115,9 @@ func (s *OpenAIGatewayService) codexSessionIdentity(c *gin.Context, account *Acc
 		profileVersion := identity.version
 		if sourceBuild {
 			identity = sourceIdentity
+		}
+		if macOS {
+			identity = identity.withMacOSPlatform()
 		}
 		mode := codexWireProfileModeAuto
 		if s != nil && s.cfg != nil {
@@ -175,6 +184,9 @@ func (s *OpenAIGatewayService) applyCodexSessionIdentity(c *gin.Context, account
 		// restore a proven source-build value without changing other clients.
 		identity, ok := codexSourceBuildIdentityFromHeaders(c.Request.Header, account)
 		if ok {
+			if usesMacOSCodexIdentity(account) {
+				identity = identity.withMacOSPlatform()
+			}
 			headers.Set("User-Agent", identity.userAgent)
 			headers.Set("originator", identity.originator)
 			headers.Set("version", identity.version)

@@ -38,18 +38,23 @@ const rustTestDeadline = 8 * time.Second
 // It never contacts a system service or inherits a proxy, credential or CA path.
 func startRustIntegration(t *testing.T, ca []byte) func() {
 	t.Helper()
+	return startRustIntegrationWithTrust(t, ca, false)
+}
+
+func startRustIntegrationWithTrust(t *testing.T, ca []byte, nativeCA bool) func() {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "cdx-ipc-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	t.Setenv(RolloutEnv, "")
-	return launchRustIntegration(t, dir, ca)
+	return launchRustIntegration(t, dir, ca, nativeCA)
 }
 
 // Only the child created here can be signaled. A restart uses the same private
 // socket path so that the real Rust stale-socket cleanup is exercised.
-func launchRustIntegration(t *testing.T, dir string, ca []byte) func() {
+func launchRustIntegration(t *testing.T, dir string, ca []byte, nativeCA bool) func() {
 	t.Helper()
 	bin := os.Getenv("SUB2API_CODEX_RUST_TEST_BIN")
 	if !filepath.IsAbs(bin) {
@@ -66,7 +71,12 @@ func launchRustIntegration(t *testing.T, dir string, ca []byte) func() {
 		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca}), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		cmd.Env = append(cmd.Env, "CODEX_CA_CERTIFICATE="+path)
+		if nativeCA {
+			// Exercise the native root loader without modifying host trust.
+			cmd.Env = append(cmd.Env, "SSL_CERT_DIR="+dir)
+		} else {
+			cmd.Env = append(cmd.Env, "CODEX_CA_CERTIFICATE="+path)
+		}
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -213,22 +223,38 @@ func rustTestServer(t *testing.T, h http.HandlerFunc, h2 bool) (*httptest.Server
 	return srv, rootDER
 }
 
+const rustIntegrationMacUserAgent = "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)"
+
 func rustTestRequest(url string) Request {
 	return Request{URL: url, Method: http.MethodPost, TimeoutMS: 5000, Headers: [][2]string{
 		{"version", Version}, {"authorization", "Bearer synthetic-test"},
+		{"user-agent", rustIntegrationMacUserAgent},
 	}}
 }
 
 func TestRustIntegrationHTTPStreamingAndCancellation(t *testing.T) {
-	for _, h2 := range []bool{false, true} {
-		t.Run(fmt.Sprintf("h2=%t", h2), func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		alpn     string
+		nativeCA bool
+	}{
+		{name: "http1_custom_ca", alpn: "http/1.1"},
+		{name: "http2_custom_ca", alpn: "h2"},
+		{name: "http1_native_ca_directory", nativeCA: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h2 := tc.alpn == "h2"
 			var calls atomic.Int32
 			allowFinal := make(chan struct{})
 			canceled := make(chan struct{})
 			srv, root := rustTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
+				if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.NegotiatedProtocol != tc.alpn {
+					t.Errorf("expected TLS 1.3 with ALPN %q", tc.alpn)
+				}
 				data, err := io.ReadAll(r.Body)
 				if err != nil || r.Method != "POST" || r.Header.Get("Version") != "0.180.0" || r.Header.Get("Authorization") != "Bearer synthetic-test" ||
+					r.UserAgent() != rustIntegrationMacUserAgent ||
 					string(data) != "body" || r.ContentLength != 4 || (r.ProtoMajor == 2) != h2 {
 					t.Error("HTTP request metadata or body changed")
 					w.WriteHeader(400)
@@ -256,7 +282,7 @@ func TestRustIntegrationHTTPStreamingAndCancellation(t *testing.T) {
 					t.Error("first SSE chunk was buffered")
 				}
 			}, h2)
-			startRustIntegration(t, root)
+			startRustIntegrationWithTrust(t, root, tc.nativeCA)
 			expectRustActive(t, 0, 0)
 			for _, path := range []string{"/complete", "/cancel"} {
 				ctx, cancel := context.WithTimeout(t.Context(), rustTestDeadline)
@@ -313,10 +339,14 @@ func TestRustIntegrationWSMessagesAndClose(t *testing.T) {
 			outgoing := append(bytes.Repeat([]byte{'x'}, (1<<20)-1), []byte("界")...)
 			srv, root := rustTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer synthetic-test" ||
-					r.Header.Get("version") != "0.180.0" || strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") != compress {
+					r.Header.Get("version") != "0.180.0" || r.UserAgent() != rustIntegrationMacUserAgent ||
+					strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), "permessage-deflate") != compress {
 					t.Error("wrong upgrade metadata")
 					w.WriteHeader(400)
 					return
+				}
+				if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || r.TLS.NegotiatedProtocol != "" {
+					t.Error("expected WebSocket TLS 1.3 with no ALPN")
 				}
 				opts := &websocket.AcceptOptions{}
 				if compress {

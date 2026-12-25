@@ -2365,7 +2365,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	// 终态收口：强制统一 OAuth 出站身份（User-Agent / originator / version 同源自洽）。
 	// 客户端自报身份不参与构造，浏览器型 UA 也因此不会再到达上游（原浏览器 UA 兜底已被吸收）。
 	if account.UsesOpenAICodexProtocol() {
-		enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+		enforceAccountCodexIdentityHeaders(req.Header, s.codexIdentityOverrideUA(account), account)
 		s.applyCodexSessionIdentity(c, account, body, req.Header)
 		restoreOpenAICodexTicketIdentity(c, req.Header)
 	}
@@ -2459,14 +2459,22 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 // 该优先级与历史行为一致（ForceCodexCLI 在账号自定义 UA 之后生效）。
 func (s *OpenAIGatewayService) codexIdentityOverrideUA(account *Account) string {
 	if s != nil && s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+		if usesMacOSCodexIdentity(account) {
+			return resolveCodexOutboundIdentity("").withMacOSPlatform().userAgent
+		}
 		return ""
 	}
+	return codexAccountIdentityOverrideUA(account)
+}
+
+func codexAccountIdentityOverrideUA(account *Account) string {
 	if !isCodexOAuthAccount(account) {
 		return account.GetOpenAIUserAgent()
 	}
-	// Administrator-specified UA still wins; otherwise the account family
-	// (tui/exec/vscode) + platform profile define the outbound identity.
 	if ua := strings.TrimSpace(account.GetOpenAIUserAgent()); ua != "" {
+		if usesMacOSCodexIdentity(account) {
+			return resolveCodexOutboundIdentity(ua).withMacOSPlatform().userAgent
+		}
 		return ua
 	}
 	if profile, ok := resolveCodexDeviceProfile(account); ok {

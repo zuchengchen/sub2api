@@ -172,6 +172,28 @@ type codexOutboundIdentity struct {
 	version    string
 }
 
+func usesMacOSCodexIdentity(account *Account) bool {
+	return isCodexOAuthAccount(account) && !account.IsOpenAIAgentIdentity() &&
+		!account.IsOpenAIPersonalAccessToken() && account.GetCredential("oauth_client_registration") != openai.KeyPouchClientRegistration
+}
+
+// withMacOSPlatform normalizes the application identity without changing the
+// client family, selected version, or bootstrap omission of the client suffix.
+func (identity codexOutboundIdentity) withMacOSPlatform() codexOutboundIdentity {
+	if identity.originator == "" || identity.version == "" {
+		return identity
+	}
+	prefix := identity.originator + "/" + identity.version
+	suffix := ""
+	if _, terminal, ok := strings.Cut(identity.userAgent, ") "); ok {
+		if start := strings.LastIndex(terminal, " ("); start >= 0 && strings.HasSuffix(terminal, "; "+identity.version+")") {
+			suffix = terminal[start:]
+		}
+	}
+	identity.userAgent = prefix + codexMacOSUserAgentSuffix + suffix
+	return identity
+}
+
 // resolveCodexOutboundIdentity 由候选 User-Agent 推导自洽的出站身份。
 // candidateUA 为空时使用规范 User-Agent；推导不出官方身份时整体回退为规范 TUI 身份。
 //
@@ -273,6 +295,35 @@ func enforceCodexIdentityHeadersWithUA(h http.Header, overrideUA string) {
 	h.Set("user-agent", identity.userAgent)
 	h.Set("originator", identity.originator)
 	h.Set("version", identity.version)
+}
+
+// enforceAccountCodexIdentityHeaders keeps header omissions while applying the
+// platform policy even when full Codex identity normalization is disabled.
+func enforceAccountCodexIdentityHeaders(h http.Header, overrideUA string, account *Account) {
+	macOS := usesMacOSCodexIdentity(account)
+	if macOS && strings.TrimSpace(overrideUA) == "" {
+		overrideUA = codexAccountIdentityOverrideUA(account)
+	}
+	enforceCodexIdentityHeadersWithUA(h, overrideUA)
+	if !macOS || h.Get("User-Agent") == "" {
+		return
+	}
+	originator, ua, ok := openai.PairCodexClientIdentity(h.Get("User-Agent"))
+	version := NormalizeCodexClientVersion(openai.CodexUserAgentVersion(ua))
+	identity := codexOutboundIdentity{userAgent: ua, originator: originator, version: version}
+	if !ok || version == "" {
+		identity = resolveCodexOutboundIdentity(overrideUA)
+	} else if pairedVersion := NormalizeCodexClientVersion(h.Get("version")); pairedVersion != "" && pairedVersion != version {
+		identity.userAgent = openai.SetCodexUserAgentVersion(ua, pairedVersion)
+		identity.version = pairedVersion
+	}
+	h.Set("User-Agent", identity.withMacOSPlatform().userAgent)
+	if h.Get("originator") != "" {
+		h.Set("originator", identity.originator)
+	}
+	if h.Get("version") != "" {
+		h.Set("version", identity.version)
+	}
 }
 
 // pairCodexIdentityHeaders 是关闭强制统一后的兜底收口：保留客户端真实身份，

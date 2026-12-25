@@ -534,7 +534,7 @@ func (s *OpenAIGatewayService) seedLiveUpstreamIdentityHeaders(headers http.Head
 func (s *OpenAIGatewayService) applyLiveUpstreamIdentityHeaders(headers http.Header, account *Account) {
 	headers.Set("OpenAI-Alpha", "quicksilver=v2")
 	s.seedLiveUpstreamIdentityHeaders(headers, account)
-	enforceCodexIdentityHeadersWithUA(headers, s.codexIdentityOverrideUA(account))
+	enforceAccountCodexIdentityHeaders(headers, s.codexIdentityOverrideUA(account), account)
 	if s.usesPinnedCodexProfile(account) {
 		PinCodexVersion(headers)
 	}

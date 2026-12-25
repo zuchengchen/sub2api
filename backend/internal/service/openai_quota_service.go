@@ -723,8 +723,8 @@ func (s *OpenAIQuotaService) codexQuotaReadHeaders(ctx context.Context, accountI
 		}
 		return headers, "", readCtx, nil
 	}
-	if profile, ok := resolveCodexDeviceProfile(account); ok {
-		headers["user-agent"] = profile.UserAgent
+	if ua := codexAuxiliaryAccountUserAgent(account); ua != "" {
+		headers["user-agent"] = ua
 	}
 	if !account.IsOpenAIAgentIdentity() {
 		// Verify the current header owner as well as the account that supplied

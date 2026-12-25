@@ -156,7 +156,7 @@ func (s *OpenAIGatewayService) ResolvePluginOutboundIdentity(ctx context.Context
 		return nil, err
 	}
 	ensureCodexIdentityHeaders(headers)
-	enforceCodexIdentityHeadersWithUA(headers, s.codexIdentityOverrideUA(account))
+	enforceAccountCodexIdentityHeaders(headers, s.codexIdentityOverrideUA(account), account)
 	return &PluginOutboundIdentity{
 		AccountID:   account.ID,
 		Platform:    account.Platform,

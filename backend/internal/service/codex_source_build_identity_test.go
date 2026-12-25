@@ -18,6 +18,8 @@ import (
 
 const codexSourceTestBootstrapUA = "codex_cli_rs/0.0.0 (Ubuntu 26.4.0; x86_64) xterm-256color"
 const codexSourceTestUA = codexSourceTestBootstrapUA + " (codex_cli_rs; 0.0.0)"
+const codexSourceMacTestBootstrapUA = "codex_cli_rs/0.0.0 (Mac OS 15.1.0; arm64) unknown"
+const codexSourceMacTestUA = codexSourceMacTestBootstrapUA + " (codex_cli_rs; 0.0.0)"
 
 // A custom client registration still uses OpenAI OAuth and the legacy
 // identity rules. API keys and setup tokens would bypass those rules.
@@ -171,7 +173,7 @@ func checkCodexSourceBuildIdentityOnWire(t *testing.T, pinned bool) {
 	account := &Account{ID: 679, Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"access_token": "synthetic-access", "chatgpt_account_id": "synthetic-account"}}
 	wantOrigin, wantVersion := "codex_cli_rs", "0.0.0"
 	if pinned {
-		account.Credentials["user_agent"] = "codex-tui/0.166.0 (Mac OS X 14.0; arm64) iTerm (codex-tui; 0.166.0)"
+		account.Credentials["user_agent"] = "codex-tui/0.166.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex-tui; 0.166.0)"
 		wantOrigin, wantVersion = "codex-tui", "0.180.0"
 	} else {
 		useCodexTestCustomRegistration(t, account)
@@ -184,10 +186,14 @@ func checkCodexSourceBuildIdentityOnWire(t *testing.T, pinned bool) {
 		case value := <-observedRequests:
 			if pinned {
 				bootstrap := wantUA == codexSourceTestBootstrapUA
-				wantUA = "codex-tui/0.180.0 (Mac OS X 14.0; arm64) iTerm"
+				wantUA = "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown"
 				if !bootstrap {
 					wantUA += " (codex-tui; 0.180.0)"
 				}
+			} else if wantUA == codexSourceTestBootstrapUA {
+				wantUA = codexSourceMacTestBootstrapUA
+			} else {
+				wantUA = codexSourceMacTestUA
 			}
 			require.Equal(t, wantUA, value.headers.Get("User-Agent"))
 			require.Equal(t, wantOrigin, value.headers.Get("Originator"))
