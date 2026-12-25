@@ -118,8 +118,12 @@ func CodexAuthIdentityForContext(ctx context.Context) (userAgent, originator str
 	if identity, ok := codexSourceBuildAuthIdentity(ctx); ok {
 		return identity.userAgent, identity.originator
 	}
-	if candidate := strings.TrimSpace(openai.CodexClientUserAgentFromContext(ctx)); candidate != "" {
+	importingCodex := ctx != nil && CodexRefreshImportFromContext(ctx)
+	if candidate := strings.TrimSpace(openai.CodexClientUserAgentFromContext(ctx)); candidate != "" || importingCodex {
 		identity := resolveCodexOutboundIdentity(candidate)
+		if importingCodex {
+			identity = identity.withMacOSPlatform()
+		}
 		return identity.userAgent, identity.originator
 	}
 	return CodexCanonicalAuthIdentity()
@@ -173,8 +177,9 @@ type codexOutboundIdentity struct {
 }
 
 func usesMacOSCodexIdentity(account *Account) bool {
-	return isCodexOAuthAccount(account) && !account.IsOpenAIAgentIdentity() &&
-		!account.IsOpenAIPersonalAccessToken() && account.GetCredential("oauth_client_registration") != openai.KeyPouchClientRegistration
+	return isCodexOAuthAccount(account) && !account.HasManagedOpenAIConnections() && account.AuthConnectionID == "" &&
+		!account.IsOpenAIAgentIdentity() && !account.IsOpenAIPersonalAccessToken() &&
+		account.GetCredential("oauth_client_registration") != openai.KeyPouchClientRegistration
 }
 
 // withMacOSPlatform normalizes the application identity without changing the

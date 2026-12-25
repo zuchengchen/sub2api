@@ -797,6 +797,22 @@ func TestCodexAuthIdentityForContextUsesDeviceProfile(t *testing.T) {
 	require.Equal(t, "codex_exec", originator)
 }
 
+func TestMacOSCodexIdentityExcludesManagedConnections(t *testing.T) {
+	pinCodexTestVersion(t, "0.180.0")
+	account := newCodexSynthTestAccount(7803, AccountTypeOAuth)
+	for _, projected := range []bool{false, true} {
+		account.Extra["openai_connections_managed"] = !projected
+		if projected {
+			account.AuthConnectionID = "managed-connection"
+		}
+		profile, ok := resolveCodexDeviceProfile(account)
+		require.True(t, ok)
+		require.Equal(t, codexLegacyPlatformProfile, profile.Platform)
+		require.Contains(t, profile.UserAgent, "(Ubuntu 26.4.0; x86_64)")
+		require.Equal(t, "seccomp", profile.Sandbox)
+	}
+}
+
 func TestMacOSCodexAuxiliaryHeaders(t *testing.T) {
 	pinCodexTestVersion(t, "0.166.0")
 	account := newCodexSynthTestAccount(7802, AccountTypeOAuth)
