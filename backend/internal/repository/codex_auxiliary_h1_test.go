@@ -154,12 +154,11 @@ func TestCodexOAuthRefreshImportMacOSIdentity(t *testing.T) {
 	t.Cleanup(upstream.Close)
 
 	svc := &openaiOAuthService{tokenURL: upstream.URL + "/oauth/token"}
-	release := service.CodexCanonicalClientVersion()
 	legacyUA, legacyOriginator := service.CodexCanonicalAuthIdentity()
 	for _, tc := range []struct{ clientID, ua, originator string }{
 		{
 			clientID:   openai.ClientID,
-			ua:         "codex-tui/" + release + " (Mac OS 15.1.0; arm64) unknown (codex-tui; " + release + ")",
+			ua:         "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)",
 			originator: "codex-tui",
 		},
 		{clientID: "other-client", ua: legacyUA, originator: legacyOriginator},
