@@ -157,16 +157,22 @@ func TestTiboAutoGroupMappingAndMetadata(t *testing.T) {
 	require.Equal(t, beforeBoth[f.other], afterBoth[f.other])
 }
 
-func TestTiboAutoGroupPro500Eligibility(t *testing.T) {
+func TestTiboAutoGroupPremiumEligibility(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		plan   any
-		pro500 bool
+		name     string
+		plan     any
+		eligible bool
 	}{
-		{name: "promax", plan: "promax", pro500: true},
-		{name: "normalized-promax", plan: " PrO-MaX\t", pro500: true},
-		{name: "pro500", plan: "pro500", pro500: true},
-		{name: "normalized-pro500", plan: " PRO_ 500\t", pro500: true},
+		{name: "promax", plan: "promax", eligible: true},
+		{name: "normalized-promax", plan: " PrO-MaX\t", eligible: true},
+		{name: "pro500", plan: "pro500", eligible: true},
+		{name: "normalized-pro500", plan: " PRO_ 500\t", eligible: true},
+		{name: "business-premium", plan: "self_serve_business_prolite", eligible: true},
+		{name: "normalized-business-premium", plan: " Self-Serve_BUSINESS ProLite\t", eligible: true},
+		{name: "business-usage-based", plan: "self_serve_business_usage_based"},
+		{name: "business", plan: "business"},
+		{name: "team", plan: "team"},
+		{name: "display-label", plan: "Business Premium"},
 		{name: "pro200", plan: "pro"},
 		{name: "pro100", plan: "prolite"},
 		{name: "plus", plan: "plus"},
@@ -183,7 +189,7 @@ func TestTiboAutoGroupPro500Eligibility(t *testing.T) {
 			before := f.memberships(a.ID)
 			f.sample(a.ID, "healthy")
 			want := []int64{f.healthy, f.other}
-			if tc.pro500 {
+			if tc.eligible {
 				want = append(want, fast, gpt)
 			}
 			after := f.requireMemberships(a.ID, want...)
@@ -225,6 +231,33 @@ func TestTiboAutoGroupPro500ReconcilesFreshSamples(t *testing.T) {
 	require.Equal(t, healthy[f.healthy].CreatedAt, degraded[f.welfare].CreatedAt)
 }
 
+func TestTiboAutoGroupBusinessPremiumReconcilesFreshSamples(t *testing.T) {
+	f := newTiboGroupFixture(t)
+	fast, gpt := f.premiumGroups()
+	a := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, f.other)
+	f.setPlan(a.ID, "self_serve_business_prolite")
+	before := f.memberships(a.ID)
+
+	// A fresh green result must fill both links even when the primary group is unchanged.
+	f.sample(a.ID, "healthy")
+	healthy := f.requireMemberships(a.ID, f.healthy, fast, gpt, f.other)
+	require.Equal(t, before[f.healthy], healthy[f.healthy])
+	require.Equal(t, before[f.other], healthy[f.other])
+	require.ElementsMatch(t, []int64{f.healthy, fast, gpt, f.other}, f.cache.accounts[a.ID].GroupIDs)
+	f.sample(a.ID, "healthy")
+	require.Equal(t, healthy, f.memberships(a.ID))
+
+	f.setPlan(a.ID, "self_serve_business_usage_based")
+	f.sample(a.ID, "healthy")
+	require.Equal(t, before, f.memberships(a.ID))
+	f.setPlan(a.ID, "self_serve_business_prolite")
+	f.sample(a.ID, "healthy")
+	f.requireMemberships(a.ID, f.healthy, fast, gpt, f.other)
+	f.sample(a.ID, "degraded")
+	f.requireMemberships(a.ID, f.welfare, f.other)
+	require.ElementsMatch(t, []int64{f.welfare, f.other}, f.cache.accounts[a.ID].GroupIDs)
+}
+
 func TestTiboAutoGroupUnavailablePremiumPool(t *testing.T) {
 	for _, tc := range []struct {
 		name, available, unavailable string
@@ -249,6 +282,11 @@ func TestTiboAutoGroupUnavailablePremiumPool(t *testing.T) {
 			f.setPlan(healthy.ID, "promax")
 			f.sample(healthy.ID, "healthy")
 			f.requireMemberships(healthy.ID, f.healthy, f.other)
+
+			premium := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, f.healthy, f.other)
+			f.setPlan(premium.ID, "self_serve_business_prolite")
+			f.sample(premium.ID, "healthy")
+			f.requireMemberships(premium.ID, f.healthy, f.other)
 
 			enrolled := f.account(service.AccountTypeOAuth, service.PlatformOpenAI, available, f.other)
 			f.setPlan(enrolled.ID, "promax")
