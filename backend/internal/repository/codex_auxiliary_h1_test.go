@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,6 +137,44 @@ func TestOAuthCodeExchangeOmitsAuthManagerHeaders(t *testing.T) {
 			require.Equal(t, tc.encoding, row.encoding)
 			require.True(t, strings.HasPrefix(row.body, "grant_type=authorization_code&client_id="))
 		})
+	}
+}
+
+func TestCodexOAuthRefreshImportMacOSIdentity(t *testing.T) {
+	t.Setenv(codextransport.RolloutEnv, "")
+	t.Setenv(codexDeviceClientDisabledEnv, "")
+	t.Setenv("CODEX_CA_CERTIFICATE", "")
+	t.Setenv("SSL_CERT_FILE", "")
+	requests := make(chan http.Header, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"synthetic","refresh_token":"next"}`)
+	}))
+	t.Cleanup(upstream.Close)
+
+	svc := &openaiOAuthService{tokenURL: upstream.URL + "/oauth/token"}
+	legacyUA, legacyOriginator := service.CodexCanonicalAuthIdentity()
+	for _, tc := range []struct{ clientID, ua, originator string }{
+		{
+			clientID:   openai.ClientID,
+			ua:         "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)",
+			originator: "codex-tui",
+		},
+		{clientID: "other-client", ua: legacyUA, originator: legacyOriginator},
+	} {
+		ctx := service.WithCodexRefreshImport(t.Context(), tc.clientID)
+		result, err := svc.RefreshTokenWithClientID(ctx, "synthetic-refresh", "", tc.clientID)
+		require.NoError(t, err)
+		require.Equal(t, "synthetic", result.AccessToken)
+		select {
+		case headers := <-requests:
+			require.Equal(t, tc.ua, headers.Get("User-Agent"))
+			require.Equal(t, tc.originator, headers.Get("Originator"))
+			require.Empty(t, headers.Values("Version"))
+		default:
+			t.Fatal("local token endpoint did not receive a refresh")
+		}
 	}
 }
 
