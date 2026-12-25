@@ -189,8 +189,11 @@ def capture(root):
 def main():
     preflight.require_ci()
     parser = argparse.ArgumentParser()
-    parser.add_argument("step", choices=["acquire", "capture"])
+    parser.add_argument("step", choices=["acquire", "prerequisite", "capture"])
     args = parser.parse_args()
+    if args.step == "prerequisite":
+        preflight.check_isolation_prerequisite()
+        return
     root = Path(os.environ["RUNNER_TEMP"]).resolve() / "codex-reference"
     (acquire if args.step == "acquire" else capture)(root)
 

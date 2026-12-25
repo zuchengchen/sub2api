@@ -3,6 +3,7 @@ import contextlib
 import os
 import pathlib
 import platform
+import re
 import secrets
 import shlex
 import socket
@@ -37,6 +38,37 @@ def require_ci():
             os.getuid() != 0 and sys.platform == "darwin" and platform.mac_ver()[0].startswith("15.")):
         raise RuntimeError("Requires the non-root user of a temporary macOS Actions VM")
     os.umask(0o077)
+
+
+def packet_filter_status(result):
+    """Recognize the status record only. Never log the host's counter output."""
+    if result.returncode or not result.stdout.endswith(b"\n"):
+        raise RuntimeError("packet filter status unavailable")
+    lines = [line for line in result.stdout.splitlines() if line.startswith(b"Status:")]
+    if len(lines) != 1:
+        raise RuntimeError("ambiguous packet filter status")
+    match = re.fullmatch(
+        rb"Status:[ \t]+(Enabled|Disabled)"
+        rb"(?: for [0-9]+ days? [0-9]{2}:[0-9]{2}:[0-9]{2})?"
+        rb"(?:[ \t]+Debug:[ \t]+[A-Za-z0-9_-]+)?[ \t]*", lines[0])
+    if not match:
+        raise RuntimeError("unrecognized packet filter status")
+    return match[1].decode("ascii")
+
+
+def check_isolation_prerequisite():
+    # No rule loading, enabling PF, trust updates, user creation or CLI.
+    # A positive result only authorizes further analysis of this environment.
+    require_ci()
+    if os.environ.get("FIXTURE_VISIBILITY") != "public":
+        raise RuntimeError("requires a public repository on a standard runner")
+    status = packet_filter_status(run(
+        "packet filter status", "/usr/bin/sudo", "-n", "--", "/sbin/pfctl",
+        "-s", "info", env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"}))
+    print("network-prerequisite-v2 arch=" + platform.machine() +
+          " pf=" + status + " capture=not_started", flush=True)
+    if status != "Enabled":
+        raise RuntimeError("cannot establish per-user filtering without enabling global PF")
 
 
 def certificates(p):

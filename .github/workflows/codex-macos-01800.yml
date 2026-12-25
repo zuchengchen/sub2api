@@ -1,13 +1,17 @@
-name: Codex 0.180.0 macOS reference
+name: Codex 0.180.0 macOS isolation prerequisite
 on:
   push:
     branches: ['feature/codex-01800-macos-reference']
 permissions:
   contents: read
 jobs:
-  reference:
-    if: github.repository == 'zuchengchen/sub2api' && github.event_name == 'push' && github.ref == 'refs/heads/feature/codex-01800-macos-reference'
-    runs-on: macos-15-intel
+  prerequisite:
+    if: github.event.repository.private == false && github.repository == 'zuchengchen/sub2api' && github.event_name == 'push' && github.ref == 'refs/heads/feature/codex-01800-macos-reference'
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.image }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -18,16 +22,13 @@ jobs:
           go-version-file: backend/go.mod
           cache: false
       - name: Verify the official package and build the direct recorder
-        run: python3 -I -B backend/tools/codexgolden/macos/capture.py acquire
+        run: python3 -IB backend/tools/codexgolden/macos/capture.py acquire
         env:
           FIXTURE_HOSTING: ${{ runner.environment }}
-      - name: Record the six scenarios per trust environment with loopback isolation
-        run: python3 -I -B backend/tools/codexgolden/macos/capture.py capture
+      # Read-only feasibility run. No capture or artifact until isolation
+      # and cleanup can both be verified on the disposable machine.
+      - name: Verify existing filter availability without changing global policy
+        run: python3 -IB backend/tools/codexgolden/macos/capture.py prerequisite
         env:
           FIXTURE_HOSTING: ${{ runner.environment }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: codex-macos-reference-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/codex-reference/macos-reference.json
-          if-no-files-found: error
-          retention-days: 7
+          FIXTURE_VISIBILITY: ${{ github.event.repository.visibility }}
