@@ -30,7 +30,9 @@ const (
 	codexClientFamilyTUI          = "tui"
 	codexClientFamilyExec         = "exec"
 	codexClientFamilyVSCode       = "vscode"
-	codexDefaultPlatformProfile   = "linux-ubuntu-26.4-x86_64-xterm"
+	codexDefaultPlatformProfile   = "macos-15.1-arm64"
+	codexLegacyPlatformProfile    = "linux-ubuntu-26.4-x86_64-xterm"
+	codexMacOSUserAgentSuffix     = " (Mac OS 15.1.0; arm64) unknown"
 	codexDefaultSandbox           = "seccomp"
 	codexDefaultWorkspaceMode     = "workspace-write"
 	codexDefaultWorkspaceCWD      = "/root"
@@ -38,7 +40,7 @@ const (
 	codexExecDefaultWorkspaceMode = "read-only"
 )
 
-// codexDeviceProfile is the account-level Linux device image. It is resolved
+// codexDeviceProfile contains the account-level client identity. It is resolved
 // once per request and shared by HTTP, WS, and aux calls for that account.
 type codexDeviceProfile struct {
 	Family       string
@@ -56,9 +58,8 @@ type codexPlatformImage struct {
 	suffix string
 }
 
-// Only Linux images are supported in this phase. The suffix reproduces the
-// official Codex UA tail `(Ubuntu 26.4.0; x86_64) xterm-256color`.
 var codexPlatformImages = map[string]codexPlatformImage{
+	codexDefaultPlatformProfile:      {suffix: codexMacOSUserAgentSuffix},
 	"linux-ubuntu-26.4-x86_64-xterm": {suffix: " (Ubuntu 26.4.0; x86_64) xterm-256color"},
 	"linux-ubuntu-24.4-x86_64-xterm": {suffix: " (Ubuntu 24.4.0; x86_64) xterm-256color"},
 	"linux-ubuntu-22.4-x86_64-xterm": {suffix: " (Ubuntu 22.4.0; x86_64) xterm-256color"},
@@ -97,9 +98,7 @@ func buildCodexDeviceUserAgent(family, platformProfile, version string) (string,
 		if !codexPlatformProfilePattern.MatchString(strings.TrimSpace(platformProfile)) {
 			return "", false
 		}
-		// Unknown but well-formed Linux profile: keep the canonical Ubuntu tail
-		// rather than inventing an OS fingerprint the TLS lane cannot match.
-		image = codexPlatformImages[codexDefaultPlatformProfile]
+		image = codexPlatformImages[codexLegacyPlatformProfile]
 	}
 	version = NormalizeCodexClientVersion(version)
 	if version == "" {
@@ -118,9 +117,12 @@ func resolveCodexDeviceProfile(account *Account) (codexDeviceProfile, bool) {
 		return codexDeviceProfile{}, false
 	}
 	family := normalizeCodexClientFamily(account.GetExtraString(codexClientFamilyExtraKey))
+	macOS := usesMacOSCodexIdentity(account)
 	platform := strings.TrimSpace(account.GetExtraString(codexPlatformProfileExtraKey))
-	if platform == "" {
+	if macOS {
 		platform = codexDefaultPlatformProfile
+	} else if platform == "" {
+		platform = codexLegacyPlatformProfile
 	}
 	version := CodexCanonicalClientVersion()
 	ua, ok := buildCodexDeviceUserAgent(family, platform, version)
@@ -129,13 +131,13 @@ func resolveCodexDeviceProfile(account *Account) (codexDeviceProfile, bool) {
 		if _, loaded := codexDeviceProfileInvalidWarned.LoadOrStore(key, struct{}{}); !loaded {
 			logger.LegacyPrintf("service.openai_codex",
 				"[Codex] account %d has invalid device profile platform=%q; falling back to %s",
-				account.ID, platform, codexDefaultPlatformProfile)
+				account.ID, platform, codexLegacyPlatformProfile)
 		}
-		platform = codexDefaultPlatformProfile
+		platform = codexLegacyPlatformProfile
 		ua, _ = buildCodexDeviceUserAgent(family, platform, version)
 	}
 	sandbox := strings.TrimSpace(account.GetExtraString(codexSandboxExtraKey))
-	if sandbox == "" {
+	if sandbox == "" && !macOS {
 		sandbox = codexDefaultSandbox
 	}
 	sandboxMode := strings.TrimSpace(account.GetExtraString(codexSandboxModeExtraKey))
@@ -147,7 +149,7 @@ func resolveCodexDeviceProfile(account *Account) (codexDeviceProfile, bool) {
 		}
 	}
 	cwd := strings.TrimSpace(account.GetExtraString(codexWorkspaceCWDExtraKey))
-	if cwd == "" {
+	if cwd == "" && !macOS {
 		cwd = codexDefaultWorkspaceCWD
 	}
 	timezone := strings.TrimSpace(account.GetExtraString(codexTimezoneExtraKey))
@@ -167,15 +169,24 @@ func resolveCodexDeviceProfile(account *Account) (codexDeviceProfile, bool) {
 	}, true
 }
 
+func codexAuxiliaryAccountUserAgent(account *Account) string {
+	if usesMacOSCodexIdentity(account) {
+		return codexAccountIdentityOverrideUA(account)
+	}
+	if profile, ok := resolveCodexDeviceProfile(account); ok {
+		return profile.UserAgent
+	}
+	return ""
+}
+
 // codexDeviceProfileForRequest is the guarded accessor used by synthesis and
 // wire metadata. Non-OAuth accounts never reach the profile code.
 func codexDeviceProfileForRequest(account *Account) (codexDeviceProfile, bool) {
 	return resolveCodexDeviceProfile(account)
 }
 
-// sanitizeCodexDeviceProfileExtra keeps only values the wire layer can honor.
-// Invalid keys are removed (the request path then uses the canonical default)
-// so a typo cannot silently produce a mismatched platform/TLS fingerprint.
+// sanitizeCodexDeviceProfileExtra validates stored settings, including
+// legacy device profiles retained for rollback.
 func sanitizeCodexDeviceProfileExtra(extra map[string]any) map[string]any {
 	if extra == nil {
 		return nil

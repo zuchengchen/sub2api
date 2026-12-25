@@ -2155,7 +2155,7 @@ func (s *OpenAIGatewayService) buildCodexImagesUpstreamRequest(ctx context.Conte
 	if err := resolveAndSetOpenAIChatGPTAccountHeaders(ctx, s.accountRepo, req.Header, account); err != nil {
 		return nil, err
 	}
-	enforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
+	enforceAccountCodexIdentityHeaders(req.Header, s.codexIdentityOverrideUA(account), account)
 	s.applyCodexSessionIdentity(c, account, body, req.Header)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "*/*")

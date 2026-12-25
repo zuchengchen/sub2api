@@ -92,14 +92,19 @@ func TestResolveCodexDeviceProfileFamily(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "exec", profile.Family)
 	require.Equal(t, "codex_exec", profile.Originator)
-	require.Equal(t, "codex_exec/0.163.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex_exec; 0.163.0)", profile.UserAgent)
+	require.Equal(t, "codex_exec/0.163.0 (Mac OS 15.1.0; arm64) unknown (codex_exec; 0.163.0)", profile.UserAgent)
+	require.Equal(t, codexDefaultPlatformProfile, profile.Platform)
 	require.Equal(t, "read-only", profile.SandboxMode)
+	require.Empty(t, profile.Sandbox)
+	require.Empty(t, profile.WorkspaceCWD)
 
+	account.Extra[codexPlatformProfileExtraKey] = "linux-ubuntu-24.4-x86_64-xterm"
 	account.Extra[codexClientFamilyExtraKey] = "vscode"
 	profile, ok = resolveCodexDeviceProfile(account)
 	require.True(t, ok)
 	require.Equal(t, "codex_vscode", profile.Originator)
-	require.True(t, strings.HasPrefix(profile.UserAgent, "codex_vscode/0.163.0 "))
+	require.Equal(t, "codex_vscode/0.163.0 (Mac OS 15.1.0; arm64) unknown (codex_vscode; 0.163.0)", profile.UserAgent)
+	require.Equal(t, "linux-ubuntu-24.4-x86_64-xterm", account.Extra[codexPlatformProfileExtraKey])
 
 	// Non-OAuth accounts never construct a device profile, even with the keys set.
 	apiKey := newCodexSynthTestAccount(7002, AccountTypeAPIKey)
@@ -652,7 +657,7 @@ func TestCodexDeviceProfileDrivesOutboundHeaders(t *testing.T) {
 		account.Extra[codexClientFamilyExtraKey] = "exec"
 		body := []byte(`{"model":"gpt-5.5","stream":true,"input":[{"type":"message","role":"user","content":"hello"}]}`)
 		upstream := runCodexSynthForward(t, svc, account, body, map[string]string{"User-Agent": "curl/8.0"})
-		require.True(t, strings.HasPrefix(upstream.lastReq.Header.Get("User-Agent"), "codex_exec/"+version+" "), upstream.lastReq.Header.Get("User-Agent"))
+		require.Equal(t, "codex_exec/"+version+" (Mac OS 15.1.0; arm64) unknown (codex_exec; "+version+")", upstream.lastReq.Header.Get("User-Agent"))
 		require.Equal(t, "codex_exec", upstream.lastReq.Header.Get("originator"))
 		require.Equal(t, version, upstream.lastReq.Header.Get("version"))
 	}
@@ -790,4 +795,34 @@ func TestCodexAuthIdentityForContextUsesDeviceProfile(t *testing.T) {
 	userAgent, originator := CodexAuthIdentityForContext(openai.WithCodexClientUserAgent(context.Background(), profile.UserAgent))
 	require.Equal(t, profile.UserAgent, userAgent)
 	require.Equal(t, "codex_exec", originator)
+}
+
+func TestMacOSCodexAuxiliaryHeaders(t *testing.T) {
+	pinCodexTestVersion(t, "0.166.0")
+	account := newCodexSynthTestAccount(7802, AccountTypeOAuth)
+	account.Credentials["user_agent"] = "codex_exec/0.150.0 (Ubuntu 26.4.0; x86_64) xterm-256color (codex_exec; 0.150.0)"
+	account.Extra[codexPlatformProfileExtraKey] = "linux-ubuntu-24.4-x86_64-xterm"
+	const want = "codex_exec/0.166.0 (Mac OS 15.1.0; arm64) unknown (codex_exec; 0.166.0)"
+
+	quota := &OpenAIQuotaService{accountRepo: &stubQuotaAccountRepo{accounts: map[int64]*Account{account.ID: account}}}
+	headers, _, err := quota.buildCodexQuotaHeaders(t.Context(), account.ID, "synthetic", "workspace", false)
+	require.NoError(t, err)
+	require.Equal(t, want, headers["user-agent"])
+	require.NotContains(t, headers, "version")
+	require.NotContains(t, headers, "originator")
+	require.Equal(t, "linux-ubuntu-24.4-x86_64-xterm", account.Extra[codexPlatformProfileExtraKey])
+
+	previous := codexIdentityEnforcement.Load()
+	t.Cleanup(func() { SetCodexIdentityEnforcementEnabled(previous) })
+	SetCodexIdentityEnforcementEnabled(false)
+	withoutOriginator := make(http.Header)
+	withoutOriginator.Set("User-Agent", "codex_exec/invalid (Ubuntu 26.4.0; x86_64) xterm-256color")
+	enforceAccountCodexIdentityHeaders(withoutOriginator, account.GetOpenAIUserAgent(), account)
+	require.Equal(t, want, withoutOriginator.Get("User-Agent"))
+	require.Empty(t, withoutOriginator.Values("originator"))
+	require.Empty(t, withoutOriginator.Values("version"))
+
+	omitted := make(http.Header)
+	enforceAccountCodexIdentityHeaders(omitted, account.GetOpenAIUserAgent(), account)
+	require.Empty(t, omitted.Values("User-Agent"))
 }

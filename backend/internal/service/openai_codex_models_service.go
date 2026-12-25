@@ -1937,12 +1937,19 @@ func (s *OpenAIGatewayService) fetchNativeCodexModelsManifest(ctx context.Contex
 	if sourceBuild {
 		identity = sourceIdentity
 	}
+	if !useAPIKeyUpstream && usesMacOSCodexIdentity(account) {
+		identity = identity.withMacOSPlatform()
+	}
 	pinnedBootstrap, _ := ctx.Value(codexPinnedBootstrapKey{}).(bool)
 	if !sourceBuild && !useAPIKeyUpstream && (codexModelsBootstrapRequest(ctx) || (release && pinnedBootstrap)) {
 		// Before app-server initialization the CLI has not installed its
 		// product suffix yet (0.166.0's first models request). Keep the
 		// account's family/version/platform, changing only this lifecycle bit.
-		identity.userAgent = strings.TrimSuffix(identity.userAgent, " ("+identity.originator+"; "+identity.version+")")
+		if usesMacOSCodexIdentity(account) {
+			identity.userAgent = identity.originator + "/" + identity.version + codexMacOSUserAgentSuffix
+		} else {
+			identity.userAgent = strings.TrimSuffix(identity.userAgent, " ("+identity.originator+"; "+identity.version+")")
+		}
 	}
 	headers.Set("Originator", identity.originator)
 	headers.Set("User-Agent", identity.userAgent)

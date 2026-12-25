@@ -551,7 +551,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		// 官方 HTTP 请求从不带 OpenAI-Beta / session_id / conversation_id /
 		// x-codex-installation-id 头（golden 0.163.0）。
 		ensureCodexIdentityHeaders(upstreamReq.Header)
-		enforceCodexIdentityHeadersWithUA(upstreamReq.Header, s.codexIdentityOverrideUA(codexAccountIdentitySource(c, account)))
+		owner := codexAccountIdentitySource(c, account)
+		enforceAccountCodexIdentityHeaders(upstreamReq.Header, s.codexIdentityOverrideUA(owner), owner)
 		s.applyCodexSessionIdentity(c, account, nil, upstreamReq.Header)
 		projectCodexOutboundHeaders(upstreamReq.Header, false)
 		logger.L().Debug("openai messages: upstream identity restored",

@@ -649,7 +649,7 @@ func TestQueryUsageIncludesResetCreditExpirations_EndToEnd(t *testing.T) {
 	// Codex backend-client headers: no OpenAI-Beta/originator, canonical Codex UA.
 	require.Empty(t, capturedBeta)
 	require.Empty(t, capturedOriginator)
-	require.Equal(t, buildCodexCLIUserAgent("0.180.0"), capturedUA)
+	require.Equal(t, "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)", capturedUA)
 	require.Equal(t, []OpenAIRateLimitResetCreditDetail{
 		{ExpiresAt: "2026-07-03T04:05:06Z"},
 		{ExpiresAt: "2026-07-04T04:05:06Z"},
