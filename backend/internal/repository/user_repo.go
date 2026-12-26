@@ -367,16 +367,16 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 		return err
 	}
 
-	if activating {
+	if fields.Status {
 		if _, err := txClient.ExecContext(txCtx, `
 UPDATE users SET usage_policy_unban_at = NULL
 WHERE id = $1 AND usage_policy_unban_at IS NOT NULL`, userIn.ID); err != nil {
 			return fmt.Errorf("clear usage policy unban timestamp: %w", err)
 		}
-		if existing.Status == service.StatusDisabled || fields.RestoreBannedAPIKeys {
-			if err := restoreBannedAPIKeys(txCtx, txClient, []int64{userIn.ID}); err != nil {
-				return err
-			}
+	}
+	if activating && (existing.Status == service.StatusDisabled || fields.RestoreBannedAPIKeys) {
+		if err := restoreBannedAPIKeys(txCtx, txClient, []int64{userIn.ID}, true); err != nil {
+			return err
 		}
 	}
 

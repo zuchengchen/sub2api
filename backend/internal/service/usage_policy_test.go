@@ -90,6 +90,10 @@ func (r *usagePolicyRepoStub) UnbanDueUsers(context.Context, int) ([]int64, erro
 	return r.unbannedIDs, nil
 }
 
+func (*usagePolicyRepoStub) UnbanDueCyberPolicyAPIKeys(context.Context, int) ([]string, error) {
+	return nil, nil
+}
+
 type usagePolicySettingsStub struct {
 	values map[string]string
 }

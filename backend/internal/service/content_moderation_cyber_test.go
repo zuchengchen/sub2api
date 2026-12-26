@@ -79,22 +79,18 @@ func (r *cyberOrderingTestRepo) CleanupExpiredLogs(ctx context.Context, hitBefor
 	return &ContentModerationCleanupResult{}, nil
 }
 
-func (r *cyberOrderingTestRepo) DisableUserIfActive(context.Context, int64) (bool, error) {
+func (r *cyberOrderingTestRepo) DisableUserAndActiveAPIKeysForCyberPolicy(context.Context, int64, time.Time) (bool, []string, error) {
 	r.mu.Lock()
 	r.calls = append(r.calls, "disable_user")
 	r.mu.Unlock()
-	return true, nil
+	return true, nil, nil
 }
 
-func (r *cyberOrderingTestRepo) DisableAPIKeyIfActive(context.Context, int64) (string, bool, error) {
+func (r *cyberOrderingTestRepo) DisableAPIKeyForCyberPolicy(context.Context, int64, int64, time.Time) (string, bool, error) {
 	r.mu.Lock()
 	r.calls = append(r.calls, "disable_api_key")
 	r.mu.Unlock()
 	return "", false, nil
-}
-
-func (*cyberOrderingTestRepo) DisableActiveAPIKeysForDisabledUser(context.Context, int64) ([]string, error) {
-	return nil, nil
 }
 
 func (r *cyberOrderingTestRepo) snapshot() []string {
@@ -122,36 +118,36 @@ type cyberDispositionTestRepo struct {
 	disableUserCalls    int
 	disableKeyCalls     int
 	revokeUserKeysCalls int
-	revokeUserKeysErr   error
+	disableUserErr      error
+	lastBanUntil        time.Time
 }
 
-func (r *cyberDispositionTestRepo) DisableUserIfActive(context.Context, int64) (bool, error) {
+func (r *cyberDispositionTestRepo) DisableUserAndActiveAPIKeysForCyberPolicy(_ context.Context, _ int64, until time.Time) (bool, []string, error) {
 	r.dispositionMu.Lock()
 	defer r.dispositionMu.Unlock()
 	r.disableUserCalls++
+	r.revokeUserKeysCalls++
+	r.lastBanUntil = until
+	if r.disableUserErr != nil {
+		return false, nil, r.disableUserErr
+	}
 	if !r.userActive {
-		return false, nil
+		return false, nil, nil
 	}
 	r.userActive = false
-	return true, nil
+	return true, nil, nil
 }
 
-func (r *cyberDispositionTestRepo) DisableAPIKeyIfActive(context.Context, int64) (string, bool, error) {
+func (r *cyberDispositionTestRepo) DisableAPIKeyForCyberPolicy(_ context.Context, _, _ int64, until time.Time) (string, bool, error) {
 	r.dispositionMu.Lock()
 	defer r.dispositionMu.Unlock()
 	r.disableKeyCalls++
+	r.lastBanUntil = until
 	if !r.keyActive {
 		return "", false, nil
 	}
 	r.keyActive = false
 	return r.keyCredential, true, nil
-}
-
-func (r *cyberDispositionTestRepo) DisableActiveAPIKeysForDisabledUser(context.Context, int64) ([]string, error) {
-	r.dispositionMu.Lock()
-	defer r.dispositionMu.Unlock()
-	r.revokeUserKeysCalls++
-	return nil, r.revokeUserKeysErr
 }
 
 func cyberPolicyScope() *ContentModerationScopeSnapshot {
@@ -316,6 +312,7 @@ func TestRecordCyberPolicyEvent_WritesLogAndDisablesUserOnce(t *testing.T) {
 	require.Equal(t, "disabled", log.DispositionStatus)
 	require.Equal(t, "already_disabled", logs[1].DispositionStatus)
 	require.Equal(t, []int64{1}, invalidator.userIDs, "auth cache is invalidated only for the winning transition")
+	require.Equal(t, logs[1].CreatedAt.Add(time.Hour), repo.lastBanUntil)
 
 	// Error field should also contain the upstream body JSON
 	require.True(t, strings.Contains(log.Error, "cyber_policy") || strings.Contains(log.Error, "flagged"),
@@ -343,6 +340,7 @@ func TestRecordCyberPolicyEvent_AdminDisablesOnlyTriggeringAPIKey(t *testing.T) 
 	require.Zero(t, repo.revokeUserKeysCalls)
 	require.Empty(t, invalidator.userIDs)
 	require.Equal(t, []string{"sk-triggering"}, invalidator.keys)
+	require.Equal(t, logs[0].CreatedAt.Add(time.Hour), repo.lastBanUntil)
 }
 
 func TestRecordCyberPolicyEvent_RuntimeSnapshotLoadFailureStillRecordsEvent(t *testing.T) {
@@ -410,7 +408,7 @@ func TestRecordCyberPolicyEvent_RuntimeSnapshotRefreshFailureKeepsStaleScope(t *
 // send interface, so SMTP-success cannot be simulated in unit tests.
 // With emailService=nil the email block is skipped. The test therefore asserts
 // the two invariants that are observable without real SMTP:
-//  1. DisableUserIfActive runs before CreateLog.
+//  1. The timed user ban commits before CreateLog.
 //  2. The log is stored with EmailSent=false (not pre-set to true).
 func TestRecordCyberPolicyEvent_DisablesBeforeLogAndEmail(t *testing.T) {
 	repo := &cyberOrderingTestRepo{}

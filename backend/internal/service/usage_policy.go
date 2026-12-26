@@ -93,6 +93,7 @@ type UsagePolicyRepository interface {
 	ListKeyStats(ctx context.Context) ([]UsagePolicyKeyStat, error)
 	DisableUserForUsagePolicy(ctx context.Context, userID int64, until time.Time) (transitioned bool, err error)
 	UnbanDueUsers(ctx context.Context, limit int) ([]int64, error)
+	UnbanDueCyberPolicyAPIKeys(ctx context.Context, limit int) ([]string, error)
 }
 
 type UsagePolicyConversationArchiver interface {
@@ -445,13 +446,26 @@ func (s *UsagePolicyService) unbanDue(ctx context.Context) {
 		if ctx.Err() == nil {
 			slog.Error("usage_policy.unban_due_failed", "error", err)
 		}
+	} else if s.authCacheInvalidator != nil {
+		for _, id := range ids {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, id)
+		}
+	}
+
+	if ctx.Err() != nil {
 		return
 	}
-	if s.authCacheInvalidator == nil {
+	credentials, err := s.repo.UnbanDueCyberPolicyAPIKeys(ctx, usagePolicyUnbanBatchSize)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("cyber_policy.unban_due_api_keys_failed", "error", err)
+		}
 		return
 	}
-	for _, id := range ids {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, id)
+	if s.authCacheInvalidator != nil {
+		for _, credential := range credentials {
+			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, credential)
+		}
 	}
 }
 

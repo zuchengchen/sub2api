@@ -99,6 +99,8 @@ const (
 	maxContentModerationCacheMaxEntries                = 5000000
 	maxContentModerationCacheMaxBytes            int64 = 4 * 1024 * 1024 * 1024
 
+	cyberPolicyBanDuration = time.Hour
+
 	contentModerationCleanupInterval = 24 * time.Hour
 	contentModerationCleanupTimeout  = 30 * time.Minute
 	contentModerationCleanupDelay    = 5 * time.Minute
@@ -567,6 +569,11 @@ type ContentModerationBulkDispositionRepository interface {
 	DisableActiveAPIKeysForDisabledUser(ctx context.Context, userID int64) ([]string, error)
 }
 
+type ContentModerationCyberDispositionRepository interface {
+	DisableUserAndActiveAPIKeysForCyberPolicy(ctx context.Context, userID int64, until time.Time) (transitioned bool, credentials []string, err error)
+	DisableAPIKeyForCyberPolicy(ctx context.Context, userID, apiKeyID int64, until time.Time) (credential string, transitioned bool, err error)
+}
+
 type ContentModerationDispositionCountRepository interface {
 	CountFlaggedByUserSinceExcludingArchive(ctx context.Context, userID int64, since time.Time, excludeCyberPolicy bool, archiveID string) (int, error)
 }
@@ -817,7 +824,6 @@ type ContentModerationService struct {
 	userRepo                      UserRepository
 	authCacheInvalidator          APIKeyAuthCacheInvalidator
 	emailService                  *EmailService
-	apiKeyRepo                    APIKeyRepository
 	archiveRuntime                *contentModerationArchiveRuntime
 	credentialCipher              *ContentModerationCredentialCipher
 	deepSeekChannelStates         sync.Map
@@ -2446,7 +2452,7 @@ func (s *ContentModerationService) applyFlaggedAccountSideEffectsWithRole(ctx co
 		return false, nil
 	}
 	log.DispositionTarget = "user"
-	transitioned, err := s.disableCyberPolicyUser(ctx, *log.UserID)
+	transitioned, err := s.disableModeratedUser(ctx, *log.UserID)
 	if err != nil {
 		return false, fmt.Errorf("disable local content moderation user: %w", err)
 	}
@@ -3310,10 +3316,7 @@ func (s *ContentModerationService) RecordCyberPolicyEvent(ctx context.Context, i
 	var emailDeliveryErr, emailStateErr error
 	if emailEnabled {
 		outcome := s.deliverClaimedContentModerationEmail(ctx, log, func() error {
-			if log.DispositionTarget == "api_key" {
-				return s.sendCyberPolicyEmail(ctx, log)
-			}
-			return s.sendAccountDisabledEmail(ctx, cfg, log)
+			return s.sendCyberPolicyEmail(ctx, log)
 		})
 		log.EmailSent = outcome.Sent
 		emailRequired = outcome.SendRequired
@@ -3473,7 +3476,7 @@ func (s *ContentModerationService) retryCyberPolicyDisposition(ctx context.Conte
 			cfg = &ContentModerationConfig{}
 		}
 		outcome := s.deliverClaimedContentModerationEmail(ctx, log, func() error {
-			if kind == contentModerationDispositionCyber && entry.DispositionTarget == "api_key" {
+			if kind == contentModerationDispositionCyber {
 				return s.sendCyberPolicyEmail(ctx, log)
 			}
 			return s.sendAccountDisabledEmail(ctx, cfg, log)
@@ -3520,6 +3523,21 @@ func (s *ContentModerationService) applyCyberPolicyDisposition(ctx context.Conte
 	if s == nil || log == nil || in.UserID <= 0 {
 		return false, errors.New("cyber policy disposition requires a user")
 	}
+	now := time.Now()
+	createdAt := log.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = now
+	}
+	until := createdAt.Add(cyberPolicyBanDuration)
+	if !now.Before(until) {
+		log.DispositionStatus = "not_required"
+		return false, nil
+	}
+
+	repo, ok := s.repo.(ContentModerationCyberDispositionRepository)
+	if !ok {
+		return false, errors.New("timed cyber policy disposition repository unavailable")
+	}
 	role := strings.TrimSpace(in.UserRole)
 	if s.userRepo != nil {
 		user, err := s.userRepo.GetByID(ctx, in.UserID)
@@ -3528,48 +3546,43 @@ func (s *ContentModerationService) applyCyberPolicyDisposition(ctx context.Conte
 		}
 		role = user.Role
 	}
+	var transitioned bool
 	if role == RoleAdmin {
 		log.DispositionTarget = "api_key"
 		if in.APIKeyID <= 0 {
 			return false, errors.New("administrator cyber policy disposition requires an API key")
 		}
-		credential, transitioned, err := s.disableCyberPolicyAPIKey(ctx, in.APIKeyID)
+		credential, changed, err := repo.DisableAPIKeyForCyberPolicy(ctx, in.UserID, in.APIKeyID, until)
 		if err != nil {
 			return false, err
 		}
-		log.DispositionTransitioned = transitioned
-		if transitioned {
-			log.DispositionStatus = "disabled"
-			if s.authCacheInvalidator != nil {
+		transitioned = changed
+		if changed && s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, credential)
+		}
+	} else {
+		log.DispositionTarget = "user"
+		changed, credentials, err := repo.DisableUserAndActiveAPIKeysForCyberPolicy(ctx, in.UserID, until)
+		if err != nil {
+			return false, err
+		}
+		transitioned = changed
+		log.AutoBanned = changed
+		s.terminateCyberPolicyUserConversations(ctx, in.UserID)
+		if s.authCacheInvalidator != nil {
+			for _, credential := range credentials {
 				s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, credential)
 			}
-		} else {
-			log.DispositionStatus = "already_disabled"
+			if changed || len(credentials) > 0 {
+				s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, in.UserID)
+			}
 		}
-		return transitioned, nil
 	}
 
-	log.DispositionTarget = "user"
-	transitioned, err := s.disableCyberPolicyUser(ctx, in.UserID)
-	if err != nil {
-		return false, err
-	}
 	log.DispositionTransitioned = transitioned
-	log.AutoBanned = transitioned
+	log.DispositionStatus = "already_disabled"
 	if transitioned {
 		log.DispositionStatus = "disabled"
-	} else {
-		log.DispositionStatus = "already_disabled"
-	}
-	// 用户已停用，立即终止全部在途对话，再吊销所有活跃 Key 并逐 Key
-	// 失效认证缓存。顺序不能反：先掐断流，再封新请求入口。
-	s.terminateCyberPolicyUserConversations(ctx, in.UserID)
-	revokeErr := s.revokeCyberPolicyUserAPIKeys(ctx, in.UserID)
-	if revokeErr != nil {
-		slog.Warn("content_moderation.cyber_api_key_revoke_failed", "user_id", in.UserID, "error", revokeErr)
-	}
-	if (transitioned || revokeErr != nil) && s.authCacheInvalidator != nil {
-		s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, in.UserID)
 	}
 	return transitioned, nil
 }
@@ -3587,63 +3600,7 @@ func (s *ContentModerationService) terminateCyberPolicyUserConversations(ctx con
 	}
 }
 
-// revokeCyberPolicyUserAPIKeys 吊销该用户全部活跃 API Key 并按凭据失效
-// 认证缓存。仅依赖用户级缓存失效时，L1 缓存 TTL 内其他 Key 仍可通过
-// 认证（生产观测约一个 TTL 窗口的尾巴）；逐 Key 吊销消除该窗口。
-func (s *ContentModerationService) revokeCyberPolicyUserAPIKeys(ctx context.Context, userID int64) error {
-	if s == nil {
-		return errors.New("content moderation disposition repository unavailable")
-	}
-	revoked := 0
-	recordRevoked := func(credential string) {
-		revoked++
-		if s.authCacheInvalidator != nil && credential != "" {
-			s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, credential)
-		}
-	}
-	var err error
-	if repo, ok := s.dispositionRepo.(ContentModerationBulkDispositionRepository); ok {
-		keys, err := repo.DisableActiveAPIKeysForDisabledUser(ctx, userID)
-		if err != nil {
-			return err
-		}
-		for _, key := range keys {
-			recordRevoked(key)
-		}
-	} else {
-		err = s.disableCyberPolicyUserAPIKeysIndividually(ctx, userID, recordRevoked)
-	}
-	if revoked > 0 {
-		slog.Info("content_moderation.cyber_api_keys_revoked",
-			"user_id", userID, "revoked_keys", revoked)
-	}
-	return err
-}
-
-func (s *ContentModerationService) disableCyberPolicyUserAPIKeysIndividually(ctx context.Context, userID int64, recordRevoked func(string)) error {
-	lister, ok := s.apiKeyRepo.(apiKeyAllByUserIDLister)
-	if !ok {
-		return errors.New("API key repository does not support listing all keys for a user")
-	}
-	keys, err := lister.ListAllByUserID(ctx, userID, APIKeyListFilters{Status: StatusActive})
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for _, key := range keys {
-		credential, transitioned, err := s.disableCyberPolicyAPIKey(ctx, key.ID)
-		if err != nil {
-			failures = append(failures, fmt.Errorf("disable API key %d: %w", key.ID, err))
-			continue
-		}
-		if transitioned {
-			recordRevoked(credential)
-		}
-	}
-	return errors.Join(failures...)
-}
-
-func (s *ContentModerationService) disableCyberPolicyUser(ctx context.Context, userID int64) (bool, error) {
+func (s *ContentModerationService) disableModeratedUser(ctx context.Context, userID int64) (bool, error) {
 	if s.dispositionRepo != nil {
 		return s.dispositionRepo.DisableUserIfActive(ctx, userID)
 	}
@@ -3662,27 +3619,6 @@ func (s *ContentModerationService) disableCyberPolicyUser(ctx context.Context, u
 		return false, err
 	}
 	return true, nil
-}
-
-func (s *ContentModerationService) disableCyberPolicyAPIKey(ctx context.Context, apiKeyID int64) (string, bool, error) {
-	if s.dispositionRepo != nil {
-		return s.dispositionRepo.DisableAPIKeyIfActive(ctx, apiKeyID)
-	}
-	if s.apiKeyRepo == nil {
-		return "", false, errors.New("API key repository unavailable")
-	}
-	key, err := s.apiKeyRepo.GetByID(ctx, apiKeyID)
-	if err != nil {
-		return "", false, err
-	}
-	if key.Status != StatusActive {
-		return "", false, nil
-	}
-	key.Status = StatusAPIKeyDisabled
-	if err := s.apiKeyRepo.Update(ctx, key, APIKeyUpdateFields{Status: true}); err != nil {
-		return "", false, err
-	}
-	return key.Key, true, nil
 }
 
 func (s *ContentModerationService) sendCyberPolicyEmail(ctx context.Context, log *ContentModerationLog) error {

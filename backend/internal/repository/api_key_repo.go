@@ -16,10 +16,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
 	"github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/ent/userallowedgroup"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/userfacing"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
-
-	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -427,6 +428,13 @@ func updateAPIKey(ctx context.Context, client *dbent.Client, key *service.APIKey
 
 	affected, err := builder.Save(ctx)
 	if err != nil {
+		var pgErr *pq.Error
+		if errors.As(err, &pgErr) && pgErr != nil && pgErr.Constraint == "api_keys_cyber_policy_disabled_check" {
+			return infraerrors.Conflict("API_KEY_CYBER_POLICY_COOLDOWN", userfacing.ZHEN(
+				"API Key 正处于网络安全策略冷却期，到期后自动解禁",
+				"The API key is under a cyber policy cooldown and will be unblocked when it ends",
+			))
+		}
 		return err
 	}
 	if affected == 0 {
@@ -439,17 +447,21 @@ func updateAPIKey(ctx context.Context, client *dbent.Client, key *service.APIKey
 	return nil
 }
 
-// Both manual and timed unbans lift all risk-control key bans for the locked users.
-func restoreBannedAPIKeys(ctx context.Context, tx sqlExecutor, userIDs []int64) error {
-	_, err := tx.ExecContext(ctx, `
-UPDATE api_keys
-SET status = CASE
+const restoredAPIKeyStatusSQL = `CASE
         WHEN expires_at <= NOW() THEN 'expired'
         WHEN quota > 0 AND quota_used >= quota THEN 'quota_exhausted'
         ELSE 'active'
-    END,
+    END`
+
+// An explicit user unban can also lift a standalone key cooldown.
+func restoreBannedAPIKeys(ctx context.Context, tx sqlExecutor, userIDs []int64, includeCoolingKeys bool) error {
+	_, err := tx.ExecContext(ctx, `
+UPDATE api_keys
+SET status = `+restoredAPIKeyStatusSQL+`,
+    cyber_policy_unban_at = NULL,
     updated_at = NOW()
-WHERE user_id = ANY($1) AND deleted_at IS NULL AND status = 'disabled'`, pq.Array(userIDs))
+WHERE user_id = ANY($1) AND deleted_at IS NULL AND status = 'disabled'
+  AND ($2 OR cyber_policy_unban_at IS NULL OR cyber_policy_unban_at <= NOW())`, pq.Array(userIDs), includeCoolingKeys)
 	if err != nil {
 		return fmt.Errorf("restore banned API keys: %w", err)
 	}
@@ -905,7 +917,7 @@ func (r *apiKeyRepository) IncrementQuotaUsedAndGetState(ctx context.Context, id
 		SET
 			quota_used = quota_used + $1,
 			status = CASE
-				WHEN quota > 0 AND quota_used + $1 >= quota THEN $2
+				WHEN cyber_policy_unban_at IS NULL AND quota > 0 AND quota_used + $1 >= quota THEN $2
 				ELSE status
 			END,
 			updated_at = NOW()
