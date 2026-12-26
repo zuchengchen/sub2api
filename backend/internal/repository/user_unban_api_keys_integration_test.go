@@ -17,7 +17,7 @@ func (s *UserRepoSuite) TestUnbanAPIKeys() {
 		APIKeyAuth: config.APIKeyAuthCacheConfig{L2TTLSeconds: 300},
 	})
 	moderationRepo := NewContentModerationRepository(integrationDB)
-	moderation, err := service.ProvideContentModerationService(nil, moderationRepo, nil, nil, s.repo, nil, auth, nil, keys, nil)
+	moderation, err := service.ProvideContentModerationService(nil, moderationRepo, nil, nil, s.repo, nil, auth, nil, nil)
 	s.Require().NoError(err)
 	admin := service.NewAdminService(nil, s.repo, nil, nil, nil, keys, nil, nil, nil, nil, nil, nil, nil, s.client, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	usagePolicy := NewUsagePolicyRepository(integrationDB)

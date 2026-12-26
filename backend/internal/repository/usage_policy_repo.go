@@ -226,7 +226,7 @@ SELECT ARRAY(SELECT id FROM unbanned)`, limit).Scan(pq.Array(&ids))
 		return nil, fmt.Errorf("unban due usage policy users: %w", err)
 	}
 	if len(ids) > 0 {
-		if err := restoreBannedAPIKeys(ctx, tx, ids); err != nil {
+		if err := restoreBannedAPIKeys(ctx, tx, ids, false); err != nil {
 			return nil, err
 		}
 	}

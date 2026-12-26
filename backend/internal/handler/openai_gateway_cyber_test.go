@@ -19,22 +19,18 @@ type blockingCyberDispositionRepo struct {
 	dispositionRelease chan struct{}
 }
 
-func (r *blockingCyberDispositionRepo) DisableUserIfActive(ctx context.Context, userID int64) (bool, error) {
+func (r *blockingCyberDispositionRepo) DisableUserAndActiveAPIKeysForCyberPolicy(ctx context.Context, _ int64, _ time.Time) (bool, []string, error) {
 	close(r.dispositionEntered)
 	select {
 	case <-r.dispositionRelease:
-		return true, nil
+		return true, nil, nil
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return false, nil, ctx.Err()
 	}
 }
 
-func (r *blockingCyberDispositionRepo) DisableAPIKeyIfActive(context.Context, int64) (string, bool, error) {
+func (r *blockingCyberDispositionRepo) DisableAPIKeyForCyberPolicy(context.Context, int64, int64, time.Time) (string, bool, error) {
 	return "", false, nil
-}
-
-func (*blockingCyberDispositionRepo) DisableActiveAPIKeysForDisabledUser(context.Context, int64) ([]string, error) {
-	return nil, nil
 }
 
 // newTestGinContext builds a bare gin.Context backed by an httptest recorder.

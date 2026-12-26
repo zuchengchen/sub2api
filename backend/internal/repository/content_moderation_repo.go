@@ -11,6 +11,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type contentModerationRepository struct {
@@ -18,6 +19,7 @@ type contentModerationRepository struct {
 }
 
 var _ service.ContentModerationBulkDispositionRepository = (*contentModerationRepository)(nil)
+var _ service.ContentModerationCyberDispositionRepository = (*contentModerationRepository)(nil)
 
 type contentModerationQueryRower interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -886,6 +888,53 @@ RETURNING target.status = 'active'`, userID).Scan(&wasActive)
 		return false, fmt.Errorf("disable cyber policy user: %w", err)
 	}
 	return wasActive, nil
+}
+
+func (r *contentModerationRepository) DisableUserAndActiveAPIKeysForCyberPolicy(ctx context.Context, userID int64, until time.Time) (bool, []string, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, nil, fmt.Errorf("begin cyber policy user cooldown: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// The timed unban and manual reactivation take this same user lock before
+	// changing any keys. A permanent disable has no cooldown to extend.
+	var wasActive bool
+	err = tx.QueryRowContext(ctx, `
+WITH target AS (
+    SELECT id, status FROM users
+    WHERE id = $1 AND deleted_at IS NULL AND role <> 'admin'
+      AND (status = 'active' OR (status = 'disabled' AND usage_policy_unban_at IS NOT NULL))
+    FOR UPDATE
+)
+UPDATE users AS u
+SET status = 'disabled', usage_policy_unban_at = GREATEST(u.usage_policy_unban_at, $2), updated_at = NOW()
+FROM target
+WHERE u.id = target.id
+RETURNING target.status = 'active'`, userID, until).Scan(&wasActive)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil, nil
+	}
+	if err != nil {
+		return false, nil, fmt.Errorf("set cyber policy user cooldown: %w", err)
+	}
+
+	var credentials []string
+	err = tx.QueryRowContext(ctx, `
+WITH disabled_keys AS (
+    UPDATE api_keys
+    SET status = 'disabled', updated_at = NOW()
+    WHERE user_id = $1 AND status = 'active' AND deleted_at IS NULL
+    RETURNING key
+)
+SELECT ARRAY(SELECT key FROM disabled_keys)`, userID).Scan(pq.Array(&credentials))
+	if err != nil {
+		return false, nil, fmt.Errorf("disable cyber policy user API keys: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, nil, fmt.Errorf("commit cyber policy user cooldown: %w", err)
+	}
+	return wasActive, credentials, nil
 }
 
 func (r *contentModerationRepository) DisableActiveAPIKeysForDisabledUser(ctx context.Context, userID int64) ([]string, error) {
