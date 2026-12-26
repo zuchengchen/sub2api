@@ -62,8 +62,8 @@ func TestCodex1773PinnedCatalogRetainsBootstrapStage(t *testing.T) {
 		require.True(t, eligible && d.Rust)
 		require.Equal(t, "0.180.0", r.URL.Query().Get("client_version"))
 		require.Equal(t, "0.180.0", r.Header.Get("Version"))
-		require.Contains(t, r.UserAgent(), "(Mac OS 15; arm64)")
 	}
+	require.Equal(t, "codex_exec/0.180.0 (Mac OS 15.1.0; arm64) unknown", initial.UserAgent())
 	require.True(t, strings.HasSuffix(ready.UserAgent(), " (codex_exec; 0.180.0)"))
 	require.Equal(t, initial.UserAgent()+" (codex_exec; 0.180.0)", ready.UserAgent())
 }
