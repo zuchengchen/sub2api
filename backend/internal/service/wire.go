@@ -956,14 +956,12 @@ func ProvideContentModerationService(
 	proxyRepo ProxyRepository,
 	authCacheInvalidator APIKeyAuthCacheInvalidator,
 	emailService *EmailService,
-	apiKeyRepo APIKeyRepository,
 	cfg *config.Config,
 ) (*ContentModerationService, error) {
 	svc := NewContentModerationService(
 		settingRepo, repo, hashCache, groupRepo, userRepo, proxyRepo,
 		authCacheInvalidator, emailService,
 	)
-	svc.apiKeyRepo = apiKeyRepo
 	if cfg != nil {
 		svc.ConfigureContentModerationCredentialKeyRing(cfg.ContentModerationArchive.KeyRingPath)
 	}

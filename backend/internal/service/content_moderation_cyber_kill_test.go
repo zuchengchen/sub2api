@@ -4,28 +4,24 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
 
-// cyberKillDispositionRepo 记录处置调用，供终止对话 + 吊销 Key 断言。
 type cyberKillDispositionRepo struct {
 	cyberDispositionTestRepo
 	disabledUserID int64
-	revokeUserKeys func(int64) []string
+	disabledKeys   []string
 }
 
-func (r *cyberKillDispositionRepo) DisableUserIfActive(_ context.Context, userID int64) (bool, error) {
+func (r *cyberKillDispositionRepo) DisableUserAndActiveAPIKeysForCyberPolicy(_ context.Context, userID int64, _ time.Time) (bool, []string, error) {
 	r.disabledUserID = userID
-	return true, nil
-}
-
-func (r *cyberKillDispositionRepo) DisableActiveAPIKeysForDisabledUser(_ context.Context, userID int64) ([]string, error) {
-	return r.revokeUserKeys(userID), nil
+	return true, r.disabledKeys, nil
 }
 
 func TestRecordCyberPolicyEvent_KillsConversationsAndRevokesAllKeys(t *testing.T) {
-	repo := &cyberKillDispositionRepo{}
+	repo := &cyberKillDispositionRepo{disabledKeys: []string{"sk-key-12", "sk-key-13"}}
 	invalidator := &contentModerationTestAuthCacheInvalidator{}
 
 	svc := NewContentModerationService(
@@ -43,13 +39,6 @@ func TestRecordCyberPolicyEvent_KillsConversationsAndRevokesAllKeys(t *testing.T
 	registry.Register(7, "req-b", cancelB)
 	registry.Register(8, "req-other", cancelB) // 用户 8 的登记复用 cancelB 仅作占位
 	svc.conversationTerminator = registry
-	repo.revokeUserKeys = func(userID int64) []string {
-		require.Equal(t, int64(7), userID)
-		require.Equal(t, userID, repo.disabledUserID)
-		require.ErrorIs(t, ctxA.Err(), context.Canceled)
-		require.ErrorIs(t, ctxB.Err(), context.Canceled)
-		return []string{"sk-key-12", "sk-key-13"}
-	}
 
 	svc.RecordCyberPolicyEvent(context.Background(), CyberPolicyRecordInput{
 		RequestID:       "req-kill",
@@ -77,25 +66,16 @@ func TestRecordCyberPolicyEvent_KillsConversationsAndRevokesAllKeys(t *testing.T
 	require.True(t, logs[0].AutoBanned)
 }
 
-func TestCyberPolicyKeyRevocationFailureInvalidatesAlreadyDisabledUser(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		repo ContentModerationRepository
-	}{
-		{"missing disposition repository", &contentModerationTestRepo{}},
-		{"key write failed", &cyberDispositionTestRepo{revokeUserKeysErr: errors.New("write failed")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			invalidator := &contentModerationTestAuthCacheInvalidator{}
-			users := &contentModerationTestUserRepo{user: &User{ID: 7, Role: RoleUser, Status: StatusDisabled}}
-			svc := NewContentModerationService(nil, tc.repo, nil, nil, users, nil, invalidator, nil)
-			log := &ContentModerationLog{}
-			transitioned, err := svc.applyCyberPolicyDisposition(context.Background(), CyberPolicyRecordInput{UserID: 7}, log)
-			require.NoError(t, err, "a key failure must not schedule a replay of the successful user ban")
-			require.False(t, transitioned)
-			require.Equal(t, "already_disabled", log.DispositionStatus)
-			require.Equal(t, []int64{7}, invalidator.userIDs)
-			require.Empty(t, invalidator.keys)
-		})
-	}
+func TestCyberPolicyBanFailureReturnsErrorWithoutInvalidatingAuth(t *testing.T) {
+	databaseErr := errors.New("write failed")
+	repo := &cyberDispositionTestRepo{disableUserErr: databaseErr}
+	invalidator := &contentModerationTestAuthCacheInvalidator{}
+	svc := NewContentModerationService(nil, repo, nil, nil, nil, nil, invalidator, nil)
+	log := &ContentModerationLog{}
+
+	transitioned, err := svc.applyCyberPolicyDisposition(context.Background(), CyberPolicyRecordInput{UserID: 7}, log)
+	require.ErrorIs(t, err, databaseErr)
+	require.False(t, transitioned)
+	require.Empty(t, invalidator.userIDs)
+	require.Empty(t, invalidator.keys)
 }
