@@ -155,7 +155,7 @@ func (s *openaiOAuthService) refreshTokenWithClientID(ctx context.Context, refre
 	var tokenResp openai.TokenResponse
 	ctx, attempt := trackCodexOAuthDelivery(ctx)
 
-	authUA, authOriginator := service.CodexAuthIdentityForContext(ctx)
+	authUA, authOriginator := codexRefreshAuthIdentity(ctx, clientID)
 	resp, err := client.R().
 		SetContext(ctx).
 		SetHeader("User-Agent", authUA).
@@ -216,8 +216,17 @@ func (s *openaiOAuthService) RetireAuthClient(ctx context.Context, refreshToken,
 		clientID = openai.ClientID
 	}
 	body, _ := json.Marshal(map[string]string{"client_id": clientID, "grant_type": "refresh_token", "refresh_token": refreshToken})
-	ua, originator := service.CodexAuthIdentityForContext(ctx)
+	ua, originator := codexRefreshAuthIdentity(ctx, clientID)
 	codexAuthH2Pool.Retire(codexAuthPoolKey(ctx, s.tokenURL, http.Header{"User-Agent": {ua}, "Originator": {originator}}, body))
+}
+
+// Match the import identity to the registration in the refresh grant. Use
+// the same identity for dialing and deriving the retirement pool key.
+func codexRefreshAuthIdentity(ctx context.Context, clientID string) (string, string) {
+	if clientID != openai.ClientID && ctx != nil && service.CodexRefreshImportFromContext(ctx) {
+		ctx = service.WithCodexRefreshImport(ctx, clientID)
+	}
+	return service.CodexAuthIdentityForContext(ctx)
 }
 
 func createOpenAIReqClient(proxyURL string) (*req.Client, error) {

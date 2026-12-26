@@ -145,7 +145,7 @@ func TestCodexOAuthRefreshImportMacOSIdentity(t *testing.T) {
 	t.Setenv(codexDeviceClientDisabledEnv, "")
 	t.Setenv("CODEX_CA_CERTIFICATE", "")
 	t.Setenv("SSL_CERT_FILE", "")
-	requests := make(chan http.Header, 2)
+	requests := make(chan http.Header, 3)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
@@ -155,26 +155,33 @@ func TestCodexOAuthRefreshImportMacOSIdentity(t *testing.T) {
 
 	svc := &openaiOAuthService{tokenURL: upstream.URL + "/oauth/token"}
 	legacyUA, legacyOriginator := service.CodexCanonicalAuthIdentity()
-	for _, tc := range []struct{ clientID, ua, originator string }{
+	for _, tc := range []struct {
+		name, clientID, markedClientID, ua, originator string
+	}{
 		{
-			clientID:   openai.ClientID,
-			ua:         "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)",
-			originator: "codex-tui",
+			name:           "official",
+			clientID:       openai.ClientID,
+			markedClientID: openai.ClientID,
+			ua:             "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)",
+			originator:     "codex-tui",
 		},
-		{clientID: "other-client", ua: legacyUA, originator: legacyOriginator},
+		{name: "other", clientID: "other-client", markedClientID: "other-client", ua: legacyUA, originator: legacyOriginator},
+		{name: "conflicting_marker", clientID: "other-client", markedClientID: openai.ClientID, ua: legacyUA, originator: legacyOriginator},
 	} {
-		ctx := service.WithCodexRefreshImport(t.Context(), tc.clientID)
-		result, err := svc.RefreshTokenWithClientID(ctx, "synthetic-refresh", "", tc.clientID)
-		require.NoError(t, err)
-		require.Equal(t, "synthetic", result.AccessToken)
-		select {
-		case headers := <-requests:
-			require.Equal(t, tc.ua, headers.Get("User-Agent"))
-			require.Equal(t, tc.originator, headers.Get("Originator"))
-			require.Empty(t, headers.Values("Version"))
-		default:
-			t.Fatal("local token endpoint did not receive a refresh")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := service.WithCodexRefreshImport(t.Context(), tc.markedClientID)
+			result, err := svc.RefreshTokenWithClientID(ctx, "synthetic-refresh", "", tc.clientID)
+			require.NoError(t, err)
+			require.Equal(t, "synthetic", result.AccessToken)
+			select {
+			case headers := <-requests:
+				require.Equal(t, tc.ua, headers.Get("User-Agent"))
+				require.Equal(t, tc.originator, headers.Get("Originator"))
+				require.Empty(t, headers.Values("Version"))
+			default:
+				t.Fatal("local token endpoint did not receive a refresh")
+			}
+		})
 	}
 }
 

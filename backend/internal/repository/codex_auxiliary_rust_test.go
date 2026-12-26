@@ -357,7 +357,7 @@ func TestRustCodexAuxiliaryAdminRefreshImport(t *testing.T) {
 			}
 			wantUA, origin := service.CodexCanonicalAuthIdentity()
 			if tc.marked && tc.client == openai.ClientID {
-				wantUA = openai.SetCodexUserAgentVersion(wantUA, "0.180.0")
+				wantUA = "codex-tui/0.180.0 (Mac OS 15.1.0; arm64) unknown (codex-tui; 0.180.0)"
 			}
 			require.Equal(t, []string{wantUA}, headers.Values("User-Agent"))
 			require.Equal(t, []string{origin}, headers.Values("Originator"))
