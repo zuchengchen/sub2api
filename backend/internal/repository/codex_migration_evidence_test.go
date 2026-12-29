@@ -3,13 +3,62 @@
 package repository
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCodexSessionAdmissionWhileGatewayPoolIsBusy(t *testing.T) {
+	mr := miniredis.RunT(t)
+	port, err := strconv.Atoi(mr.Port())
+	require.NoError(t, err)
+	cfg := &config.Config{Redis: config.RedisConfig{
+		Host: mr.Host(), Port: port, DB: 2, PoolSize: 1,
+	}}
+	ordinary := InitRedis(cfg)
+	t.Cleanup(func() { _ = ordinary.Close() })
+	t.Setenv(codextransport.RolloutEnv, "")
+	require.Nil(t, ProvideCodexSessionRedis(cfg))
+	path := filepath.Join(t.TempDir(), "rollout")
+	require.NoError(t, os.WriteFile(path, []byte(`{"mode":"all"}`), 0600))
+	t.Setenv(codextransport.RolloutEnv, path)
+	sessions := ProvideCodexSessionRedis(cfg)
+	require.NotNil(t, sessions)
+	t.Cleanup(func() { _ = sessions.Close() })
+	cache := ProvideGatewayCache(ordinary, sessions).(*gatewayCache)
+	ctx := t.Context()
+	require.NoError(t, cache.SetSessionAccountID(ctx, 7, "existing", 42, time.Hour))
+
+	// Pin the only ordinary connection, as a long pipeline would.
+	conn := ordinary.Conn()
+	defer conn.Close()
+	require.NoError(t, conn.Ping(ctx).Err())
+	busy, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, ordinary.Ping(busy).Err(), context.DeadlineExceeded)
+	admission, stop := context.WithTimeout(ctx, codextransport.SessionRouteTimeout)
+	defer stop()
+	owner, err := cache.ObserveCodexBinding(admission, 7, "existing", "", time.Hour)
+	require.NoError(t, err)
+	require.EqualValues(t, 42, owner)
+	release, err := codextransport.ReserveProfile(owner, "existing", true)
+	require.NoError(t, err)
+	require.False(t, release)
+	release, err = codextransport.ReserveProfile(owner, "new", false)
+	require.NoError(t, err)
+	require.True(t, release)
+	require.Empty(t, mr.DB(0).Keys())
+	require.Len(t, mr.DB(2).Keys(), 3)
+}
 
 func TestCodexMigrationConcurrentFirstBinding(t *testing.T) {
 	server := miniredis.RunT(t)

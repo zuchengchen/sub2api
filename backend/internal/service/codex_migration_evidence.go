@@ -52,7 +52,7 @@ func (s *OpenAIGatewayService) captureCodexBinding(c *gin.Context, hash string, 
 	if !s.openAISessionHashReadOldFallbackEnabled() {
 		old = ""
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), codextransport.SessionRouteTimeout)
 	defer cancel()
 	owner, err := observer.ObserveCodexBinding(ctx, *key.GroupID, s.openAISessionCacheKey(primary), s.openAISessionCacheKey(old), s.openAIWSSessionStickyTTL())
 	c.Set(codexBindingKey, codexBindingEvidence{groupID: *key.GroupID, keyID: key.ID, owner: owner, hash: hash, err: err})

@@ -130,7 +130,12 @@ type Decision struct {
 	claim       string
 	first       bool
 	independent bool
-	invalid     bool
+	routeErr    error
+}
+
+// Keep the route closed to Go even for callers that only inspect Rust.
+func failedDecision(code string) Decision {
+	return Decision{Rust: true, routeErr: &transportError{code: code}}
 }
 
 // Target looks up pool compatibility without claiming the first send.
@@ -210,7 +215,7 @@ func decide(account int64, h http.Header, independent bool, op routeOperation) D
 		return Decision{}
 	}
 	if p == invalid {
-		return Decision{Rust: true, invalid: true}
+		return failedDecision("invalid rollout")
 	}
 	selected := op != legacy && (p.Mode == "all" || p.selected[account])
 	s := strings.TrimSpace(h.Get("session-id"))
@@ -259,7 +264,7 @@ func decide(account int64, h http.Header, independent bool, op routeOperation) D
 		routes.sweep = now.Add(time.Minute)
 	}
 	if len(routes.pinned) >= maxPins {
-		return Decision{Rust: true, invalid: true}
+		return failedDecision("local session capacity exhausted")
 	}
 	pin = &sessionPin{rust: selected, release: selected, started: op == sendAttempt, last: now}
 	routes.pinned[key] = pin
@@ -267,17 +272,14 @@ func decide(account int64, h http.Header, independent bool, op routeOperation) D
 }
 
 func (d Decision) Check() error {
-	if d.invalid {
-		return &transportError{code: "invalid rollout or session capacity"}
-	}
-	return nil
+	return d.routeErr
 }
 
 func (d Decision) Fallback(ctx context.Context, err error, provedFresh bool) bool {
 	if !d.Rust || err == nil {
 		return false
 	}
-	allowed := !d.invalid && ctx.Err() == nil && safeToFallback(err)
+	allowed := d.routeErr == nil && ctx.Err() == nil && safeToFallback(err)
 	if !d.independent {
 		allowed = allowed && provedFresh && d.first && d.pin != nil
 		if allowed && d.store != nil {

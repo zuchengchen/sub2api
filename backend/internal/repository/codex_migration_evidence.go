@@ -41,5 +41,9 @@ func (c *gatewayCache) ObserveCodexBinding(ctx context.Context, groupID int64, p
 	if old != "" {
 		keys = append(keys, buildSessionKey(groupID, old))
 	}
-	return observeCodexBinding.Run(ctx, c.rdb, keys, max(time.Hour, ttl).Milliseconds()).Int64()
+	client := c.codexSessions
+	if client == nil {
+		client = c.rdb
+	}
+	return observeCodexBinding.Run(ctx, client, keys, max(time.Hour, ttl).Milliseconds()).Int64()
 }

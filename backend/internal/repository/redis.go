@@ -2,9 +2,11 @@ package repository
 
 import (
 	"crypto/tls"
+	"os"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -21,11 +23,33 @@ import (
 // 2. MinIdleConns: 保持最小空闲连接，减少冷启动延迟（默认 10）
 // 3. DialTimeout/ReadTimeout/WriteTimeout: 精确控制各阶段超时
 func InitRedis(cfg *config.Config) *redis.Client {
-	client := redis.NewClient(buildRedisOptions(cfg))
+	return newRedisClient(cfg, buildRedisOptions(cfg))
+}
+
+func newRedisClient(cfg *config.Config, opts *redis.Options) *redis.Client {
+	client := redis.NewClient(opts)
 	if cfg.Server.EnableServerTiming {
 		client.AddHook(serverTimingRedisHook{})
 	}
 	return client
+}
+
+// CodexSessionRedis owns a small, independent pool for the transport pins.
+// WithTimeout alone shares the ordinary pool with scheduling and billing.
+type CodexSessionRedis struct{ *redis.Client }
+
+func ProvideCodexSessionRedis(cfg *config.Config) *CodexSessionRedis {
+	if os.Getenv(codextransport.RolloutEnv) == "" {
+		return nil
+	}
+	opts := buildRedisOptions(cfg)
+	opts.PoolSize = min(8, max(1, opts.PoolSize))
+	opts.MinIdleConns = min(1, opts.MinIdleConns)
+	opts.ContextTimeoutEnabled = true
+	opts.DialTimeout = codextransport.SessionRouteTimeout
+	opts.PoolTimeout = codextransport.SessionRouteTimeout
+	opts.MaxRetries = -1 // A lost delivery claim must not be repeated.
+	return &CodexSessionRedis{newRedisClient(cfg, opts)}
 }
 
 // buildRedisOptions 构建 Redis 连接选项
