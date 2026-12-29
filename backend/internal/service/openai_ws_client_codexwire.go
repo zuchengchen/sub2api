@@ -231,9 +231,18 @@ func dialOpenAIWSForAccount(ctx context.Context, cfg *config.Config, req openAIW
 	if eligible {
 		if decision.Rust {
 			fresh := req.rustFresh && !req.reconnecting && !req.backgroundFill && !req.CookieWarmup && !req.preconnect && req.PreferredConnID == ""
+			// Queueing, credential refresh and edge admission share the caller's
+			// deadline. Leave time for the worker to report the handshake result
+			// before the IPC socket is canceled. Zero selects the IPC default.
+			handshake := timeout
+			if deadline, ok := ctx.Deadline(); ok {
+				remaining := time.Until(deadline)
+				margin := min(100*time.Millisecond, remaining/10)
+				handshake = min(timeout, remaining-margin)
+			}
 			conn, upgrade, err := decision.OpenWS(ctx, codextransport.Request{
 				URL: req.WSURL, Headers: CodexTransportHeaders(ordered), Proxy: req.ProxyURL,
-				TimeoutMS: timeout.Milliseconds(), Compress: !openAIWSCompressionDisabled(ctx),
+				TimeoutMS: max(1, handshake.Milliseconds()), Compress: !openAIWSCompressionDisabled(ctx),
 			}, fresh)
 			if err == nil {
 				processOpenAIWSPool.dial(req.backgroundFill || req.CookieWarmup, true, time.Since(started))

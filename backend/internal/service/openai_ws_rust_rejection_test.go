@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -77,6 +78,9 @@ func TestOpenAIWSRustRejectionRequiresCompleteBody(t *testing.T) {
 					t.Error("expected a WS request")
 					return
 				}
+				if q.TimeoutMS <= 0 || q.TimeoutMS >= 3000 {
+					t.Errorf("worker deadline must fit inside checkout: %d ms", q.TimeoutMS)
+				}
 				write := func(kind byte, data string) {
 					h[0] = kind
 					binary.BigEndian.PutUint32(h[1:], uint32(len(data)))
@@ -101,7 +105,9 @@ func TestOpenAIWSRustRejectionRequiresCompleteBody(t *testing.T) {
 				Headers:        http.Header{"Session-Id": {tc.name}},
 				onUnauthorized: func(*Account, string) { rejections++ },
 			}
-			conn, err := oauthReliabilityEdgePool(t).dialConn(t.Context(), req)
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			conn, err := oauthReliabilityEdgePool(t).dialConn(ctx, req)
 			<-done
 			require.Nil(t, conn)
 			var dial *openAIWSDialError

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"net"
 	"os"
 	"sync/atomic"
 	"time"
@@ -11,19 +13,28 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// SessionRouteTimeout bounds Redis work needed to admit an active request.
+// Speculative upgrades, fallback and OAuth refresh retain their shorter budget.
+const SessionRouteTimeout = time.Second
+
 // Only the Go gateway uses Redis. A worker never learns a Redis address or
 // key. Bind the store to the process's configured deployment, not to an
 // account, so an off -> selected -> all switch can drain earlier sessions.
 type sessionStore struct {
-	path   string
-	client *redis.Client
+	path        string
+	client      *redis.Client
+	routeClient *redis.Client
 }
 
 var sharedStore atomic.Pointer[sessionStore]
 
 func UseSessionStore(client *redis.Client) {
 	if path := os.Getenv(RolloutEnv); path != "" && client != nil {
-		sharedStore.Store(&sessionStore{path: path, client: client.WithTimeout(250 * time.Millisecond)})
+		sharedStore.Store(&sessionStore{
+			path:        path,
+			client:      client.WithTimeout(250 * time.Millisecond),
+			routeClient: client.WithTimeout(SessionRouteTimeout),
+		})
 	}
 }
 
@@ -70,15 +81,22 @@ func (s *sessionStore) decide(key routeKey, selected bool, op routeOperation) De
 		action = "send"
 		var buf [16]byte
 		if _, err := rand.Read(buf[:]); err != nil {
-			return Decision{Rust: true, invalid: true}
+			return failedDecision("session claim generation failed")
 		}
 		claim = "s:" + hex.EncodeToString(buf[:])
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), SessionRouteTimeout)
 	defer cancel()
-	route, err := bindSession.Run(ctx, s.client, []string{redisRouteKey(key)}, initial, action, claim, pinIdle.Milliseconds()).Text()
-	if err != nil || route == "invalid" || route == "" {
-		return Decision{Rust: true, invalid: true}
+	route, err := bindSession.Run(ctx, s.routeClient, []string{redisRouteKey(key)}, initial, action, claim, pinIdle.Milliseconds()).Text()
+	if err != nil {
+		var netErr net.Error
+		if errors.Is(err, redis.ErrPoolTimeout) || errors.As(err, &netErr) && netErr.Timeout() {
+			return failedDecision("session route store timeout")
+		}
+		return failedDecision("session route store unavailable")
+	}
+	if route == "invalid" || route == "" {
+		return failedDecision("invalid stored session route")
 	}
 	first := claim != "" && claim == route
 	return Decision{Rust: route != "g" && route != "f", key: key, store: s, claim: claim, first: first, pin: &sessionPin{release: route != "g"}}
