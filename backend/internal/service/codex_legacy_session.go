@@ -3,12 +3,15 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
 )
 
 // ReserveCodexSession runs after final admission, before credential or wire
@@ -18,13 +21,30 @@ func (s *OpenAIGatewayService) ReserveCodexSession(c *gin.Context, d OpenAIAccou
 	if !codextransport.SessionStoreEnabled() || s == nil || s.pluginManager.ShouldRouteOpenAIOAuth(account) {
 		return nil
 	}
-	return d.reserveCodexSession(c, account, hash, body, func(id int64, scoped string) error {
+	err := d.reserveCodexSession(c, account, hash, body, func(id int64, scoped string) error {
 		legacy, err := confirmedCodexBinding(c, hash, id)
 		if err != nil {
 			return err
 		}
 		return reserveCodexProfile(c, legacy)(id, scoped)
 	}, reserveCodexProfile(c, false))
+	if err != nil {
+		// Transport errors are fixed codes. A binding observer can return a
+		// raw Redis error containing connection or session details.
+		reason := "binding lookup failed"
+		var timeout net.Error
+		switch {
+		case codextransport.IsTransportError(err):
+			reason = err.Error()
+		case errors.As(err, &timeout) && timeout.Timeout():
+			reason = "binding lookup timeout"
+		case errors.Is(err, context.Canceled):
+			reason = "binding lookup canceled"
+		}
+		logger.FromContext(c.Request.Context()).Error("openai.codex_session_reservation_failed",
+			zap.Int64("account_id", account.ID), zap.String("reason", reason))
+	}
+	return err
 }
 
 func (d OpenAIAccountScheduleDecision) reserveCodexSession(c *gin.Context, account *Account, hash string, body []byte, retain, reserve func(int64, string) error) error {

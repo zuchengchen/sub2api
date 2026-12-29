@@ -897,6 +897,10 @@ func classifyOpenAIWSReconnectReason(err error) (string, bool) {
 	}
 
 	baseReason := strings.TrimPrefix(reason, "prewarm_")
+	if errors.Is(err, errOpenAIWSShortDialBudget) {
+		// A new checkout would spend the remaining time on another dial.
+		return reason, false
+	}
 
 	switch baseReason {
 	case "policy_violation",

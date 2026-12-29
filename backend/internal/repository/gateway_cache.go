@@ -20,12 +20,21 @@ const openAIResponsesSessionWindowPrefix = "openai_responses_session_window:"
 const liveCallPrefix = "live:call:"
 
 type gatewayCache struct {
-	rdb *redis.Client
+	rdb           *redis.Client
+	codexSessions *redis.Client
 }
 
 func NewGatewayCache(rdb *redis.Client) service.GatewayCache {
-	codextransport.UseSessionStore(rdb)
-	return &gatewayCache{rdb: rdb}
+	return ProvideGatewayCache(rdb, nil)
+}
+
+func ProvideGatewayCache(rdb *redis.Client, sessions *CodexSessionRedis) service.GatewayCache {
+	if sessions == nil {
+		codextransport.UseSessionStore(rdb)
+		return &gatewayCache{rdb: rdb}
+	}
+	codextransport.UseSessionStore(sessions.Client)
+	return &gatewayCache{rdb: rdb, codexSessions: sessions.Client}
 }
 
 // buildSessionKey 构建 session key，包含 groupID 实现分组隔离

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
@@ -94,13 +95,63 @@ func TestRustTransportRedisClaimRaceAndFailure(t *testing.T) {
 	k := server.Keys()[0]
 	require.NoError(t, server.Set(k, "unexpected"))
 	_, err := ReserveProfile(17, h.Get("Thread-Id"), false)
-	require.Error(t, err)
+	require.EqualError(t, err, "Codex transport: invalid stored session route")
 	d := Plan(17, h, false)
-	require.Error(t, d.Check())
+	require.True(t, IsTransportError(d.Check()))
+	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
+	server.SetError("ERR session data must not be logged")
+	d = Plan(17, h, false)
+	require.EqualError(t, d.Check(), "Codex transport: session route store unavailable")
 	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
 	server.Close()
 	d = Plan(17, h, false)
 	require.Error(t, d.Check())
+	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
+}
+
+func TestRustTransportRedisDelayedAdmission(t *testing.T) {
+	mr, _, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	h := http.Header{"Session-Id": {"delayed"}}
+	// Warm the script so a delayed reply exercises the reservation itself.
+	_, err := LookupTarget(17, h)
+	require.NoError(t, err)
+	var delayed atomic.Bool
+	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVALSHA" && !delayed.Swap(true) {
+			time.Sleep(350 * time.Millisecond)
+		}
+		return false
+	})
+	release, err := ReserveProfile(17, h.Get("Session-Id"), false)
+	require.NoError(t, err)
+	require.True(t, delayed.Load())
+	require.True(t, release)
+	first := Plan(17, h, false)
+	require.NoError(t, first.Check())
+	require.True(t, first.first)
+	require.False(t, Plan(17, h, false).first)
+	require.False(t, first.Fallback(t.Context(), errUnavailable, true))
+}
+
+func TestRustTransportRedisLostClaimReply(t *testing.T) {
+	mr, _, publish := redisPins(t)
+	publish(`{"mode":"all"}`)
+	h := http.Header{"Session-Id": {"unconfirmed"}}
+	_, err := ReserveProfile(17, h.Get("Session-Id"), false)
+	require.NoError(t, err)
+	resume := make(chan struct{})
+	defer close(resume)
+	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, _ ...string) bool {
+		if cmd == "EVALSHA" {
+			<-resume
+		}
+		return false
+	})
+	d := Plan(17, h, false)
+	require.EqualError(t, d.Check(), "Codex transport: session route store timeout")
+	require.True(t, IsTransportError(d.Check()))
+	require.True(t, d.Rust)
 	require.False(t, d.Fallback(t.Context(), errUnavailable, true))
 }
 

@@ -18,6 +18,8 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+var errOpenAIWSShortDialBudget = fmt.Errorf("insufficient time for a new Codex handshake: %w", context.DeadlineExceeded)
+
 func isOpenAIWSGracefulClose(err error) bool {
 	switch websocket.CloseStatus(err) {
 	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusServiceRestart:
@@ -471,12 +473,24 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 				info.Request.safeHTTPConfirmation = info.Request.safeHTTPConfirmation &&
 					openAIWSHTTPFresh(dialCtx, c, account, attempt, bodyRaw) && (deadline.IsZero() || time.Now().Before(deadline))
 				info.Request.adaptiveEligible = info.Request.safeHTTPConfirmation && s.cfg != nil && s.cfg.Gateway.OpenAIWS.AdaptiveHTTPEnabled
-				return checkDial(dialCtx, info)
+				lease, err := checkDial(dialCtx, info)
+				// After a slow checkout, a new Rust upgrade can outlive this
+				// acquire. Use the existing local timeout path only while the
+				// request is provably portable and before claiming a send.
+				if err == nil && info.Request.rustTarget && info.Request.safeHTTPConfirmation &&
+					!info.Request.reconnecting && info.Request.PreferredConnID == "" {
+					if end, ok := dialCtx.Deadline(); ok && time.Until(end) < s.openAIWSDialTimeout() {
+						return lease, errOpenAIWSShortDialBudget
+					}
+				}
+				return lease, err
 			}
 			acquireCtx = withOpenAIWSEdgeHTTPWait(acquireCtx, deadline)
 		}
 	}
-	acquireRequest.rustFresh = eligibleHTTPFallback && turnState == "" && rustCodexTarget(account, acquireRequest.Headers) && openAIWSHTTPFresh(acquireCtx, c, account, attempt, bodyRaw)
+	// Prove request freshness here. The pool checks the route at checkout
+	// and the dialer atomically claims the actual transport before sending.
+	acquireRequest.rustFresh = eligibleHTTPFallback && turnState == "" && RustCodexEligible(account) && openAIWSHTTPFresh(acquireCtx, c, account, attempt, bodyRaw)
 	lease, err := s.acquireOpenAIWSWithAuthRecovery(acquireCtx, s.getOpenAIWSConnPool(), &acquireRequest)
 	if err != nil {
 		if ctx.Err() != nil {

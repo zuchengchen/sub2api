@@ -8,11 +8,76 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/codextransport"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAIWSRustShortCheckoutUsesHTTPBeforeDial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout")
+	require.NoError(t, os.WriteFile(path, []byte(`{"mode":"all"}`), 0600))
+	t.Setenv(codextransport.RolloutEnv, path)
+	t.Setenv("SUB2API_CODEX_RUST_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+	svc, account, upstream := httpBridgeFixture(t, "http://fixture.invalid")
+	svc.cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 15
+	svc.cfg.Gateway.OpenAIWS.RetryTotalBudgetMS = 5000
+	// Simulate the short deadline left after a slow pool checkout.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	before := openAIWSDials["http_unary/initial"].snapshot()["started"]
+	out := oauthReliabilityEdgeBoundaryForward(ctx, svc, account, "late", []byte(oauthReliabilityEdgeBoundaryBody))
+	require.NoError(t, out.err)
+	require.Equal(t, "acquire_timeout", out.fallback)
+	require.Empty(t, out.disabled)
+	require.Equal(t, before, openAIWSDials["http_unary/initial"].snapshot()["started"])
+	require.Equal(t, 1, upstream.callCount)
+}
+
+func TestOpenAIWSConnPoolRustRouteFreshDial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout")
+	require.NoError(t, os.WriteFile(path, []byte(`{"mode":"all"}`), 0600))
+	t.Setenv(codextransport.RolloutEnv, path)
+	t.Setenv("SUB2API_CODEX_RUST_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
+	store := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: store.Addr(), MaxRetries: -1})
+	t.Cleanup(func() { _ = client.Close() })
+	codextransport.UseSessionStore(client)
+
+	pool := oauthReliabilityEdgePool(t)
+	pool.clientDialer = &openAIWSFakeDialer{}
+	account := newCodexSynthTestAccount(17733, AccountTypeOAuth)
+	var claims atomic.Int32
+	lease, err := pool.Acquire(t.Context(), openAIWSAcquireRequest{
+		Account: account, WSURL: "wss://fixture.invalid/responses",
+		Headers:    http.Header{"Session-Id": {"fresh-dial"}},
+		httpOrigin: true, rustFresh: true, oauthReuseScope: "fixture",
+		BeforeFreshDial: func(_ context.Context, info openAIWSFreshDialInfo) (*openAIWSEdgeDialLease, error) {
+			require.True(t, info.Request.rustTarget)
+			require.True(t, info.Request.rustFresh)
+			// A concurrent legacy reservation wins after the checkout snapshot.
+			release, err := codextransport.ReserveProfile(account.ID, "fresh-dial", true)
+			require.NoError(t, err)
+			require.False(t, release)
+			store.Server().SetPreHook(func(_ *server.Peer, cmd string, _ ...string) bool {
+				if cmd == "EVALSHA" || cmd == "EVAL" {
+					claims.Add(1)
+				}
+				return false
+			})
+			return nil, nil
+		},
+	})
+	require.NoError(t, err)
+	defer lease.Release()
+	require.False(t, lease.conn.handshakeCompatibility.rust, "the pool must publish the actual Go dial")
+	require.EqualValues(t, 1, claims.Load(), "only the final atomic route claim should follow admission")
+}
 
 func TestOpenAIWSConnPoolRustRouteReuse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "rollout")

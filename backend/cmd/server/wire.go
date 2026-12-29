@@ -86,6 +86,7 @@ func providePluginHostInfo(buildInfo handler.BuildInfo) service.PluginHostInfo {
 func provideCleanup(
 	entClient *ent.Client,
 	rdb *redis.Client,
+	codexSessions *repository.CodexSessionRedis,
 	opsMetricsCollector *service.OpsMetricsCollector,
 	opsAggregation *service.OpsAggregationService,
 	opsAlertEvaluator *service.OpsAlertEvaluatorService,
@@ -375,6 +376,12 @@ func provideCleanup(
 		}
 
 		infraSteps := []cleanupStep{
+			{"Codex session Redis", func() error {
+				if codexSessions == nil {
+					return nil
+				}
+				return codexSessions.Close()
+			}},
 			{"Redis", func() error {
 				if rdb == nil {
 					return nil

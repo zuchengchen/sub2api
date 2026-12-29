@@ -1452,6 +1452,7 @@ retryAcquire:
 			return nil, err
 		}
 		req.rustTarget = target
+		req.rustFresh = req.rustFresh && target
 	}
 	compatibility := req.localHandshakeCompatibility()
 	routingAffinity := normalizeOpenAIWSRoutingAffinity(req.Headers)
@@ -2814,7 +2815,13 @@ func (p *openAIWSConnPool) dialConnBeforeOpen(ctx context.Context, req openAIWSA
 		}
 	}
 	modelAttempt := openAIWSModelAttemptForDial(req.Account, modelOwner, headers)
-	dialCompatibility := req.compatibilityAtDial(modelOwner, headers)
+	// A foreground dial binds its actual transport after the handshake.
+	// Speculative dials still need a live target before opening the socket.
+	dialIdentity := req.withDialIdentity(modelOwner, headers)
+	if req.backgroundFill || req.preconnect {
+		dialIdentity.rustTarget = rustCodexTarget(dialIdentity.Account, dialIdentity.Headers)
+	}
+	dialCompatibility := dialIdentity.localHandshakeCompatibility()
 	if req.oauthReuseScope != "" {
 		req.Headers = headers
 	}
@@ -3103,8 +3110,12 @@ func sameOpenAIWSPrewarmTarget(a, b openAIWSAcquireRequest) bool {
 // Bind the exact credentials before handing control to a network dial.
 // A rotation during the handshake must not relabel the old connection.
 func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers http.Header) openAIWSHandshakeCompatibilityKey {
+	return req.withDialIdentity(owner, headers).handshakeCompatibility()
+}
+
+func (req openAIWSAcquireRequest) withDialIdentity(owner *Account, headers http.Header) openAIWSAcquireRequest {
 	if req.oauthReuseScope == "" {
-		return req.handshakeCompatibility()
+		return req
 	}
 	req.Headers = headers
 	if owner != nil && owner != req.Account {
@@ -3124,7 +3135,7 @@ func (req openAIWSAcquireRequest) compatibilityAtDial(owner *Account, headers ht
 			req.oauthReuseScope = uuid.NewString()
 		}
 	}
-	return req.handshakeCompatibility()
+	return req
 }
 
 // An in-flight dial or prewarm from before recovery cannot provide a socket,
